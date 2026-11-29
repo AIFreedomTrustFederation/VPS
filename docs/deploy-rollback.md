@@ -5,7 +5,7 @@ Every deploy attempt that reaches the server appends one JSON line to
 the job summary and uploaded as the `vps-dashboard-deployment-record-<run id>` artifact.
 
 ```json
-{"timestamp_utc":"2026-11-28T10:30:00Z","status":"healthy","deployed_sha":"<40 hex>","previous_sha":"<40 hex>","server_head":"<40 hex>","running_commit":"<40 hex>","last_healthy_before":"<40 hex or none>","run_id":"123","run_url":"https://github.com/.../actions/runs/123","actor":"login","event":"workflow_dispatch","rollback":false}
+{"timestamp_utc":"2026-11-28T10:30:00Z","status":"healthy","deployed_sha":"<40 hex>","previous_sha":"<40 hex>","server_head":"<40 hex>","running_commit":"<40 hex>","last_healthy_before":"<40 hex or none>","run_id":"123","run_url":"https://github.com/.../actions/runs/123","actor":"login","event":"workflow_dispatch","rollback":false,"attempt_id":"<16 hex>"}
 ```
 
 `status` is one of:
@@ -135,7 +135,12 @@ recorded as verified and must not be written to `last-healthy-sha`.
 * **Server-side script killed outright** (SIGKILL, OOM, reboot): no trap runs. Every deploy writes
   `/var/lib/aift/dashboard-deploys/in-progress` before changing anything and removes it once its record
   is appended. The next deploy finds the leftover marker and appends it to the log as `interrupted`
-  first. A corrupt marker blocks deploys until inspected.
+  first, before any checkout check can refuse (a dirty checkout left by the killed run is then
+  refused with a note that an interrupted deploy was recorded). Each attempt has an `attempt_id`
+  shared by its marker and its own record; if that record is already in the log (killed between
+  appending it and removing the marker), the stale marker is removed and nothing is recorded twice.
+  A corrupt marker blocks deploys until inspected. Records written before `attempt_id` existed have
+  no such field.
 
 In every case the lock is released when the process exits and the next run starts from a clean
 checkout. These cases are exercised by the acceptance harness (scenario `interrupt`).

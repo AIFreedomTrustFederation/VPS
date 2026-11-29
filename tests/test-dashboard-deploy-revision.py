@@ -821,7 +821,7 @@ class RemoteDeployTests(RemoteFixture):
         self.assertEqual(
             set(two),
             {"timestamp_utc", "status", "deployed_sha", "previous_sha", "server_head", "running_commit",
-             "last_healthy_before", "run_id", "run_url", "actor", "event", "rollback"},
+             "last_healthy_before", "run_id", "run_url", "actor", "event", "rollback", "attempt_id"},
         )
         self.assertEqual((two["status"], two["run_id"], two["actor"], two["event"], two["rollback"]), ("healthy", "123456789", "dependabot[bot]", "push", False))
         self.assertEqual(two["run_url"], RUN_URL)
@@ -1181,6 +1181,61 @@ class RemoteInterruptionTests(RemoteFixture):
         self.assertEqual(statuses, [("healthy", sha2), ("interrupted", sha3), ("healthy", sha3)])
         self.assertFalse(self.marker().exists())
         self.assertEqual((self.state / "last-healthy-sha").read_text().strip(), sha3)
+
+    def test_marker_and_records_carry_one_attempt_id_per_run(self):
+        sha2 = self.push_commit("second")
+        self.assertEqual(self.run_remote(sha2).returncode, 0)
+        sha3 = self.push_commit("third")
+        self.kill_during_compose(sha3)
+        attempt = json.loads(self.marker().read_text())["attempt_id"]
+        self.assertRegex(attempt, r"^[0-9a-f]{16}$")
+        self.assertEqual(self.run_remote(sha3, event="push").returncode, 0)
+        recs = self.records()
+        self.assertEqual(recs[1]["attempt_id"], attempt, "interrupted record is the killed attempt")
+        self.assertEqual(len({r["attempt_id"] for r in recs}), 3, "every attempt has its own id")
+
+    def test_stale_marker_of_a_finished_run_is_not_recorded_as_interrupted(self):
+        # Killed after appending its own record but before removing the marker.
+        sha2 = self.push_commit("second")
+        self.assertEqual(self.run_remote(sha2).returncode, 0)
+        finished = self.records()[-1]
+        stale = dict(finished, status="interrupted", running_commit="unknown")
+        self.marker().write_text(json.dumps(stale, separators=(",", ":")) + "\n")
+        sha3 = self.push_commit("third")
+        result = self.run_remote(sha3, event="push")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("stale in-progress marker", result.stderr)
+        statuses = [(r["status"], r["deployed_sha"]) for r in self.records()]
+        self.assertEqual(statuses, [("healthy", sha2), ("healthy", sha3)], "no false interrupted record")
+        self.assertFalse(self.marker().exists())
+
+    def test_marker_without_matching_record_is_still_interrupted(self):
+        sha2 = self.push_commit("second")
+        self.assertEqual(self.run_remote(sha2).returncode, 0)
+        other = dict(self.records()[-1], status="interrupted", attempt_id="0123456789abcdef")
+        self.marker().write_text(json.dumps(other, separators=(",", ":")) + "\n")
+        sha3 = self.push_commit("third")
+        self.assertEqual(self.run_remote(sha3, event="push").returncode, 0)
+        self.assertEqual([r["status"] for r in self.records()], ["healthy", "interrupted", "healthy"])
+
+    def test_interrupted_run_is_recorded_even_when_the_checkout_is_dirty(self):
+        sha2 = self.push_commit("second")
+        self.assertEqual(self.run_remote(sha2).returncode, 0)
+        sha3 = self.push_commit("third")
+        self.kill_during_compose(sha3)
+        (self.server / "left-behind.tmp").write_text("partial\n")
+        result = self.run_remote(sha3, event="push")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("dirty checkout", result.stderr)
+        self.assertIn("interrupted", result.stderr.split("Refusing deployment:")[-1])
+        statuses = [(r["status"], r["deployed_sha"]) for r in self.records()]
+        self.assertEqual(statuses, [("healthy", sha2), ("interrupted", sha3)])
+        self.assertFalse(self.marker().exists())
+        (self.server / "left-behind.tmp").unlink()
+        result = self.run_remote(sha3, event="push")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([r["status"] for r in self.records()], ["healthy", "interrupted", "healthy"],
+                         "recorded exactly once")
 
     def test_corrupt_marker_refuses_before_any_change(self):
         sha2 = self.push_commit("second")

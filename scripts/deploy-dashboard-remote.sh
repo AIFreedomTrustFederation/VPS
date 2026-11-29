@@ -79,26 +79,51 @@ record = json.loads(line)
 assert "\n" not in line and isinstance(record, dict)
 assert record.get("status") == "interrupted"
 assert re.fullmatch(r"[0-9a-f]{40}", record.get("deployed_sha", ""))
+assert re.fullmatch(r"[0-9a-f]{16}", record.get("attempt_id", "0" * 16))
 ' "$INTERRUPTED_RECORD" 2> /dev/null || refuse "$IN_PROGRESS_FILE is corrupt; inspect it and the server before deploying"
+  # If that attempt's own record is already in the log, it finished and only the marker removal was
+  # lost (killed between the two). Recording it again as interrupted would be false.
+  if python3 -c '
+import json, sys
+attempt = json.loads(sys.argv[1]).get("attempt_id")
+if not attempt:
+    sys.exit(1)
+with open(sys.argv[2], encoding="utf-8") as log:
+    for line in log:
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(rec, dict) and rec.get("attempt_id") == attempt and rec.get("status") != "interrupted":
+            sys.exit(0)
+sys.exit(1)
+' "$INTERRUPTED_RECORD" "$LOG_FILE"; then
+    rm -f "$IN_PROGRESS_FILE" || refuse "cannot clear $IN_PROGRESS_FILE"
+    echo "Removed a stale in-progress marker: that deploy had already recorded its result." >&2
+    INTERRUPTED_RECORD=""
+  else
+    # Record it now, before any check of the checkout can refuse, so the evidence is never lost.
+    printf '%s\n' "$INTERRUPTED_RECORD" >> "$LOG_FILE" || refuse "cannot write provenance log"
+    rm -f "$IN_PROGRESS_FILE" || refuse "cannot clear $IN_PROGRESS_FILE"
+    echo "An earlier deploy was killed before it finished; recorded it as interrupted: $INTERRUPTED_RECORD" >&2
+  fi
 fi
+INTERRUPTED_HINT=""
+[ -z "$INTERRUPTED_RECORD" ] || INTERRUPTED_HINT=" (an earlier deploy was interrupted mid-change and has been recorded; inspect the server checkout)"
 
 cd "$APP_DIR"
 checkout_status=$(git status --porcelain --untracked-files=all) || refuse "cannot inspect remote checkout"
-[ -z "$checkout_status" ] || refuse "dirty checkout"
+[ -z "$checkout_status" ] || refuse "dirty checkout$INTERRUPTED_HINT"
 [ "$(git rev-parse --is-shallow-repository)" = "false" ] || refuse "shallow checkout: ancestry cannot be verified"
 PREVIOUS_SHA=$(git rev-parse --verify "HEAD^{commit}") || refuse "cannot read current revision"
 
-if [ -n "$INTERRUPTED_RECORD" ]; then
-  printf '%s\n' "$INTERRUPTED_RECORD" >> "$LOG_FILE" || refuse "cannot write provenance log"
-  rm -f "$IN_PROGRESS_FILE" || refuse "cannot clear $IN_PROGRESS_FILE"
-  echo "An earlier deploy was killed before it finished; recorded it as interrupted: $INTERRUPTED_RECORD" >&2
-fi
-
 STATUS="failed"
 RUNNING_COMMIT="unknown"
+ATTEMPT_ID=$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n') || refuse "cannot create attempt id"
+[[ "$ATTEMPT_ID" =~ ^[0-9a-f]{16}$ ]] || refuse "cannot create attempt id"
 record_line() { # status server_head running_commit -> one JSON line in $line
-  printf -v line '{"timestamp_utc":"%s","status":"%s","deployed_sha":"%s","previous_sha":"%s","server_head":"%s","running_commit":"%s","last_healthy_before":"%s","run_id":"%s","run_url":"%s","actor":"%s","event":"%s","rollback":%s}' \
-    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$DEPLOY_SHA" "$PREVIOUS_SHA" "$2" "$3" "$LAST_HEALTHY_BEFORE" "$RUN_ID" "$RUN_URL" "$ACTOR" "$EVENT" "$ROLLBACK"
+  printf -v line '{"timestamp_utc":"%s","status":"%s","deployed_sha":"%s","previous_sha":"%s","server_head":"%s","running_commit":"%s","last_healthy_before":"%s","run_id":"%s","run_url":"%s","actor":"%s","event":"%s","rollback":%s,"attempt_id":"%s"}' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$DEPLOY_SHA" "$PREVIOUS_SHA" "$2" "$3" "$LAST_HEALTHY_BEFORE" "$RUN_ID" "$RUN_URL" "$ACTOR" "$EVENT" "$ROLLBACK" "$ATTEMPT_ID"
 }
 write_record() {
   local rc=$?
