@@ -140,3 +140,18 @@ test('compose publishes the dashboard on loopback only', () => {
   assert.match(compose, /-\s*"127\.0\.0\.1:3000:3000"/);
   assert.doesNotMatch(compose, /-\s*"3000:3000"/);
 });
+
+test('sessions are unique, signed and expire independently of browser cookie lifetime', () => {
+  const now = 1800000000;
+  const first = policy.sessionValueForToken(TOKEN, now);
+  const second = policy.sessionValueForToken(TOKEN, now);
+  assert.notEqual(first, second);
+  assert.equal(policy.validSessionValue(first, TOKEN, now), true);
+  assert.equal(policy.validSessionValue(first, TOKEN, now + policy.SESSION_MAX_AGE_SECONDS - 1), true);
+  assert.equal(policy.validSessionValue(first, TOKEN, now + policy.SESSION_MAX_AGE_SECONDS), false);
+  assert.equal(policy.validSessionValue(first, 'rotated-token', now), false);
+  assert.equal(policy.validSessionValue(first, '', now), false);
+  assert.equal(policy.validSessionValue(first.replace(/^\d+/, String(now + policy.SESSION_MAX_AGE_SECONDS + 1)), TOKEN, now), false);
+  assert.equal(policy.validSessionValue(first.slice(0, -1) + (first.endsWith('a') ? 'b' : 'a'), TOKEN, now), false);
+  assert.equal(policy.validSessionValue('a'.repeat(64), TOKEN, now), false);
+});
