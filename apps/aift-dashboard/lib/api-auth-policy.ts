@@ -117,8 +117,19 @@ export function checkDashboardCredentials(input: ApiAuthInput, dashboardToken: s
   return { ok: false, status: 401, error: 'Sign in at /login, or send Authorization: Bearer <AIFT_DASHBOARD_TOKEN>.' };
 }
 
-/** Policy applied by proxy.ts to every /api request. Safe methods pass; mutating methods need credentials unless allowlisted. */
+/** Private reads containing conversations, terminal output or local file metadata. */
+export function isProtectedRead(input: ApiAuthInput): boolean {
+  const method = input.method.toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD') return false;
+  const path = normalizePath(input.pathname);
+  return path === '/api/local-action-logs' ||
+    path === '/api/webai/conversations' ||
+    path === '/api/webai/context';
+}
+
+/** Policy applied to every /api request. Private reads and non-exempt writes require credentials. */
 export function authorizeApiRequest(input: ApiAuthInput, dashboardToken: string): ApiAuthDecision {
+  if (isProtectedRead(input)) return checkDashboardCredentials(input, dashboardToken);
   if (!isMutatingMethod(input.method)) return { ok: true, via: 'safe-method' };
   if (isPublicMutatingRoute(input.method, input.pathname)) return { ok: true, via: 'public-route' };
   return checkDashboardCredentials(input, dashboardToken);

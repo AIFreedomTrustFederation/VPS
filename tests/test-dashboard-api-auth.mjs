@@ -155,3 +155,18 @@ test('sessions are unique, signed and expire independently of browser cookie lif
   assert.equal(policy.validSessionValue(first.slice(0, -1) + (first.endsWith('a') ? 'b' : 'a'), TOKEN, now), false);
   assert.equal(policy.validSessionValue('a'.repeat(64), TOKEN, now), false);
 });
+
+test('private conversation, context and terminal log reads require credentials', () => {
+  for (const pathname of ['/api/local-action-logs', '/api/webai/conversations', '/api/webai/context/']) {
+    for (const method of ['GET', 'HEAD', 'get']) {
+      const input = { ...base, pathname, method };
+      assert.equal(policy.authorizeApiRequest(input, TOKEN).status, 401);
+      assert.equal(policy.authorizeApiRequest(input, '').status, 503);
+      assert.equal(policy.authorizeApiRequest({ ...input, authorization: `Bearer ${TOKEN}` }, TOKEN).ok, true);
+      assert.equal(policy.authorizeApiRequest({ ...input, sessionCookie: policy.sessionValueForToken(TOKEN) }, TOKEN).ok, true);
+    }
+  }
+  for (const pathname of ['/api/health', '/api/dashboard-ready']) {
+    assert.equal(policy.authorizeApiRequest({ ...base, pathname, method: 'GET' }, TOKEN).ok, true);
+  }
+});
