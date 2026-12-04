@@ -70,9 +70,9 @@ COOLIFY_API_TOKEN=
 `proxy.ts` (the Next.js 16 replacement for `middleware.ts`) runs before every `/api` route. Every `POST`, `PUT`, `PATCH` and `DELETE` needs either:
 
 - `Authorization: Bearer <AIFT_DASHBOARD_TOKEN>` (scripts and automation), or
-- the `aift_dashboard_session` cookie set by signing in at `/login` (the dashboard UI in a browser). The cookie is HttpOnly and `SameSite=Strict`. It stores an HMAC derived from the token, not the token itself, and lasts 12 hours. Requests carrying it must come from the same origin. Rotating `AIFT_DASHBOARD_TOKEN` signs every browser out.
+- the `aift_dashboard_session` cookie set by signing in at `/login` (the dashboard UI in a browser). The cookie is HttpOnly and `SameSite=Strict`. It stores a random per-login nonce and expiration protected by an HMAC, not the token itself. The server enforces the 12-hour expiration independently of browser cookie storage. Older session cookies are rejected; sign in again after upgrading. Sign-out clears the browser cookie but does not revoke a copied session before expiry; rotate the dashboard token for global revocation. Requests carrying it must come from the same origin. Rotating `AIFT_DASHBOARD_TOKEN` signs every browser out.
 
-Only `POST /api/nodes/heartbeat` (checks `AIFT_NODE_TOKEN` itself) and `POST`/`DELETE /api/session` (sign-in and sign-out) skip that check. `GET` requests stay public. If `AIFT_DASHBOARD_TOKEN` is unset, every mutating API call returns `503`. Use a long random value, e.g. `openssl rand -hex 32`.
+Only `POST /api/nodes/heartbeat` (checks `AIFT_NODE_TOKEN` itself) and `POST`/`DELETE /api/session` (sign-in and sign-out) skip that check. `GET` and `HEAD` requests for `/api/local-action-logs`, `/api/webai/conversations`, and `/api/webai/context` now require the same credentials and are marked private/no-store. Sign in before using conversation history or terminal logs. Other read routes retain their existing policy pending a wider route inventory; health checks stay public. If `AIFT_DASHBOARD_TOKEN` is unset, every mutating API call returns `503`. Use a long random value, e.g. `openssl rand -hex 32`.
 
 ### Routes that run code on the node
 

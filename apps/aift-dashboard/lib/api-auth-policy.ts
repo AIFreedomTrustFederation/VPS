@@ -1,10 +1,10 @@
 // Pure request-authorization policy for the dashboard API.
 // Kept free of Next.js imports so tests can load it directly with Node's type stripping.
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 
 export const SESSION_COOKIE = 'aift_dashboard_session';
 export const SESSION_MAX_AGE_SECONDS = 12 * 60 * 60;
-const SESSION_CONTEXT = 'aift-dashboard-session-v1';
+const SESSION_CONTEXT = 'aift-dashboard-session-v2';
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
 // Mutating routes that skip the dashboard-token gate. Keep this list short:
@@ -36,9 +36,22 @@ export function safeEqual(provided: string, expected: string): boolean {
   return timingSafeEqual(a, b);
 }
 
-/** Cookie value derived from the dashboard token, so the raw token never sits in the browser. Rotating the token signs everyone out. */
-export function sessionValueForToken(token: string): string {
-  return createHmac('sha256', token).update(SESSION_CONTEXT).digest('hex');
+/** Each login gets a random nonce and a signed expiration enforced by the server. */
+export function sessionValueForToken(token: string, now = Math.floor(Date.now() / 1000)): string {
+  const payload = `${now + SESSION_MAX_AGE_SECONDS}.${randomBytes(32).toString('hex')}`;
+  const mac = createHmac('sha256', token).update(`${SESSION_CONTEXT}.${payload}`).digest('hex');
+  return `${payload}.${mac}`;
+}
+
+export function validSessionValue(cookie: string, token: string, now = Math.floor(Date.now() / 1000)): boolean {
+  if (!token) return false;
+  const match = /^(\d{1,12})\.([a-f0-9]{64})\.([a-f0-9]{64})$/.exec(cookie);
+  if (!match) return false;
+  const [, expiry, nonce, mac] = match;
+  const expires = Number(expiry);
+  if (!Number.isSafeInteger(expires) || expires <= now || expires > now + SESSION_MAX_AGE_SECONDS) return false;
+  const expected = createHmac('sha256', token).update(`${SESSION_CONTEXT}.${expiry}.${nonce}`).digest('hex');
+  return safeEqual(mac, expected);
 }
 
 export function isMutatingMethod(method: string): boolean {
@@ -92,7 +105,7 @@ export function checkDashboardCredentials(input: ApiAuthInput, dashboardToken: s
   }
 
   if (input.sessionCookie) {
-    if (!safeEqual(input.sessionCookie, sessionValueForToken(dashboardToken))) {
+    if (!validSessionValue(input.sessionCookie, dashboardToken)) {
       return { ok: false, status: 401, error: 'Your dashboard session is no longer valid. Sign in again at /login.' };
     }
     if (!isSameOrigin(input)) {
@@ -104,8 +117,19 @@ export function checkDashboardCredentials(input: ApiAuthInput, dashboardToken: s
   return { ok: false, status: 401, error: 'Sign in at /login, or send Authorization: Bearer <AIFT_DASHBOARD_TOKEN>.' };
 }
 
-/** Policy applied by proxy.ts to every /api request. Safe methods pass; mutating methods need credentials unless allowlisted. */
+/** Private reads containing conversations, terminal output or local file metadata. */
+export function isProtectedRead(input: ApiAuthInput): boolean {
+  const method = input.method.toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD') return false;
+  const path = normalizePath(input.pathname);
+  return path === '/api/local-action-logs' ||
+    path === '/api/webai/conversations' ||
+    path === '/api/webai/context';
+}
+
+/** Policy applied to every /api request. Private reads and non-exempt writes require credentials. */
 export function authorizeApiRequest(input: ApiAuthInput, dashboardToken: string): ApiAuthDecision {
+  if (isProtectedRead(input)) return checkDashboardCredentials(input, dashboardToken);
   if (!isMutatingMethod(input.method)) return { ok: true, via: 'safe-method' };
   if (isPublicMutatingRoute(input.method, input.pathname)) return { ok: true, via: 'public-route' };
   return checkDashboardCredentials(input, dashboardToken);
