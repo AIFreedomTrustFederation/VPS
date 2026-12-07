@@ -10,7 +10,7 @@
     "lint": "next lint"
   },
   "dependencies": {
-    "next": "16.4.6",
+    "next": "16.5.0",
     "react": "latest",
     "react-dom": "latest",
     "yaml": "latest"
@@ -20,7 +20,7 @@
     "@types/react": "latest",
     "@types/react-dom": "latest",
     "eslint": "latest",
-    "eslint-config-next": "16.4.6",
+    "eslint-config-next": "16.5.0",
     "typescript": "latest"
   }
 }
