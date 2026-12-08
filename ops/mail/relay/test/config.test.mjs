@@ -54,3 +54,20 @@ test('Mox webapi URL must be loopback', () => {
   assert.throws(() => new MoxClient({ baseUrl: 'https://mail.example.org/webapi/v0/', login: 'a', password: 'b' }), /loopback/);
   assert.doesNotThrow(() => new MoxClient({ baseUrl: 'http://127.0.0.1:1080/webapi/v0/', login: 'a', password: 'b' }));
 });
+
+test('a localhost sender is accepted only with MAIL_ALLOW_LOCALHOST_SENDER=1 (Termux loopback mode)', () => {
+  const { dir, put } = secretsDir();
+  try {
+    const env = {
+      MAIL_FROM: 'Booksmith AI <no-reply@localhost>',
+      MAIL_PUBLIC_BASE_URL: 'https://booksmith.aifreedomtrust.com',
+      MAIL_RELAY_HMAC_SECRET_FILE: put('hmac'),
+      MAIL_RELAY_HASH_KEY_FILE: put('hash'),
+      MOX_WEBHOOK_TOKEN_FILE: put('hook'),
+      MOX_WEBAPI_PASSWORD_FILE: put('pw'),
+    };
+    assert.throws(() => loadConfig(env), /sender_invalid|recipient_invalid/);
+    assert.throws(() => loadConfig({ ...env, MAIL_ALLOW_LOCALHOST_SENDER: '0' }), /sender_invalid|recipient_invalid/);
+    assert.equal(loadConfig({ ...env, MAIL_ALLOW_LOCALHOST_SENDER: '1' }).sender.address, 'no-reply@localhost');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

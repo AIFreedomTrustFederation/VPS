@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { validateMessage, normalizeBaseUrl, parseFrom, PolicyViolation } from '../src/policy.mjs';
+import { validateMessage, normalizeBaseUrl, parseFrom, normalizeRecipient, PolicyViolation } from '../src/policy.mjs';
 import { verificationLink, resetLink, emailChangeLink } from './fixtures/gateway/email.mjs';
 import { FROM, BASE, gatewayText, token } from './helpers.mjs';
 
@@ -67,4 +67,12 @@ test('plain text only, bounded subject and body, no header injection', () => {
 test('base URL must be https', () => {
   assert.throws(() => normalizeBaseUrl('http://booksmith.aifreedomtrust.com'));
   assert.throws(() => normalizeBaseUrl('not a url'));
+});
+
+test('parseFrom: localhost only with allowLocalhost, and recipients are never relaxed', () => {
+  assert.throws(() => parseFrom('no-reply@localhost'), PolicyViolation);
+  assert.equal(parseFrom('Booksmith AI <no-reply@localhost>', { allowLocalhost: true }).address, 'no-reply@localhost');
+  assert.throws(() => parseFrom('a@[127.0.0.1]', { allowLocalhost: true }), PolicyViolation);
+  assert.throws(() => parseFrom('a b@localhost', { allowLocalhost: true }), PolicyViolation);
+  assert.throws(() => normalizeRecipient('someone@localhost'), PolicyViolation);
 });

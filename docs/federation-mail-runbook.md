@@ -4,7 +4,7 @@ Status: **code only. Nothing is installed, no host exists, no DNS is published.*
 Every step below that buys, creates, publishes or sets a production secret is
 marked with its authorization class and needs the founder's explicit go.
 
-Module: `ops/mail/` (Compose, relay, Mox config templates, scripts).
+Module: `ops/mail/` (Compose, relay, Mox config templates, scripts, and `ops/mail/termux/` for the phone).
 Design source: the V45 Federation mail plan (FIAM-INFRA-01/02, ledger issue
 `AIFreedomTrustFederation/www.aifreedomtrust.com#82`).
 
@@ -48,7 +48,7 @@ Gateway compatibility: `FetchEmailSender` treats any 2xx as sent, times out at
   and a **PTR record we can set** to `mail.aifreedomtrust.com`.
 - 1–2 vCPU, 2 GB RAM, 20 GB+ disk, Debian 12/13 or Ubuntu 24.04, Docker Engine + Compose v2.
 - Encrypted disk or volume for `/opt/aift/mail` (Mox's queue holds bodies until delivery).
-- Not the Android/Termux node (`sacramento-node-001`): no static IP, no PTR, no port 25.
+- The Android/Termux node (`sacramento-node-001`) cannot be this host (no static IP, no PTR, no inbound port 25), but it runs the same relay and Mox for loopback/dev tests: section 10. The layer is portable: section 11.
 - Providers excluded or slow for port 25: DigitalOcean, GCP, Azure (blocked);
   AWS (request form); Hetzner (unblock request after about a month and a paid invoice);
   Linode (ticket). Scaleway: unblock in the console after identity verification.
@@ -200,3 +200,119 @@ If a step fails: hold the cap (set `AIFT_MAIL_WARMUP_START` later), investigate,
 State to back up: `/opt/aift/mail/mox/config` (incl. DKIM private keys, 0600,
 encrypted backup only), `/opt/aift/mail/mox/data`, `/opt/aift/secrets/mail`.
 `relay-state` can be lost safely (caps reset, suppression re-learned from Mox).
+
+## 10. Termux on the phone (`sacramento-node-001`): dev/test node, no Docker, no root
+
+Decision (owner, 2026-12-08): no server purchase for now. The Federation VPS layer
+is provider-agnostic, and the founder starts it from Termux on his Android phone.
+Everything is under `ops/mail/termux/` (see its `README.md` for the file list).
+
+### What works on the phone, and what cannot
+
+| Works | Cannot, and why |
+|---|---|
+| The signed relay (HMAC, replay, policy, caps, kill switch), unchanged | Binding ports below 1024 (25, 80, 443, 465, 587, 993): Android gives apps no `CAP_NET_BIND_SERVICE` without root. Mox listens on **high loopback ports** only: SMTP 1025, HTTP 1080, metrics 1081 (relay 8787) |
+| Mox sending path (webapi `Send`, queue, DKIM signing) | Receiving mail from the internet (inbound 25): impossible without root or a port forward on a host that has a public address |
+| **Loopback mode**: Mox delivers only to a local mailbox on the phone; the whole Worker→relay→Mox path is proven end to end | Mobile data sits behind carrier-grade NAT (CGNAT): no inbound connections, a shared and changing address, no PTR we control, poor sender reputation |
+| `preflight`: tells you honestly whether this phone could ever deliver | The gateway Worker reaching the phone: nothing public listens. The Worker would need a tunnel (A2, not done). Loopback mode simulates the Worker with the byte-pinned `FetchEmailSender` test fixture instead |
+| Live (outbound-only) mode, **gated** by a fresh `CAN DELIVER DIRECTLY` verdict | Boot autostart: none. Termux is started by hand; `termux-wake-lock` + `nohup` keep it alive while Android allows it |
+
+Expected preflight result on a phone: **DEV/TEST NODE ONLY** (port 25 is usually
+blocked outbound on mobile, the address is CGNAT, and there is no PTR). That is
+fine: loopback mode is the point. Real delivery needs section 11.
+
+### Commands, in order (Termux; nothing needs root; nothing leaves the phone in step 3-5)
+
+```bash
+# 1. One-time: git, then the repo on the feature branch (no PR exists yet)
+pkg update -y && pkg install -y git
+git clone --branch feat/federation-mail-relay https://github.com/AIFreedomTrustFederation/VPS.git ~/VPS
+cd ~/VPS
+# 2. Install: pkg deps, Node 22+, Mox arm64 binary (SHA-256 verified), secret files (0600)
+bash ops/mail/termux/aift-mail-termux-install.sh
+# 3. Preflight: read-only, sends no mail
+bash ops/mail/termux/aift-mail-termux-preflight.sh
+# 4. Start loopback mode (relay + Mox on 127.0.0.1)
+bash ops/mail/termux/aift-mail-termux-start.sh loopback
+# 5. Prove Worker -> relay -> Mox -> local mailbox, plus every rejection path
+bash ops/mail/termux/aift-mail-termux-loopback-test.sh
+# Anytime
+bash ops/mail/termux/aift-mail-termux-status.sh
+bash ops/mail/termux/aift-mail-termux-killswitch.sh on     # or off / status
+bash ops/mail/termux/aift-mail-termux-stop.sh
+```
+
+Home is `~/.aift-sacramento-node-001/mail` (override with `AIFT_MAIL_HOME`):
+`bin/mox`, `secrets/` (0700, files 0600, never printed), `logs/`, `run/`,
+`relay-state/`, `loopback/`, `preflight.json`.
+
+### How the loopback proof works, and its three honest caveats
+
+- **Sender is `no-reply@localhost` in loopback mode.** Mox's local test mode
+  exempts only the domain `localhost` from its DNS check of the sender domain
+  (Mox otherwise answers `451`/`550` to its own loopback delivery). The relay
+  accepts a `localhost` sender only when `MAIL_ALLOW_LOCALHOST_SENDER=1`, which
+  only the loopback start path sets; recipients are never relaxed. Everything else
+  (signature, replay, link allowlist, caps, kill switch, Mox webapi, queue, webhooks)
+  is the production code. The production sender `no-reply@mail.aifreedomtrust.com`
+  is exercised only on a real host.
+- **Mox still needs a DNS answer, not mail traffic.** Mox's SMTP server looks up the
+  sender domain even for `localhost`. Plain Termux has no `/etc/resolv.conf`, which a
+  static Go binary needs, so `start` runs Mox under `proot` with Termux's
+  `resolv.conf` bound in (`pkg install proot` is part of the installer; opt out with
+  `AIFT_MOX_NO_PROOT=1`). The phone therefore needs **any working Wi-Fi or data
+  connection for DNS**; in airplane mode loopback delivery fails with `451` and the
+  relay unit tests are what you can run. UNVERIFIED on a real device.
+- **Mox logs envelope addresses at info level** (it is an MTA). The relay's own log
+  and state never contain the recipient, and no log or state file ever contains a
+  link or token (the loopback test checks both). The `localserve` banner in
+  `mox.log` prints Mox's stale default passwords; the start script replaces the
+  account passwords with the secret files, so those banner values do not work.
+
+### Live (outbound-only) mode: gated, probably never on a phone
+
+`aift-mail-termux-start.sh live` refuses unless `preflight.json` is under 60
+minutes old and says `CAN DELIVER DIRECTLY` (outbound 25 open, global non-CGNAT
+public IP, forward-confirmed PTR equal to `AIFT_MAIL_HOSTNAME`). Even then it
+creates the relay kill file first, so nothing sends until you run
+`aift-mail-termux-killswitch.sh off`, and it still needs DNS (A2), warm-up and the
+founder's go (sections 4, 7, 8). It needs your own `live/config/domains.conf` and
+`live/tls/local.{crt,key}`. The live template is **UNTESTED**; treat it as a
+starting point, not a supported path.
+
+### Security notes for the phone
+
+- Secrets are files (0600). The relay reads them from file paths (not from the
+  environment), account passwords are set from stdin, and the scripts print only the
+  fact that a file was made. The two webhook tokens are also written into Mox's
+  generated config files, which are 0600 in a 0700 directory.
+- All listeners are `127.0.0.1`. Other apps on the phone can still reach loopback;
+  that is why the relay requires HMAC and Mox requires basic auth.
+- Mox's queue holds message bodies until delivery; Android app storage is private to
+  Termux unless `termux-setup-storage` is used (do not point `AIFT_MAIL_HOME` at shared storage).
+
+## 11. Moving to a mail-capable host later (the layer stays portable)
+
+Nothing in the relay is phone-specific. The phone and the host differ only in the
+wrapper around the same two programs:
+
+| Piece | Phone (Termux) | Mail-capable host (sections 2-9) |
+|---|---|---|
+| Relay | `node ops/mail/relay/src/main.mjs` via `aift-mail-termux-start.sh` | same code, in the `relay` container |
+| Mox | `mox localserve` (loopback) or `mox serve` on high ports | `mox serve` with `ops/mail/mox/*.template`, ports 25/443 |
+| Secret files | `secrets/relay-hmac-secret`, `relay-hash-key`, `mox-webhook-token`, `mox-webapi-password` | identical names via `aift-mail-secrets-init.sh` |
+| Sender | `no-reply@localhost` (loopback) | `Booksmith AI <no-reply@mail.aifreedomtrust.com>` |
+| Kill switch | `KILL` file in `relay-state/` | same file, `aift-mail-killswitch.sh` |
+| Tests | `loopback-test.sh`, `npm run test:mail` | `npm run test:mail`, section 7 |
+
+Move checklist (each A-class step needs its own go):
+
+1. **Choose a host** (A3): static IPv4, outbound 25 open or unblockable, settable PTR (section 2). Run `aift-mail-termux-preflight.sh` equivalent there: `node ops/mail/termux/preflight.mjs` works on any host with Node 22 and must say `CAN DELIVER DIRECTLY`.
+2. **Do not copy the phone's secrets.** Create fresh ones with `aift-mail-secrets-init.sh` (they are cheap). `relay-hmac-secret` is the only value the gateway Worker also holds (A2).
+3. Follow sections 3-8 unchanged. Generate DKIM keys on the new host. Phone loopback keys are throwaway and were never published.
+4. Keep the relay's `relay-state/` only if you want the caps and suppression list; it can be lost safely.
+5. Retire the phone side: `aift-mail-termux-stop.sh`, then delete `~/.aift-sacramento-node-001/mail` (the secrets and Mox queue).
+6. The phone stays useful as the offline regression rig: `loopback-test.sh` is how you re-prove the path after any relay change.
+
+If you later want the gateway Worker to reach a phone-hosted relay (not recommended), it
+needs a tunnel (A2) and the same HMAC; inbound mail would still be impossible.

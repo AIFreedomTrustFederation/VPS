@@ -1,0 +1,124 @@
+# shellcheck shell=bash disable=SC2034
+# Shared helpers for the Termux bring-up of the Federation mail layer.
+# Sourced by the aift-mail-termux-*.sh scripts. No Docker, no root.
+# Paths follow the VPS runtime contract: AIFT_HOME is ~/.aift-<node-name>.
+
+AIFT_MAIL_TERMUX_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+AIFT_MAIL_REPO_ROOT="$(cd "$AIFT_MAIL_TERMUX_DIR/../../.." && pwd)"
+
+AIFT_NODE_NAME="${NODE_NAME:-sacramento-node-001}"
+AIFT_MAIL_HOME="${AIFT_MAIL_HOME:-$HOME/.aift-$AIFT_NODE_NAME/mail}"
+AIFT_MAIL_BIN_DIR="$AIFT_MAIL_HOME/bin"
+AIFT_MAIL_SECRETS_DIR="$AIFT_MAIL_HOME/secrets"
+AIFT_MAIL_LOG_DIR="$AIFT_MAIL_HOME/logs"
+AIFT_MAIL_RUN_DIR="$AIFT_MAIL_HOME/run"
+AIFT_MAIL_RELAY_STATE_DIR="$AIFT_MAIL_HOME/relay-state"
+AIFT_MAIL_LOOPBACK_DIR="$AIFT_MAIL_HOME/loopback"
+AIFT_MAIL_LIVE_DIR="$AIFT_MAIL_HOME/live"
+AIFT_MAIL_PREFLIGHT_FILE="$AIFT_MAIL_HOME/preflight.json"
+AIFT_MOX_BIN="${AIFT_MOX_BIN:-$AIFT_MAIL_BIN_DIR/mox}"
+
+# Same values the gateway Worker uses (EMAIL_FROM, EMAIL_PUBLIC_BASE_URL).
+AIFT_MAIL_FROM="${AIFT_MAIL_FROM:-Booksmith AI <no-reply@mail.aifreedomtrust.com>}"
+AIFT_MAIL_PUBLIC_BASE_URL="${AIFT_MAIL_PUBLIC_BASE_URL:-https://booksmith.aifreedomtrust.com}"
+AIFT_MOX_WEBAPI_LOGIN="${AIFT_MOX_WEBAPI_LOGIN:-no-reply@mail.aifreedomtrust.com}"
+# Loopback mode sends as no-reply@localhost: Mox's local test mode exempts only the
+# domain "localhost" from its DNS check of the sender domain, so this is what lets
+# the whole path run with no internet and no DNS records.
+AIFT_MAIL_LOOPBACK_FROM="${AIFT_MAIL_LOOPBACK_FROM:-Booksmith AI <no-reply@localhost>}"
+
+# High, unprivileged ports only: Android cannot bind below 1024 without root.
+AIFT_RELAY_PORT="${AIFT_RELAY_PORT:-8787}"
+AIFT_MOX_HTTP_PORT="${AIFT_MOX_HTTP_PORT:-1080}"
+AIFT_MOX_METRICS_PORT="${AIFT_MOX_METRICS_PORT:-1081}"
+AIFT_MOX_SMTP_PORT="${AIFT_MOX_SMTP_PORT:-1025}"
+AIFT_INCOMING_SINK_PORT="${AIFT_INCOMING_SINK_PORT:-8789}"
+
+say() { printf '\n[AIFT mail] %s\n' "$*"; }
+warn() { printf '[AIFT mail] WARNING: %s\n' "$*" >&2; }
+die() { printf '[AIFT mail] ERROR: %s\n' "$*" >&2; exit 1; }
+
+# Secrets are created as files (0600, directory 0700) and are never printed.
+secret_path() { printf '%s/%s' "$AIFT_MAIL_SECRETS_DIR" "$1"; }
+
+ensure_dirs() {
+  umask 077
+  mkdir -p "$AIFT_MAIL_HOME" "$AIFT_MAIL_BIN_DIR" "$AIFT_MAIL_SECRETS_DIR" \
+    "$AIFT_MAIL_LOG_DIR" "$AIFT_MAIL_RUN_DIR" "$AIFT_MAIL_RELAY_STATE_DIR"
+  chmod 700 "$AIFT_MAIL_HOME" "$AIFT_MAIL_SECRETS_DIR" "$AIFT_MAIL_RELAY_STATE_DIR" \
+    "$AIFT_MAIL_LOG_DIR" "$AIFT_MAIL_RUN_DIR"
+}
+
+random_hex32() {
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex 32
+  else
+    head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'
+    echo
+  fi
+}
+
+make_secret() {
+  local path
+  path="$(secret_path "$1")"
+  if [ -e "$path" ]; then
+    chmod 600 "$path"
+    return 0
+  fi
+  ( umask 077; random_hex32 >"$path" )
+  chmod 600 "$path"
+  say "created secret file $1 (0600); value not shown"
+}
+
+ensure_secrets() {
+  ensure_dirs
+  local name
+  for name in relay-hmac-secret relay-hash-key mox-webhook-token \
+    mox-webapi-password mox-mailbox-password mox-incoming-token; do
+    make_secret "$name"
+  done
+}
+
+node_major() {
+  node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0
+}
+
+require_node() {
+  command -v node >/dev/null 2>&1 || die "node not found (run aift-mail-termux-install.sh)"
+  [ "$(node_major)" -ge 22 ] || die "Node 22+ required, found $(node --version)"
+}
+
+require_mox() {
+  [ -x "$AIFT_MOX_BIN" ] || die "Mox binary not found at $AIFT_MOX_BIN (run aift-mail-termux-install.sh)"
+}
+
+pid_file() { printf '%s/%s.pid' "$AIFT_MAIL_RUN_DIR" "$1"; }
+
+is_running() {
+  local pf pid
+  pf="$(pid_file "$1")"
+  [ -f "$pf" ] || return 1
+  pid="$(cat "$pf" 2>/dev/null || true)"
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+# Wait until a URL answers 200 (loopback only), up to $2 seconds.
+wait_for_http() {
+  local url="$1" tries="${2:-30}" i
+  for ((i = 0; i < tries; i++)); do
+    if [ "$(curl -s -o /dev/null -m 2 -w '%{http_code}' "$url" 2>/dev/null)" = "200" ]; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# Keep each log under ~5 MB: rotate once at start. Relay logs hold no bodies,
+# Mox is run at "info" level.
+rotate_log() {
+  local f="$1"
+  if [ -f "$f" ] && [ "$(wc -c <"$f")" -gt 5242880 ]; then
+    mv -f "$f" "$f.1"
+  fi
+}

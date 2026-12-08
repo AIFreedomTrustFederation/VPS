@@ -19,7 +19,7 @@ function readSecretFile(path, { required = true, label }) {
 export function loadConfig(env = process.env) {
   if (!env.MAIL_FROM) throw new Error('MAIL_FROM is required');
   if (!env.MAIL_PUBLIC_BASE_URL) throw new Error('MAIL_PUBLIC_BASE_URL is required');
-  const sender = { raw: env.MAIL_FROM, ...parseFrom(env.MAIL_FROM) };
+  const sender = { raw: env.MAIL_FROM, ...parseFrom(env.MAIL_FROM, { allowLocalhost: env.MAIL_ALLOW_LOCALHOST_SENDER === '1' }) };
   const hmacSecrets = [
     readSecretFile(env.MAIL_RELAY_HMAC_SECRET_FILE, { label: 'MAIL_RELAY_HMAC_SECRET' }),
     readSecretFile(env.MAIL_RELAY_HMAC_SECRET_NEXT_FILE, { required: false, label: 'MAIL_RELAY_HMAC_SECRET_NEXT' }),

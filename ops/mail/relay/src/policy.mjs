@@ -36,13 +36,18 @@ export function normalizeRecipient(value) {
 }
 
 // "Display Name <addr@example.com>" or "addr@example.com".
-export function parseFrom(value) {
+// allowLocalhost is for Termux loopback mode ONLY (MAIL_ALLOW_LOCALHOST_SENDER=1):
+// Mox's local test mode exempts just the domain "localhost" from its DNS check of
+// the sender domain, so the offline end-to-end test sends as no-reply@localhost.
+// Recipients are never relaxed.
+export function parseFrom(value, { allowLocalhost = false } = {}) {
   if (typeof value !== 'string') throw new PolicyViolation('sender_invalid');
   const trimmed = value.trim();
   const angle = /^(.*?)\s*<([^<>\s]+)>$/.exec(trimmed);
   const name = angle ? angle[1].replace(/^"|"$/g, '').trim() : '';
   const address = angle ? angle[2] : trimmed;
   if (/[\r\n<>]/.test(name)) throw new PolicyViolation('sender_invalid');
+  if (allowLocalhost && /^[a-z0-9._+-]{1,64}@localhost$/i.test(address)) return { name, address: address.toLowerCase() };
   return { name, address: normalizeRecipient(address) };
 }
 
