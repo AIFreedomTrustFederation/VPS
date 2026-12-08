@@ -1,0 +1,58 @@
+# AIFT target settings for mox.conf (static config). NOT a complete file.
+# Start from the file `mox quickstart` generates on the mail host, then make its
+# Listeners match this shape. Mox's sconf format requires TAB indentation.
+# Placeholders: {{PUBLIC_IP4}} (and optionally {{PUBLIC_IP6}}). No secrets here.
+# Validate with: mox config test   (see docs/federation-mail-runbook.md)
+#
+# Hostname must equal the PTR of {{PUBLIC_IP4}} and the SMTP EHLO name.
+Hostname: mail.aifreedomtrust.com
+Listeners:
+	public:
+		IPs:
+			- {{PUBLIC_IP4}}
+		# Add {{PUBLIC_IP6}} ONLY after an IPv6 PTR is set at the provider.
+		TLS:
+			ACME: letsencrypt
+		# Inbound mail (bounces/DSNs, DMARC and TLS reports). Port 25.
+		SMTP:
+			Enabled: true
+		# Human mail clients are not part of phase 1: keep submission and IMAP off
+		# on the public IP. Operators use webmail/admin via SSH port-forward instead.
+		Submissions:
+			Enabled: false
+		IMAPS:
+			Enabled: false
+		AutoconfigHTTPS:
+			Enabled: false
+		# Serves https://mta-sts.mail.aifreedomtrust.com/.well-known/mta-sts.txt
+		MTASTSHTTPS:
+			Enabled: true
+		# WebserverHTTPS carries the WebHandlers from domains.conf, i.e. the relay
+		# hostname relay.mail.aifreedomtrust.com -> 127.0.0.1:8787 (/v1/send only).
+		WebserverHTTP:
+			Enabled: true
+		WebserverHTTPS:
+			Enabled: true
+	internal:
+		IPs:
+			- 127.0.0.1
+			- ::1
+		Hostname: localhost
+		# Loopback only. Reach admin/webmail through an SSH tunnel, never publicly.
+		AccountHTTP:
+			Enabled: true
+			Port: 1080
+		AdminHTTP:
+			Enabled: true
+			Port: 1080
+		WebmailHTTP:
+			Enabled: true
+			Port: 1080
+		# The relay calls POST http://127.0.0.1:1080/webapi/v0/Send
+		WebAPIHTTP:
+			Enabled: true
+			Port: 1080
+		# /health for the Compose healthcheck, /metrics for monitoring (loopback).
+		MetricsHTTP:
+			Enabled: true
+			Port: 8010
