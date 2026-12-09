@@ -16,7 +16,11 @@
     // Comma-separated addresses Email Routing may deliver to this Worker. Empty = reject all.
     "MAIL_INBOUND_ADDRESSES": "",
     // Kill switch (also D1 control.disabled='1'). Unlocked 2026-12-08 22:41 PST on the founder's authorization; set "1" to stop sending.
-    "MAIL_RELAY_DISABLED": "0"
+    "MAIL_RELAY_DISABLED": "0",
+    // Per-program sender identities that are switched ON (comma list from the table in src/policy.mjs:
+    // booksmith, hermes, mysterion, aetherion). Empty = default deny: only MAIL_FROM can be sent.
+    // Enable one at a time, after the checks in docs/federation-mail-cloudflare.md section 13.
+    "MAIL_SENDER_IDENTITIES": ""
   },
   "d1_databases": [
     {
@@ -26,10 +30,20 @@
       "migrations_dir": "migrations"
     }
   ],
-  // Defence in depth: this binding can only send from the one fixed sender.
+  // Defence in depth: this binding can only send from the Federation sender addresses below. The
+  // extra four are NOT usable until MAIL_SENDER_IDENTITIES enables them (policy.mjs is the gate).
   // Recipients are limited by the plan (verified destination addresses on Workers Free).
   "send_email": [
-    { "name": "EMAIL", "allowed_sender_addresses": ["no-reply@mail.aifreedomtrust.com"] }
+    {
+      "name": "EMAIL",
+      "allowed_sender_addresses": [
+        "no-reply@mail.aifreedomtrust.com",
+        "booksmith@mail.aifreedomtrust.com",
+        "hermes@mail.aifreedomtrust.com",
+        "mysterion@mail.aifreedomtrust.com",
+        "aetherion@mail.aifreedomtrust.com"
+      ]
+    }
   ],
   // Daily prune of replay cache / send history (Workers Free allows 5 cron triggers per account).
   "triggers": { "crons": ["17 3 * * *"] }
