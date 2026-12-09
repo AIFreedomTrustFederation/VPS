@@ -1,0 +1,159 @@
+{
+  "name": "aift-network",
+  "services": {
+    "node-a": {
+      "image": "ipfs/kubo@${AIFT_KUBO_IMAGE_DIGEST:?Set a verified Kubo 0.43.1 image digest}",
+      "entrypoint": [
+        "/bin/sh",
+        "/aift/start.sh"
+      ],
+      "command": [],
+      "user": "${AIFT_NETWORK_UID:?Set host uid}:${AIFT_NETWORK_GID:?Set host gid}",
+      "environment": {
+        "IPFS_PATH": "/data/ipfs",
+        "HOME": "/data/ipfs",
+        "LIBP2P_FORCE_PNET": "1"
+      },
+      "init": true,
+      "restart": "no",
+      "read_only": true,
+      "cap_drop": [
+        "ALL"
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "pids_limit": 128,
+      "mem_limit": "${AIFT_NETWORK_MEMORY_LIMIT:-384m}",
+      "cpus": 0.75,
+      "tmpfs": [
+        "/tmp:rw,nosuid,nodev,noexec,size=32m"
+      ],
+      "networks": [
+        "private"
+      ],
+      "volumes": [
+        {
+          "type": "bind",
+          "source": "${AIFT_NETWORK_ROOT:?Set private state root}/node-a",
+          "target": "/data/ipfs",
+          "bind": {
+            "create_host_path": false
+          }
+        },
+        {
+          "type": "bind",
+          "source": "${AIFT_NETWORK_ROOT:?Set private state root}/swarm.key",
+          "target": "/run/aift/swarm.key",
+          "read_only": true,
+          "bind": {
+            "create_host_path": false
+          }
+        },
+        {
+          "type": "bind",
+          "source": "./start.sh",
+          "target": "/aift/start.sh",
+          "read_only": true,
+          "bind": {
+            "create_host_path": false
+          }
+        }
+      ],
+      "healthcheck": {
+        "test": [
+          "CMD",
+          "ipfs",
+          "--timeout=5s",
+          "swarm",
+          "peers"
+        ],
+        "interval": "10s",
+        "timeout": "8s",
+        "retries": 6,
+        "start_period": "20s"
+      }
+    },
+    "node-b": {
+      "image": "ipfs/kubo@${AIFT_KUBO_IMAGE_DIGEST:?Set a verified Kubo 0.43.1 image digest}",
+      "profiles": [
+        "lab"
+      ],
+      "entrypoint": [
+        "/bin/sh",
+        "/aift/start.sh"
+      ],
+      "command": [],
+      "user": "${AIFT_NETWORK_UID:?Set host uid}:${AIFT_NETWORK_GID:?Set host gid}",
+      "environment": {
+        "IPFS_PATH": "/data/ipfs",
+        "HOME": "/data/ipfs",
+        "LIBP2P_FORCE_PNET": "1"
+      },
+      "init": true,
+      "restart": "no",
+      "read_only": true,
+      "cap_drop": [
+        "ALL"
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "pids_limit": 128,
+      "mem_limit": "${AIFT_NETWORK_MEMORY_LIMIT:-384m}",
+      "cpus": 0.75,
+      "tmpfs": [
+        "/tmp:rw,nosuid,nodev,noexec,size=32m"
+      ],
+      "networks": [
+        "private"
+      ],
+      "volumes": [
+        {
+          "type": "bind",
+          "source": "${AIFT_NETWORK_ROOT:?Set private state root}/node-b",
+          "target": "/data/ipfs",
+          "bind": {
+            "create_host_path": false
+          }
+        },
+        {
+          "type": "bind",
+          "source": "${AIFT_NETWORK_ROOT:?Set private state root}/swarm.key",
+          "target": "/run/aift/swarm.key",
+          "read_only": true,
+          "bind": {
+            "create_host_path": false
+          }
+        },
+        {
+          "type": "bind",
+          "source": "./start.sh",
+          "target": "/aift/start.sh",
+          "read_only": true,
+          "bind": {
+            "create_host_path": false
+          }
+        }
+      ],
+      "healthcheck": {
+        "test": [
+          "CMD",
+          "ipfs",
+          "--timeout=5s",
+          "swarm",
+          "peers"
+        ],
+        "interval": "10s",
+        "timeout": "8s",
+        "retries": 6,
+        "start_period": "20s"
+      }
+    }
+  },
+  "networks": {
+    "private": {
+      "internal": true
+    }
+  }
+}

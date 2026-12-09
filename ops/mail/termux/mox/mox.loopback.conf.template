@@ -1,0 +1,48 @@
+# AIFT Termux LOOPBACK mode: static config (mox.conf), sconf format, TAB indented.
+# Used with `mox localserve`, which delivers EVERY outgoing message back to this
+# same Mox instance and never connects to a destination server. So nothing
+# leaves the phone, and no internet is required.
+# Placeholders are filled by aift-mail-termux-start.sh. No secrets live here.
+#   {{UID}}  numeric uid of the Termux user (Mox does not switch users when not root)
+DataDir: .
+LogLevel: info
+Hostname: localhost
+User: {{UID}}
+Pedantic: true
+TLS:
+	CA:
+		AdditionalToSystem: true
+		CertFiles:
+			- localhost.crt
+Listeners:
+	local:
+		# 127.0.0.1 only. Android has no root-free way to bind < 1024, hence high ports.
+		IPs:
+			- 127.0.0.1
+		TLS:
+			KeyCerts:
+				-
+					CertFile: localhost.crt
+					KeyFile: localhost.key
+		SMTP:
+			Enabled: true
+			Port: {{SMTP_PORT}}
+		AccountHTTP:
+			Enabled: true
+			Port: {{HTTP_PORT}}
+			Path: /account/
+		WebmailHTTP:
+			Enabled: true
+			Port: {{HTTP_PORT}}
+			Path: /webmail/
+		# The relay calls POST http://127.0.0.1:{{HTTP_PORT}}/webapi/v0/Send
+		WebAPIHTTP:
+			Enabled: true
+			Port: {{HTTP_PORT}}
+			Path: /webapi/
+		MetricsHTTP:
+			Enabled: true
+			Port: {{METRICS_PORT}}
+Postmaster:
+	Account: mox
+	Mailbox: Inbox

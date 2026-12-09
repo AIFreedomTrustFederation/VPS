@@ -1,0 +1,36 @@
+// Federation mail Worker (free plan). Deployed 2026-12-08; kill switch OFF since 22:41 PST. See docs/federation-mail-cloudflare.md.
+// No secret values here:
+//   wrangler secret put MAIL_RELAY_HMAC_SECRET | MAIL_RELAY_HASH_KEY | MAIL_FORWARD_TO
+{
+  "name": "aift-mail",
+  "main": "src/index.mjs",
+  "compatibility_date": "2026-12-08",
+  // Use the free workers.dev URL for the gateway -> Worker call; no DNS record is needed.
+  "workers_dev": true,
+  "vars": {
+    "MAIL_FROM": "AI Freedom Trust Federation <no-reply@mail.aifreedomtrust.com>",
+    "MAIL_PUBLIC_BASE_URL": "https://booksmith.aifreedomtrust.com",
+    // YYYY-MM-DD (UTC). Empty = most conservative cap (10/day). Set when sending starts.
+    "MAIL_WARMUP_START": "",
+    "MAIL_DAILY_CAP_MAX": "100",
+    // Comma-separated addresses Email Routing may deliver to this Worker. Empty = reject all.
+    "MAIL_INBOUND_ADDRESSES": "",
+    // Kill switch (also D1 control.disabled='1'). Unlocked 2026-12-08 22:41 PST on the founder's authorization; set "1" to stop sending.
+    "MAIL_RELAY_DISABLED": "0"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "aift-mail",
+      "database_id": "e44f5d5b-7d50-454d-817a-caa3f8ceadfa",
+      "migrations_dir": "migrations"
+    }
+  ],
+  // Defence in depth: this binding can only send from the one fixed sender.
+  // Recipients are limited by the plan (verified destination addresses on Workers Free).
+  "send_email": [
+    { "name": "EMAIL", "allowed_sender_addresses": ["no-reply@mail.aifreedomtrust.com"] }
+  ],
+  // Daily prune of replay cache / send history (Workers Free allows 5 cron triggers per account).
+  "triggers": { "crons": ["17 3 * * *"] }
+}

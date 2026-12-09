@@ -1,0 +1,11 @@
+{
+  "name": "aift-mail-worker",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Federation mail on Cloudflare (free plan): signed outbound policy Worker + Email Routing inbound handler. Scaffold: not deployed.",
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}

@@ -12,7 +12,7 @@
     "test": "npm run qa:local",
     "lint": "npm run lint:structure",
     "lint:structure": "npm run verify:structure",
-    "qa:local": "npm run verify:structure && npm run verify:sources && npm run verify:installer-registry && npm run test:installer-registry && node --test tests/test-dashboard-router.mjs && node --test tests/test-dashboard-compose-auth.mjs && node --test tests/test-dashboard-dependency-lock.mjs && node --experimental-strip-types --test tests/test-dashboard-api-auth.mjs && npm --workspace apps/aift-desktop test",
+    "qa:local": "npm run verify:structure && npm run verify:sources && npm run verify:installer-registry && npm run test:installer-registry && node --test tests/test-dashboard-router.mjs && node --test tests/test-dashboard-compose-auth.mjs && node --test tests/test-dashboard-dependency-lock.mjs && node --experimental-strip-types --test tests/test-dashboard-api-auth.mjs && npm run test:mail && npm run test:network && npm --workspace apps/aift-desktop test",
     "test:installer-registry": "node --test tests/test-installer-order.mjs",
     "verify:structure": "node scripts/aift-verify-structure.mjs",
     "verify:sources": "node scripts/aift-verify-sources.mjs",
@@ -24,6 +24,8 @@
     "desktop:build:win": "npm --workspace apps/aift-desktop run build:win",
     "node-agent:build": "npm --workspace apps/aift-node-agent run build",
     "android:sync": "bash scripts/aift-android-runtime-bootstrap.sh",
-    "android:build": "bash scripts/aift-build-android-runtime.sh"
+    "android:build": "bash scripts/aift-build-android-runtime.sh",
+    "test:mail": "node --test 'ops/mail/relay/test/*.test.mjs' 'ops/mail/termux/test/*.test.mjs' 'cloudflare/mail-worker/test/*.test.mjs' && python3 -B tests/test-mail-compose.py && python3 -B tests/test-mail-termux.py",
+    "test:network": "sh -n ops/network/start.sh && bash -n ops/network/smoke.sh && python3 -B tests/test-network-compose.py"
   }
 }

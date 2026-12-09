@@ -1,0 +1,43 @@
+# AIFT Termux LIVE (outbound-only) mode: static config template, TAB indented.
+# ONLY for a node whose preflight verdict is "CAN DELIVER DIRECTLY". A phone almost
+# never qualifies (see docs/federation-mail-runbook.md, Termux section).
+# Differences from ops/mail/mox/mox.conf.template (the real host):
+#   * no public listener, no ACME, no ports 25/80/443 (Android cannot bind them
+#     without root, and inbound is not reachable on a phone anyway)
+#   * SMTP only on 127.0.0.1:{{SMTP_PORT}} (loopback, not reachable from outside)
+#   * the sender still delivers OUTBOUND straight to each recipient's MX
+# Placeholders are filled on the phone by aift-mail-termux-start.sh live:
+#   {{UID}} {{SMTP_PORT}} {{HTTP_PORT}} {{METRICS_PORT}} {{CA_FILE}}
+# The domains.conf is the production template: ops/mail/mox/domains.conf.template
+# (DKIM keys generated ON THE PHONE with `mox dkim genrsa` / `mox dkim gened25519`).
+DataDir: ../data
+LogLevel: info
+Hostname: mail.aifreedomtrust.com
+User: {{UID}}
+TLS:
+	CA:
+		AdditionalToSystem: true
+		CertFiles:
+			- {{CA_FILE}}
+Listeners:
+	local:
+		IPs:
+			- 127.0.0.1
+		TLS:
+			KeyCerts:
+				-
+					CertFile: ../tls/local.crt
+					KeyFile: ../tls/local.key
+		SMTP:
+			Enabled: true
+			Port: {{SMTP_PORT}}
+		WebAPIHTTP:
+			Enabled: true
+			Port: {{HTTP_PORT}}
+			Path: /webapi/
+		MetricsHTTP:
+			Enabled: true
+			Port: {{METRICS_PORT}}
+Postmaster:
+	Account: no-reply
+	Mailbox: Inbox
