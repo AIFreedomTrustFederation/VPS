@@ -6,8 +6,8 @@ re-implementation.
 
 - Source repo: `AIFreedomTrustFederation/www.aifreedomtrust.com`
 - Path: `.github/federation-mcp-candidate/src/email.mjs`
-- Commit: `f1328fe7b0c9e2b020a15352e1fd80bba46df4b2` (branch `fiam/fiam41-email-verification`)
-- Git blob: `c52fecdd2819da725b8ffa286e2c4fbe9c3212da` (checked by `test/producer-compat.test.mjs`)
+- Commit: `ab8d71064e3691ea1d9a16994e6c3f730eab7751` (branch `fiam/fiam41-email-verification`)
+- Git blob: `e80bc9c796a006a1733a6c8075365a3c343f13e5` (checked by `test/producer-compat.test.mjs`)
 
 `policy.mjs` here is a minimal test stub, not the gateway's policy module.
 If the gateway changes its signing format, refresh this copy and the pinned blob.

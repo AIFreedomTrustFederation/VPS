@@ -1,3 +1,8 @@
+function stripTrailingSlashes(value) {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === '/') end--;
+  return value.slice(0, end);
+}
 // Pluggable email delivery for the Federation gateway (FIAM-03).
 //
 // The gateway never owns an inbox. It builds a plain-text message and hands it
@@ -23,7 +28,7 @@ export const EMAIL_SENDS_PER_EMAIL_PER_HOUR = 5;
 export const EMAIL_SENDS_PER_EMAIL_PER_DAY = 10;
 export const EMAIL_SENDS_PER_IP_PER_HOUR = 20;
 
-const LOCAL_RE = /^[a-z0-9!#$%&'*+/=?^_`{|}~.-]+$/; // Dot placement checked separately; no ambiguous repetition.
+const LOCAL_RE = /^[a-z0-9!#$%&'*+/=?^_`{|}~.-]+$/; // Dot placement is checked separately; no ambiguous repetition.
 const LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
 // Pragmatic, ASCII-only address validation. The local part is case-preserved
@@ -191,11 +196,11 @@ export function buildEmailSender(env = {}) {
 // to the server, so a one-time token never lands in proxy, worker, or access
 // logs. The SPA removes the fragment from the address bar as its first action.
 export function verificationLink(baseUrl, token) {
-  return `${String(baseUrl).replace(/\/+$/, '')}/login#verify-email=${encodeURIComponent(token)}`;
+  return `${stripTrailingSlashes(String(baseUrl))}/login#verify-email=${encodeURIComponent(token)}`;
 }
 export function resetLink(baseUrl, token) {
-  return `${String(baseUrl).replace(/\/+$/, '')}/login#reset-password=${encodeURIComponent(token)}`;
+  return `${stripTrailingSlashes(String(baseUrl))}/login#reset-password=${encodeURIComponent(token)}`;
 }
 export function emailChangeLink(baseUrl, token) {
-  return `${String(baseUrl).replace(/\/+$/, '')}/login#confirm-email=${encodeURIComponent(token)}`;
+  return `${stripTrailingSlashes(String(baseUrl))}/login#confirm-email=${encodeURIComponent(token)}`;
 }
