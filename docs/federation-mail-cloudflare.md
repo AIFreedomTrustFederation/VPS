@@ -1,6 +1,10 @@
 # Federation mail on GitHub + Cloudflare free plan (design)
 
-Status: **design and scaffold only. Nothing is deployed, no DNS or Cloudflare setting was changed.**
+Status (2026-12-08 21:15 PST): **deployed with the kill switch ON** (founder approval "Approve and turn sending on", 21:11 PST).
+Email Routing is enabled, `mail.aifreedomtrust.com` is onboarded for Email Sending, DMARC is `p=none`, and the
+`aift-mail` Worker is live but refuses every send (`503 relay_disabled`). There are **no destination addresses and
+no routing rules** yet. The actual state, every change and its rollback are in section 12, and the sign-up
+integration is in section 13. Sections 0-11 are the original design, kept for the record.
 Prepared 2026-12-08 (PST) for ledger issue `AIFreedomTrustFederation/www.aifreedomtrust.com#82`
 (FIAM-INFRA-01/02). Code: `cloudflare/mail-worker/` (tested, dry-run builds, not deployed).
 
@@ -225,7 +229,7 @@ Order matters: destination address → Worker deployed → routing records → r
 Existing records to merge: there is **no** existing SPF or MX, so there is nothing to merge. If an
 SPF record is ever added by hand, keep exactly one `v=spf1` and merge includes [9].
 
-**Apex CNAME caveat [unconfirmed]:** the apex is a proxied CNAME to Pages (flattened). Cloudflare
+**Apex CNAME caveat (resolved 2026-12-08: Email Routing enabled beside the proxied Pages CNAME; apex, www and booksmith still answer 200/301/200):** the apex is a proxied CNAME to Pages (flattened). Cloudflare
 refuses a CNAME alongside A/AAAA/CNAME of the same name [21], and its docs do not say MX/TXT at the
 apex are refused, but the DMARC-reports API lists the apex CNAME under `cname_spf_records`, which
 suggests it is treated as an SPF-location conflict. Treat "enabling Email Routing on the apex works
@@ -365,3 +369,105 @@ Cloudflare API reads used (GET only): zone, DNS records, `email/routing`, `email
 `email/routing/rules[/catch_all]`, `email/routing/addresses`, `email/auth/dmarc-reports`,
 `email/auth/spf/inspect` (403), `email/sending/subdomains|limits|reputation`, account Workers,
 D1, KV, R2 and Pages listings. No POST/PUT/PATCH/DELETE was sent.
+
+## 12. Deployed state and rollback (2026-12-08, 21:11-21:16 PST)
+
+Pre-change snapshot: taken at 21:11 PST through the Cloudflare connector. It is stored on the operator box
+only, not in the repo, and its DNS records were identical to section 4. Every change below went through the
+existing Cloudflare connector. No API token was created and no privilege was added. Nothing paid was enabled.
+
+| # | Created / changed | Exact result | Rollback |
+|---|---|---|---|
+| C1 | D1 database `aift-mail` (`e44f5d5b-7d50-454d-817a-caa3f8ceadfa`) | Schema `0001_init.sql` applied; `d1_migrations` row `0001_init.sql` (so `wrangler d1 migrations apply` will not re-run it); `control.disabled='1'` | Delete the database (`DELETE /accounts/{id}/d1/database/{uuid}`). It holds only test counters, keyed hashes and nonces |
+| C2 | Worker `aift-mail` (9 modules from `cloudflare/mail-worker/src` at this commit), bindings `DB`, `EMAIL` (`send_email`, sender `no-reply@mail.aifreedomtrust.com` only), vars as in `wrangler.jsonc` incl. **`MAIL_RELAY_DISABLED=1`**; cron `17 3 * * *`; `workers.dev` URL `https://aift-mail.aifreedomtrust.workers.dev` | Live; `/healthz` = `{"status":"disabled"}`; every send `503` | Delete the Worker (removes its secrets, cron and URL) |
+| C3 | Worker secrets `MAIL_RELAY_HMAC_SECRET`, `MAIL_RELAY_HASH_KEY` (random 256-bit each, generated on the operator box, stored only in 0600 files outside any repo, never printed) | Present (names only verified) | Delete the Worker, or `DELETE …/secrets/{name}` |
+| C4 | DNS TXT `_dmarc.aifreedomtrust.com` = `"v=DMARC1; p=none;"` | Resolves on 1.1.1.1 and 8.8.8.8 | Delete that TXT record |
+| C5 | DNS TXT `_dmarc.mail.aifreedomtrust.com` = `"v=DMARC1; p=none;"`. It was published **before** sending onboarding so that Cloudflare did not add its default `p=reject` (founder: DMARC at `p=none`) | Resolves | Delete that TXT record (if the sending domain still exists, Cloudflare's "fix DNS" could add `p=reject`) |
+| C6 | **Email Routing enabled** on the apex (status `ready`). Cloudflare added MX `route1/2/3.mx.cloudflare.net` (priorities 90/56/82, locked), TXT `"v=spf1 include:_spf.mx.cloudflare.net ~all"`, TXT `cf2024-1._domainkey` (DKIM, locked; value in section 4) | All resolve publicly; web hosts unaffected | `POST /zones/{zone}/email/routing/disable` (dashboard: Email Routing > Settings > Disable). This removes every routing MX/SPF/DKIM record it added [9] |
+| C7 | **Email Sending domain** `mail.aifreedomtrust.com` (subdomain id `e8e1b80f69db488185c52ba38b4e4bb7`, return path `cf-bounce.mail.aifreedomtrust.com`, DKIM selector `cf-bounce`). Cloudflare added MX ×3 on `cf-bounce.mail…` (90/56/82), TXT SPF on `cf-bounce.mail…`, TXT DKIM on `cf-bounce._domainkey.mail…` (all locked) | All resolve publicly. The subdomain reports `preview_enabled: true` (meaning **[unconfirmed]**) | `DELETE /zones/{zone}/email/sending/subdomains/{id}` (dashboard: Email Sending > Settings > Remove Domain). This deletes the cf-bounce records and leaves `_dmarc.mail` [9] |
+
+Not set, on purpose: `MAIL_FORWARD_TO` and `MAIL_INBOUND_ADDRESSES` (no inbound rule yet; the Worker rejects
+inbound), destination addresses, routing rules, the catch-all (still drop/disabled), and gateway wiring.
+Untouched: apex/`www` CNAMEs, `ssh`, `booksmith`, and the `aift-mcp-gateway` / `aift-federation-verifier` Workers.
+
+Order to roll everything back: C7 → C6 → C5 → C4 → C2/C3 → C1.
+
+### 12.1 Live acceptance results (2026-12-08 21:13-21:16 PST)
+
+The kill switch was lifted for about three minutes so the rejections could be tested. During that window
+there were **no verified destination addresses** in the account, so Cloudflare could not deliver anything.
+Both switches were then restored: D1 first (tested alone), then the variable.
+
+| Test | Result |
+|---|---|
+| AT-1 kill switch on (`MAIL_RELAY_DISABLED=1` + D1): `/healthz` and a signed request | `{"status":"disabled"}`, `503 relay_disabled` PASS |
+| AT-2 no signature / wrong secret / stale (−600 s) / future (+300 s) | `401 signature_missing / signature_invalid / signature_stale / signature_future` PASS |
+| AT-2 wrong content type / 20 KB body | `415` / `413` PASS |
+| AT-4 off-allowlist link / HTML / extra field / wrong sender | `422 link_not_allowed / text_not_plain / unexpected_field / sender_not_allowed` PASS |
+| AT-3 replay (a policy-invalid body that can never be sent, signed once, posted twice) | `422`, then `409 replay` PASS |
+| AT-7 valid signed request to an **unverified** address (`example.com`, reserved) | `202`; D1 counter `recipient_refused`=1. Cloudflare refused the recipient under the free-plan rule and nothing was delivered. A second identical send gave `429 recipient_spacing` (per-recipient cap) PASS |
+| AT-10 D1 kill switch alone (variable off) | `503 relay_disabled` PASS |
+| AT-11 public DNS (1.1.1.1 and 8.8.8.8 DoH): apex MX ×3, SPF, `cf2024-1` DKIM, `_dmarc` ×2, `cf-bounce.mail` MX ×3 / SPF / DKIM | All match C4-C7; exactly one apex SPF PASS |
+| Web hosts after the change | apex 200, `www` 301, `booksmith` 200 PASS |
+| Final state | `/healthz` `disabled`, signed send `503` (both switches on) |
+
+Not run (each needs a verified recipient or an inbound rule): AT-5, AT-6, AT-8, AT-9, AT-12 (logs), AT-13, AT-14.
+
+### 12.2 To finish v1 (in order)
+
+1. The founder is the first member and is verified **through the real sign-up flow** (section 13), not by
+   adding his address by hand.
+2. Then, if inbound is wanted: one routing rule (an address to Worker `aift-mail`), set `MAIL_INBOUND_ADDRESSES`
+   and `MAIL_FORWARD_TO` (a verified address), and run AT-8.
+3. A live send to the verified address (AT-5, AT-9 headers). Then clear the kill switch: delete D1
+   `control.disabled` and redeploy with `MAIL_RELAY_DISABLED` removed or set to `"0"`.
+
+## 13. Sign-up integration (built and tested, not deployed)
+
+Where: `www.aifreedomtrust.com`, branch `fiam/fiam41-email-verification`. This is the existing branch that
+holds the email sign-up flow and the `FetchEmailSender` HMAC webhook. No PR was opened.
+
+Inventory (what exists, checked 2026-12-08):
+
+| Assumed component | Finding |
+|---|---|
+| Sign-up / account flow | `AccountStore` Durable Object (`AccountsLogic`) in the `aift-mcp-gateway` Worker, served on `booksmith.aifreedomtrust.com`. Email sign-up, single-use links, resend/reset/email change: **only on `fiam/fiam41-email-verification`** (commit `f1328fe`), not on `main` and **not live**. The live gateway (deployed from `294c57ec`) has no email delivery |
+| `id.` host | **Does not exist** (no DNS record, no Worker domain) |
+| Gateway `FetchEmailSender` + `signWebhook` | Exists on that branch; byte-compatible with the relay (local e2e below) |
+| Relay policy port | `cloudflare/mail-worker` (this repo), deployed (section 12) |
+| IPv6 /64 limiter (276a9fec, PR #95) | Exists only on `feat/fiam-02-recovery-key`. Ported verbatim (`clientKey`) into the email branch for registration and per-IP email caps |
+| Turnstile | Exists only on PR #95's branch, not live, not on the email branch. **Not added** (separate A2 item) |
+| Gateway D1/KV bindings | **None.** The gateway uses Durable Objects (`ACCOUNTS`, `WORKSPACE`) and `AI` only. No new storage was added |
+| Deploy pipeline | `federation-mcp-deploy.yml`: `main` only, protected environment, SHA health check. Branch pushes do not deploy |
+
+Gaps filled (new code, each with its reason):
+- `src/email-destinations.mjs`. No component talked to Cloudflare's destination-address API, which the free
+  plan makes a delivery prerequisite. `VerifiedDestinationSender` wraps the existing sender, so sign-up,
+  resend, reset and email change all go through the gate with no new endpoints.
+- Destination removal on account deletion and on a confirmed email change. No such cleanup existed, and
+  stale destinations would use up the account's 200-address limit.
+- Copy (generic responses, UI, consent): members must know the first email may come from Cloudflare.
+
+Flow: sign-up → existing caps (per address; per IPv4 or IPv6 /64) → account stored unverified → gate:
+not a destination → `POST /accounts/{id}/email/routing/addresses` (Cloudflare emails its confirmation) and
+nothing else is sent; the response is the same generic `pending_verification` for every case → member
+confirms with Cloudflare → "Resend verification email" → gate sees `verified` → existing HMAC webhook →
+`aift-mail` → Email Sending → the member opens the gateway's single-use link → verified. Cloudflare's
+confirmation is never accepted as proof of account ownership.
+Abuse: new destinations are refused at 25 pending or at 190 of 200; unconfirmed ones are pruned after 24 h.
+Privacy: the gateway logs reason codes only and stores nothing new. Cloudflare holds the address while the
+account exists.
+
+Token (founder creates; never by an agent): **Account API token**, permission **Account > Email Routing
+Addresses > Edit**, account resources limited to this account, no zone permissions; stored as the gateway
+secret `CF_EMAIL_DESTINATIONS_TOKEN`. Dashboard: My Profile > API Tokens > Create Token > Create Custom
+Token > Permissions: Account / Email Routing Addresses / Edit > Account Resources: Include / this account >
+Create; paste it with `wrangler secret put CF_EMAIL_DESTINATIONS_TOKEN` (or the Worker's Settings >
+Variables and Secrets).
+
+Tests: gateway suite 100/100, including 12 new tests (mocked Cloudflare API: gate, paging, caps, prune,
+removal, logs, fail-closed config, full sign-up journey, email change, /64 rotation). Cross-repo local e2e
+`cloudflare/mail-worker/e2e/gateway-signup.e2e.mjs` runs the real gateway code over HTTP against the real
+relay code: 11/11 PASS (sign-up, Cloudflare confirmation gate, kill switch 503, signed 202, plain text, link
+under the allow-listed base, verify, sign-in, deletion removes the destination, no plaintext address in relay
+state).

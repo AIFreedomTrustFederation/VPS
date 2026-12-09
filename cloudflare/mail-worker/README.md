@@ -1,6 +1,6 @@
 # aift-mail (Cloudflare Worker scaffold, free plan)
 
-**Not deployed.** Design, DNS changes, approvals and acceptance tests are in
+**Deployed 2026-12-08 with the kill switch ON** (section 12 of the design). Design, DNS changes, approvals and acceptance tests are in
 [`docs/federation-mail-cloudflare.md`](../../docs/federation-mail-cloudflare.md).
 
 One Worker, three handlers:
@@ -25,3 +25,6 @@ cd cloudflare/mail-worker && npx wrangler@4.172.1 deploy --dry-run --outdir /tmp
 ```
 
 D1 tests use `node:sqlite` (real SQLite) and are skipped, not failed, on a Node without it.
+
+Cross-repo local e2e with the gateway sign-up code (no network):
+`GATEWAY_DIR=<www checkout>/.github/federation-mcp-candidate node cloudflare/mail-worker/e2e/gateway-signup.e2e.mjs`

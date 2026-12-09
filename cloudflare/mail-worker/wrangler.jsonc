@@ -1,5 +1,5 @@
-// Federation mail Worker (free plan). NOT DEPLOYED. See docs/federation-mail-cloudflare.md.
-// Placeholders that must be replaced at the A2 step are marked REPLACE_*. No secret values here:
+// Federation mail Worker (free plan). Deployed 2026-12-08 with the kill switch ON. See docs/federation-mail-cloudflare.md.
+// No secret values here:
 //   wrangler secret put MAIL_RELAY_HMAC_SECRET | MAIL_RELAY_HASH_KEY | MAIL_FORWARD_TO
 {
   "name": "aift-mail",
@@ -14,13 +14,15 @@
     "MAIL_WARMUP_START": "",
     "MAIL_DAILY_CAP_MAX": "100",
     // Comma-separated addresses Email Routing may deliver to this Worker. Empty = reject all.
-    "MAIL_INBOUND_ADDRESSES": ""
+    "MAIL_INBOUND_ADDRESSES": "",
+    // Kill switch (also D1 control.disabled='1'). "1" until a live send to a verified address passes.
+    "MAIL_RELAY_DISABLED": "1"
   },
   "d1_databases": [
     {
       "binding": "DB",
       "database_name": "aift-mail",
-      "database_id": "REPLACE_WITH_D1_ID_AT_A2",
+      "database_id": "e44f5d5b-7d50-454d-817a-caa3f8ceadfa",
       "migrations_dir": "migrations"
     }
   ],
