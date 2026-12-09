@@ -25,9 +25,41 @@ def node_major():
 
 
 def sandbox_env(home):
-    env = {k: v for k, v in os.environ.items() if not k.startswith("AIFT_")}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("AIFT_") and not k.startswith("FAKE_")}
     env["AIFT_MAIL_HOME"] = home
     return env
+
+
+STUB_C = r"""
+#include <stdio.h>
+#include <string.h>
+int main(int argc, char **argv) {
+  if (argc > 1 && strcmp(argv[1], "version") == 0) { printf("v0.0.17\n"); return 0; }
+  fprintf(stderr, "stub mox: unsupported command\n"); return 1;
+}
+"""
+
+FAKE_UNAME = r"""#!/bin/sh
+case "${1:-}" in
+  -o) echo "${FAKE_UNAME_O:-GNU/Linux}" ;;
+  -m) echo "${FAKE_UNAME_M:-aarch64}" ;;
+  *) exec /usr/bin/uname "$@" ;;
+esac
+"""
+
+# Stands in for the Go compiler: records its arguments/environment and "builds" by
+# copying a prepared file into the GOPATH layout go uses for cross-compiled binaries.
+FAKE_GO = r"""#!/bin/bash
+{ echo "args: $*"; echo "GOOS=$GOOS GOARCH=$GOARCH CGO_ENABLED=$CGO_ENABLED GOFLAGS=$GOFLAGS GOBIN=${GOBIN-<unset>} GOSUMDB=${GOSUMDB-<default>} GOPROXY=${GOPROXY-<default>}"; } >> "$FAKE_GO_LOG"
+if [ "${1:-}" = version ]; then echo "go version go1.27.4 android/arm64"; exit 0; fi
+if [ "${1:-}" = install ]; then
+  [ -n "${FAKE_GO_FAIL:-}" ] && { echo "go: simulated build failure" >&2; exit 1; }
+  mkdir -p "$GOPATH/bin/${GOOS}_${GOARCH}"
+  cp "$FAKE_GO_OUT" "$GOPATH/bin/${GOOS}_${GOARCH}/mox"
+  exit 0
+fi
+exit 0
+"""
 
 
 class ScriptContract(unittest.TestCase):
@@ -175,6 +207,162 @@ class SandboxedRuns(unittest.TestCase):
         with tempfile.TemporaryDirectory() as home:
             r = subprocess.run(["bash", str(TERMUX / "aift-mail-termux-start.sh"), "bogus"], capture_output=True, text=True, env=sandbox_env(home))
             self.assertNotEqual(r.returncode, 0)
+
+
+
+
+@unittest.skipUnless(shutil.which("gcc"), "gcc not installed")
+class AndroidSourceBuild(unittest.TestCase):
+    """Android refuses the official linux/arm64 Mox (static non-PIE ET_EXEC):
+    'has unexpected e_type: 2'. On Android the installer builds Mox from source."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="aift-android-")
+        cls.fb = Path(cls.tmp) / "fakebin"
+        cls.fb.mkdir()
+        for name, body in (("uname", FAKE_UNAME), ("go", FAKE_GO)):
+            (cls.fb / name).write_text(body)
+            (cls.fb / name).chmod(0o755)
+        src = Path(cls.tmp) / "stub.c"
+        src.write_text(STUB_C)
+        cls.pie = Path(cls.tmp) / "stub-pie"
+        cls.nopie = Path(cls.tmp) / "stub-nopie"
+        subprocess.run(["gcc", "-static-pie", "-o", str(cls.pie), str(src)], check=True)
+        subprocess.run(["gcc", "-static", "-o", str(cls.nopie), str(src)], check=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def env(self, home, **extra):
+        e = sandbox_env(home)
+        e["PATH"] = f"{self.fb}:{e['PATH']}"
+        e["FAKE_UNAME_O"] = "Android"
+        e["FAKE_GO_LOG"] = str(Path(self.tmp) / "go.log")
+        e["FAKE_GO_OUT"] = str(self.pie)
+        e.update(extra)
+        return e
+
+    def install(self, home, **extra):
+        return subprocess.run(["bash", str(TERMUX / "aift-mail-termux-install.sh"), "--skip-pkg"],
+                              capture_output=True, text=True, env=self.env(home, **extra))
+
+    def elf(self, path):
+        out = subprocess.run(["bash", "-c", f'. "{TERMUX}/lib.sh"; elf_type "{path}"'], capture_output=True, text=True)
+        return out.stdout.strip()
+
+    def test_elf_type_helper_distinguishes_pie_from_non_pie(self):
+        self.assertEqual(self.elf(self.pie), "DYN")
+        self.assertEqual(self.elf(self.nopie), "EXEC")
+        txt = Path(self.tmp) / "plain.txt"
+        txt.write_text("hello")
+        self.assertEqual(self.elf(txt), "NOT_ELF")
+
+    def test_android_detected_by_prefix_without_uname_o(self):
+        out = subprocess.run(["bash", "-c", f'. "{TERMUX}/lib.sh"; is_android && echo yes || echo no'],
+                             capture_output=True, text=True,
+                             env={**os.environ, "PATH": f"{self.fb}:{os.environ['PATH']}", "FAKE_UNAME_O": "GNU/Linux",
+                                  "PREFIX": "/data/data/com.termux/files/usr"})
+        self.assertEqual(out.stdout.strip(), "yes")
+
+    def test_replaces_bad_non_pie_binary_and_keeps_secrets(self):
+        with tempfile.TemporaryDirectory() as home:
+            h = Path(home)
+            (h / "bin").mkdir()
+            shutil.copy(self.nopie, h / "bin/mox")
+            (h / "secrets").mkdir()
+            for n in ("relay-hmac-secret", "relay-hash-key", "mox-webhook-token", "mox-webapi-password",
+                      "mox-mailbox-password", "mox-incoming-token"):
+                (h / "secrets" / n).write_text(f"keep-{n}-" + "x" * 32)
+                (h / "secrets" / n).chmod(0o600)
+            before = {p.name: p.read_bytes() for p in (h / "secrets").iterdir()}
+            log = Path(self.tmp) / "go.log"
+            log.write_text("")
+            r = self.install(home)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("Android/Termux detected", r.stdout)
+            self.assertIn("Replacing the existing Mox binary (ELF type EXEC", r.stdout)
+            self.assertIn("Built binary ELF type: DYN", r.stdout)
+            self.assertIn("Mox runs: v0.0.17", r.stdout)
+            self.assertEqual(self.elf(h / "bin/mox"), "DYN")
+            self.assertEqual({p.name: p.read_bytes() for p in (h / "secrets").iterdir()}, before)
+            golog = log.read_text()
+            self.assertIn("install -buildmode=pie github.com/mjl-/mox@v0.0.17", golog)
+            self.assertIn("GOOS=android GOARCH=arm64 CGO_ENABLED=0 GOFLAGS=-trimpath", golog)
+            self.assertIn("GOBIN=<unset>", golog)
+            self.assertIn("GOSUMDB=<default>", golog)
+            self.assertIn("GOPROXY=<default>", golog)
+            self.assertEqual(list((h / "bin").glob("gobuild.*")), [])
+
+    def test_rerun_keeps_a_good_binary_without_rebuilding(self):
+        with tempfile.TemporaryDirectory() as home:
+            h = Path(home)
+            (h / "bin").mkdir()
+            shutil.copy(self.pie, h / "bin/mox")
+            log = Path(self.tmp) / "go.log"
+            log.write_text("")
+            r = self.install(home)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("already installed, PIE, and running", r.stdout)
+            self.assertNotIn("args: install", log.read_text())
+
+    def test_refuses_build_that_is_not_pie(self):
+        with tempfile.TemporaryDirectory() as home:
+            r = self.install(home, FAKE_GO_OUT=str(self.nopie))
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("not DYN (PIE)", r.stderr)
+            self.assertFalse((Path(home) / "bin/mox").exists())
+
+    def test_refuses_build_that_does_not_report_the_pinned_version(self):
+        with tempfile.TemporaryDirectory() as home:
+            src = Path(self.tmp) / "wrong.c"
+            src.write_text(STUB_C.replace("v0.0.17", "v0.0.16"))
+            wrong = Path(self.tmp) / "stub-wrong"
+            subprocess.run(["gcc", "-static-pie", "-o", str(wrong), str(src)], check=True)
+            r = self.install(home, FAKE_GO_OUT=str(wrong))
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("did not report v0.0.17", r.stderr)
+            self.assertFalse((Path(home) / "bin/mox").exists())
+
+    def test_build_failure_is_reported(self):
+        with tempfile.TemporaryDirectory() as home:
+            r = self.install(home, FAKE_GO_FAIL="1")
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("building Mox from source failed", r.stderr)
+
+    def test_non_arm64_android_is_refused(self):
+        with tempfile.TemporaryDirectory() as home:
+            r = self.install(home, FAKE_UNAME_M="x86_64")
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("aarch64", r.stderr)
+
+    def test_non_android_linux_still_uses_pinned_checksum_download(self):
+        with tempfile.TemporaryDirectory() as home:
+            fake = Path(home) / "fake-mox"
+            fake.write_bytes(os.urandom(128))
+            env = self.env(home, FAKE_UNAME_O="GNU/Linux")
+            r = subprocess.run(["bash", str(TERMUX / "aift-mail-termux-install.sh"), "--skip-pkg", "--from-file", str(fake)],
+                               capture_output=True, text=True, env=env)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("SHA-256 MISMATCH", r.stderr)
+
+
+class StartShowsMoxError(unittest.TestCase):
+    def test_initonly_failure_prints_mox_output(self):
+        if node_major() < 22:
+            self.skipTest("Node 22+ required")
+        with tempfile.TemporaryDirectory() as home:
+            fake = Path(home) / "fakemox"
+            fake.write_text('#!/bin/sh\necho "linker: unexpected e_type: 2 (simulated)" >&2\nexit 1\n')
+            fake.chmod(0o755)
+            env = sandbox_env(str(Path(home) / "h"))
+            env["AIFT_MOX_BIN"] = str(fake)
+            r = subprocess.run(["bash", str(TERMUX / "aift-mail-termux-start.sh"), "loopback"],
+                               capture_output=True, text=True, env=env)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("unexpected e_type: 2 (simulated)", r.stderr)
+            self.assertIn("mox localserve -initonly failed", r.stderr)
 
 
 if __name__ == "__main__":

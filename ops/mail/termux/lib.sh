@@ -45,7 +45,7 @@ ensure_dirs() {
   umask 077
   mkdir -p "$AIFT_MAIL_HOME" "$AIFT_MAIL_BIN_DIR" "$AIFT_MAIL_SECRETS_DIR" \
     "$AIFT_MAIL_LOG_DIR" "$AIFT_MAIL_RUN_DIR" "$AIFT_MAIL_RELAY_STATE_DIR"
-  chmod 700 "$AIFT_MAIL_HOME" "$AIFT_MAIL_SECRETS_DIR" "$AIFT_MAIL_RELAY_STATE_DIR" \
+  chmod 700 "$AIFT_MAIL_HOME" "$AIFT_MAIL_BIN_DIR" "$AIFT_MAIL_SECRETS_DIR" "$AIFT_MAIL_RELAY_STATE_DIR" \
     "$AIFT_MAIL_LOG_DIR" "$AIFT_MAIL_RUN_DIR"
 }
 
@@ -121,4 +121,38 @@ rotate_log() {
   if [ -f "$f" ] && [ "$(wc -c <"$f")" -gt 5242880 ]; then
     mv -f "$f" "$f.1"
   fi
+}
+
+# --- platform and ELF helpers ---------------------------------------------------
+# Termux/Android: `uname -o` says Android; $PREFIX is .../com.termux/files/usr.
+is_android() {
+  [ "$(uname -o 2>/dev/null || true)" = Android ] && return 0
+  case "${PREFIX:-}" in *com.termux*) return 0 ;; esac
+  return 1
+}
+
+# ELF e_type of a file: DYN (PIE), EXEC (non-PIE), OTHER, or NOT_ELF.
+# Read straight from the header bytes, so no binutils/readelf is needed on the phone.
+elf_type() {
+  local f="$1" magic b0 b1 t
+  [ -f "$f" ] || { echo NOT_ELF; return 0; }
+  magic="$(od -An -tx1 -N4 "$f" 2>/dev/null | tr -d ' \n')"
+  [ "$magic" = 7f454c46 ] || { echo NOT_ELF; return 0; }
+  # e_type is a 2-byte field at offset 16; aarch64 and x86_64 are little-endian.
+  b0="$(od -An -tu1 -j16 -N1 "$f" | tr -d ' \n')"
+  b1="$(od -An -tu1 -j17 -N1 "$f" | tr -d ' \n')"
+  if [ "$(od -An -tu1 -j5 -N1 "$f" | tr -d ' \n')" = 2 ]; then t=$((b1 + b0 * 256)); else t=$((b0 + b1 * 256)); fi
+  case "$t" in
+    2) echo EXEC ;;
+    3) echo DYN ;;
+    *) echo OTHER ;;
+  esac
+}
+
+# Program interpreter path (PT_INTERP), or empty for a static binary.
+# Only the first 64 KiB is scanned; program headers and .interp sit at the start.
+elf_interp() {
+  local f="$1"
+  [ -f "$f" ] || return 0
+  head -c 65536 "$f" | grep -aoE '/(system/bin/linker64|(lib|lib64)/ld-[a-z0-9_.-]+\.so\.[0-9])' | head -n1 || true
 }

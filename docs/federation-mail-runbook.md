@@ -228,7 +228,9 @@ fine: loopback mode is the point. Real delivery needs section 11.
 pkg update -y && pkg install -y git
 git clone --branch feat/federation-mail-relay https://github.com/AIFreedomTrustFederation/VPS.git ~/VPS
 cd ~/VPS
-# 2. Install: pkg deps, Node 22+, Mox arm64 binary (SHA-256 verified), secret files (0600)
+# 2. Install: pkg deps, Node 22+, Mox v0.0.17 built from source on the phone
+#    (Android needs PIE), secret files (0600). Safe to re-run: secrets are kept,
+#    a bad Mox binary is replaced. The on-device build can take a few minutes.
 bash ops/mail/termux/aift-mail-termux-install.sh
 # 3. Preflight: read-only, sends no mail
 bash ops/mail/termux/aift-mail-termux-preflight.sh
@@ -245,6 +247,57 @@ bash ops/mail/termux/aift-mail-termux-stop.sh
 Home is `~/.aift-sacramento-node-001/mail` (override with `AIFT_MAIL_HOME`):
 `bin/mox`, `secrets/` (0700, files 0600, never printed), `logs/`, `run/`,
 `relay-state/`, `loopback/`, `preflight.json`.
+
+### First phone run (2026-12-08) and the Mox binary on Android
+
+The founder ran the first version on the phone (Termux, Node v26.3.1, aarch64):
+
+- **Install:** the gobuilds linux/arm64 Mox v0.0.17 downloaded and its SHA-256
+  matched the pin, but running it failed with `"…/mail/bin/mox" has unexpected e_type: 2`.
+- **Preflight:** worked as designed. Outbound port 25 timed out, the public address
+  was a residential ISP address with an ISP-controlled PTR, no CGNAT. Verdict:
+  **DEV/TEST NODE ONLY**.
+- **`start loopback`:** failed with `mox localserve -initonly failed`, same cause.
+- **Loopback test:** reported that loopback mode was not running.
+
+**Root cause (confirmed on the box with `readelf`):** the official gobuilds
+linux/arm64 binary is `EXEC` (ELF `e_type` 2, a static non-PIE executable) and asks
+for the Linux loader `/lib/ld-linux-aarch64.so.1`. Android only runs
+position-independent executables (`DYN`, `e_type` 3) through `/system/bin/linker64`.
+The checksum was correct; the binary was simply built for Linux, not Android.
+
+**Fix:** on Android (detected by `uname -o` = `Android`, or `$PREFIX` containing
+`com.termux`) the installer now builds Mox **on the device**:
+
+```bash
+pkg install -y golang
+env -u GOBIN GOPATH=<temp> GOOS=android GOARCH=arm64 CGO_ENABLED=0 GOFLAGS=-trimpath \
+  go install -buildmode=pie github.com/mjl-/mox@v0.0.17
+```
+
+- `GOSUMDB` and `GOPROXY` stay at Go's defaults (`sum.golang.org`,
+  `proxy.golang.org`), so every module download is checked against the public Go
+  checksum database. The source is pinned to the tag `v0.0.17`.
+- `GOBIN` is unset on purpose: `go install` refuses to write cross-compiled binaries
+  into `GOBIN`.
+- Cross-built on the box with these flags (`GOOS=android GOARCH=arm64`,
+  `-buildmode=pie`, `-trimpath`, `CGO_ENABLED=0`), the result is `DYN` (PIE) with
+  interpreter `/system/bin/linker64`, for both go1.27.3 and go1.27.4 (Termux ships
+  golang 1.27.4). `GOOS=linux` with default build mode gives `EXEC`; `GOOS=linux`
+  with `-buildmode=pie` gives `DYN` but the Linux loader, which Android lacks. So
+  `GOOS=android` matters, not only `-buildmode=pie`.
+- The installer prints the Go version and the ELF type, and **refuses** to install
+  unless the binary is `DYN`, does not ask for a Linux loader, and `mox version`
+  reports `v0.0.17`. It installs to the same `bin/mox`.
+- Re-running is safe: existing secret files are kept, a good PIE binary is kept,
+  and a bad one (for example the non-PIE gobuilds download) is replaced.
+- Non-Android Linux keeps the pinned-checksum download path unchanged.
+- Time and space on the phone: the build downloads the Go module and about 23
+  dependencies (roughly 100 MB of module cache, plus a build cache) and compiles
+  them. On the box it took about 16 s; on a phone expect **a few minutes, up to
+  about 10-15** on a slower device. UNVERIFIED on the phone. Keep about 1 GB free.
+- `start loopback` now prints Mox's own output when `localserve -initonly` fails
+  (also saved in `logs/mox-init.log`).
 
 ### How the loopback proof works, and its three honest caveats
 

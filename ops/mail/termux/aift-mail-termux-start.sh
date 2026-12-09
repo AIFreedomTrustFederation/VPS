@@ -64,8 +64,13 @@ if [ "$mode" = loopback ]; then
   if [ ! -f "$cfgdir/localhost.crt" ]; then
     say "Creating the loopback Mox instance (self-signed local certificate, throwaway DKIM key)"
     rm -rf "$cfgdir"
-    "$AIFT_MOX_BIN" localserve -initonly -ip 127.0.0.1 -dir "$cfgdir" >/dev/null 2>&1 \
-      || die "mox localserve -initonly failed"
+    init_log="$AIFT_MAIL_LOG_DIR/mox-init.log"
+    if ! "$AIFT_MOX_BIN" localserve -initonly -ip 127.0.0.1 -dir "$cfgdir" >"$init_log" 2>&1; then
+      printf '[AIFT mail] --- output of: mox localserve -initonly ---\n' >&2
+      tail -n 30 "$init_log" >&2 || true
+      printf '[AIFT mail] --- end of mox output ---\n' >&2
+      die "mox localserve -initonly failed (full output: $init_log)"
+    fi
     rm -f "$cfgdir/adminpasswd"   # the admin web interface is not enabled
   fi
   render "$AIFT_MAIL_TERMUX_DIR/mox/mox.loopback.conf.template" "$cfgdir/mox.conf"

@@ -5,8 +5,8 @@ to a real host: [`docs/federation-mail-runbook.md`](../../../docs/federation-mai
 
 | File | Purpose |
 |---|---|
-| `aift-mail-termux-install.sh` | pkg deps (curl, openssl-tool, coreutils, termux-tools, proot, Node 22+), Mox arm64 download **verified against a pinned SHA-256** (`--from-file` for an offline copy; mismatch = refuse), secret files at 0600 |
-| `mox-release.env` | the pin: Mox v0.0.17, go1.27.3, gobuilds.org URL, SHA-256, provenance |
+| `aift-mail-termux-install.sh` | pkg deps (curl, openssl-tool, coreutils, termux-tools, proot, Node 22+). On Android: `pkg install golang` and **build Mox v0.0.17 from source on the device** (`GOOS=android -buildmode=pie`; must be ELF DYN and report v0.0.17). Elsewhere: Mox arm64 download **verified against a pinned SHA-256** (`--from-file`; mismatch = refuse). Re-runnable: keeps secrets, replaces a bad binary. Secret files at 0600 |
+| `mox-release.env` | the pin: Mox v0.0.17, go1.27.3, gobuilds.org URL, SHA-256, provenance (non-Android Linux download path) |
 | `aift-mail-termux-preflight.sh` (+ `preflight.mjs`) | read-only: outbound 25, public IP, CGNAT guess, PTR; verdict `CAN DELIVER DIRECTLY` or `DEV/TEST NODE ONLY`; sends no mail |
 | `aift-mail-termux-start.sh [loopback\|live]` | nohup + `termux-wake-lock` supervision of Mox and the relay; loopback by default; live is gated |
 | `aift-mail-termux-stop.sh`, `-status.sh`, `-killswitch.sh` | stop, show, and the relay kill switch |
