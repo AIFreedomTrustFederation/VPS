@@ -37,7 +37,7 @@ test('end to end: the real gateway FetchEmailSender is accepted and handed to Mo
     assert.equal(call.url, '/webapi/v0/Send');
     assert.equal(call.headers['content-type'], 'application/x-www-form-urlencoded');
     assert.equal(call.headers.authorization, `Basic ${Buffer.from('no-reply@mail.aifreedomtrust.com:test-password-not-real').toString('base64')}`);
-    assert.deepEqual(call.request.From, [{ Name: 'Booksmith AI', Address: 'no-reply@mail.aifreedomtrust.com' }]);
+    assert.deepEqual(call.request.From, [{ Name: 'AI Freedom Trust Federation', Address: 'no-reply@mail.aifreedomtrust.com' }]);
     assert.deepEqual(call.request.To, [{ Address: 'reader@example.org' }]);
     assert.equal(call.request.CC, undefined);
     assert.equal(call.request.BCC, undefined);
