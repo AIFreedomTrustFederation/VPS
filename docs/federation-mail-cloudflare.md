@@ -1,9 +1,9 @@
 # Federation mail on GitHub + Cloudflare free plan (design)
 
-Status (2026-12-08 21:15 PST): **deployed with the kill switch ON** (founder approval "Approve and turn sending on", 21:11 PST).
+Status (2026-12-08 22:41 PST): **deployed, sending UNLOCKED** (founder, 22:40 PST: "I want sending to be unlocked and fully functional").
 Email Routing is enabled, `mail.aifreedomtrust.com` is onboarded for Email Sending, DMARC is `p=none`, and the
-`aift-mail` Worker is live but refuses every send (`503 relay_disabled`). There are **no destination addresses and
-no routing rules** yet. The actual state, every change and its rollback are in section 12, and the sign-up
+`aift-mail` Worker accepts signed requests. One destination address (the founder's) is registered and shows as
+verified. There are no routing rules yet. The actual state, every change and its rollback are in section 12, and the sign-up
 integration is in section 13. Sections 0-11 are the original design, kept for the record.
 Prepared 2026-12-08 (PST) for ledger issue `AIFreedomTrustFederation/www.aifreedomtrust.com#82`
 (FIAM-INFRA-01/02). Code: `cloudflare/mail-worker/` (tested, dry-run builds, not deployed).
@@ -421,6 +421,33 @@ Not run (each needs a verified recipient or an inbound rule): AT-5, AT-6, AT-8, 
    and `MAIL_FORWARD_TO` (a verified address), and run AT-8.
 3. A live send to the verified address (AT-5, AT-9 headers). Then clear the kill switch: delete D1
    `control.disabled` and redeploy with `MAIL_RELAY_DISABLED` removed or set to `"0"`.
+
+### 12.3 Unlock (2026-12-08 22:41 PST)
+
+Authorization: founder in chat, 22:40 PST: "I want sending to be unlocked and fully functional."
+
+| # | Change | Rollback |
+|---|---|---|
+| U1 | D1 `aift-mail`: deleted the `control` row `disabled='1'` (table now empty) | `INSERT OR REPLACE INTO control (key, value) VALUES ('disabled', '1');` |
+| U2 | Worker `aift-mail` redeployed from branch head `6f0e13fb` (includes the later policy security fixes `b226fa9d`, `422c7880`) with var `MAIL_RELAY_DISABLED="0"`. Bindings and secrets unchanged | Redeploy with `MAIL_RELAY_DISABLED="1"` (same upload path), and do U1's rollback |
+| U3 | Destination address: the founder's address, registered at 22:41:50 PST. Cloudflare returned `verified` with the same timestamp as `created`, so it was verified at once (probably because it is the account's own email; **[unconfirmed]**) | Delete that destination address (Email Routing > Destination Addresses). This also disables rules that use it |
+
+Unchanged: HMAC, replay protection, link allow-list, per-recipient caps, daily cap (10/day until `MAIL_WARMUP_START`
+is set). The Worker has **no recipient allow-list**. Recipients are limited by Cloudflare's free-plan rule
+(verified destination addresses only) and by the gateway's verified-destination gate (section 13). The only
+allow-list binding is `allowed_sender_addresses` (the one fixed sender).
+
+Live probes after the unlock (22:41 PST). No real person was addressed.
+
+| Probe | Response |
+|---|---|
+| `/healthz` | `200 {"status":"ok"}` |
+| P1 signed, policy-valid, fake unverified address on a domain we control (`unlock-probe-…@mail.aifreedomtrust.com`) | `202 {"status":"accepted"}`. D1 `recipient_refused` went 1 → 2, so Cloudflare's send API refused the recipient (free-plan verified-only rule). The relay answers `202` by design to avoid revealing recipient status. Inbound table still 0 rows |
+| P2 unsigned | `401 signature_missing` |
+| P3 wrong signature | `401 signature_invalid` |
+| P4 same signed policy-invalid body twice | `422 link_not_allowed`, then `409 replay` |
+
+Not done: no message to the founder's address (held until the parent says so), no gateway wiring, no merge, no token created.
 
 ## 13. Sign-up integration (built and tested, not deployed)
 

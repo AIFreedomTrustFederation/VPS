@@ -1,4 +1,4 @@
-// Federation mail Worker (free plan). Deployed 2026-12-08 with the kill switch ON. See docs/federation-mail-cloudflare.md.
+// Federation mail Worker (free plan). Deployed 2026-12-08; kill switch OFF since 22:41 PST. See docs/federation-mail-cloudflare.md.
 // No secret values here:
 //   wrangler secret put MAIL_RELAY_HMAC_SECRET | MAIL_RELAY_HASH_KEY | MAIL_FORWARD_TO
 {
@@ -15,8 +15,8 @@
     "MAIL_DAILY_CAP_MAX": "100",
     // Comma-separated addresses Email Routing may deliver to this Worker. Empty = reject all.
     "MAIL_INBOUND_ADDRESSES": "",
-    // Kill switch (also D1 control.disabled='1'). "1" until a live send to a verified address passes.
-    "MAIL_RELAY_DISABLED": "1"
+    // Kill switch (also D1 control.disabled='1'). Unlocked 2026-12-08 22:41 PST on the founder's authorization; set "1" to stop sending.
+    "MAIL_RELAY_DISABLED": "0"
   },
   "d1_databases": [
     {
