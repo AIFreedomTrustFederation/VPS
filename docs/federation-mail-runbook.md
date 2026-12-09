@@ -31,7 +31,7 @@ relay.mail.aifreedomtrust.com:443 ── Mox webserver (ACME cert) ── WebFor
 | Signature | `x-aift-signature: t=<unix>,v1=<hex>`, HMAC-SHA256 over `${t}.${rawBody}`, identical to the gateway's `signWebhook` (tested against a byte-pinned copy of the gateway's `email.mjs`). Constant-time compare. Current + next secret accepted for rotation. `401` on failure. |
 | Timestamp window | 300 s in the past, 60 s in the future. `401 signature_stale/future`. |
 | Replay cache | SHA-256 of each accepted `v1` kept 10 minutes, persisted in the state file (survives restarts). `409 replay`. |
-| Single recipient / sender | `to` must be one plain address (no lists, commas, display names). `from` must be byte-identical to `MAIL_FROM`. `422`. |
+| Single recipient / sender | `to` must be one plain address (no lists, commas, display names). `from` must be byte-identical to `MAIL_FROM`, or to an enabled per-program identity from the table in `policy.mjs` (`MAIL_SENDER_IDENTITIES`, default empty = deny; see `federation-mail-cloudflare.md` section 14). `422`. |
 | Link allowlist | Every link must be `https` under `MAIL_PUBLIC_BASE_URL` (same origin and path prefix, no userinfo); 1–2 links; no other schemes or bare domains; plain text only; subject ≤160 chars without control characters; text ≤4000 chars; no extra fields. `422`. |
 | Per-recipient caps | 60 s spacing, 5/hour, 10/day, keyed by HMAC of the address. `429`. |
 | Warm-up budget | UTC-day cap: days 0–6 → 10, 7–13 → 30, 14–20 → 100, 21–34 → 300, then `MAIL_DAILY_CAP_MAX`. No `MAIL_WARMUP_START` → 10/day; before the start date → 0. `429 daily_cap`. Mox's own `MaxOutgoingMessagesPerDay` is a second ceiling. |

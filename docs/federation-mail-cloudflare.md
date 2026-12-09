@@ -89,7 +89,7 @@ Cloudflare (free plan)
 | Size / type | JSON only, ≤ 16 KiB → `415` / `413` | relay.test |
 | HMAC | `x-aift-signature: t=<s>,v1=HMAC-SHA256(secret, "<t>.<raw body>")`, window 300 s past / 60 s future, optional next secret for rotation → `401` | signature.test (checked against Node's HMAC) |
 | Replay | one atomic `INSERT OR IGNORE` of `sha256(v1)` → `409` | store.test, relay.test |
-| Policy | one recipient, fixed sender, subject/text limits, **plain text only**, ≤ 2 links, every link under the configured base URL, no extra fields → `422` | policy-parity.test (byte-identical to the relay's `policy.mjs`; 16 cases give identical results) |
+| Policy | one recipient, one sender from the identity table (section 14; default = `MAIL_FROM` only), subject/text limits, **plain text only**, ≤ 2 links, every link under the configured base URL, no extra fields → `422` | policy-parity.test (byte-identical to the relay's `policy.mjs`; 16 cases give identical results) |
 | Suppression | suppressed recipient → `202`, nothing sent | relay.test |
 | Per-recipient caps | ≥ 60 s apart, 5/hour, 10/day → `429` | store.test, relay.test |
 | Daily cap | warm-up schedule 10/30/100/300/steady; no start date = 10; future date = 0; one atomic `UPDATE … WHERE n < cap` → `429` | store.test, relay.test |
@@ -498,3 +498,49 @@ removal, logs, fail-closed config, full sign-up journey, email change, /64 rotat
 relay code: 11/11 PASS (sign-up, Cloudflare confirmation gate, kill switch 503, signed 202, plain text, link
 under the allow-listed base, verify, sign-in, deletion removes the destination, no plaintext address in relay
 state).
+
+## 14. Per-program sender identities (V50 step 1; branch `feat/mail-sender-identities`, not deployed)
+
+Status: **code and tests only.** Nothing here is deployed, no DNS or Cloudflare setting changed, and the new
+variable is empty, so production behaviour is identical to section 12 until someone enables an identity.
+Opens as one follow-up PR after #68 merges (founder's explicit exception to "no new PRs").
+
+What changed
+- `policy.mjs` (both copies, parity test) holds the **identity table**: `no-reply` "AI Freedom Trust
+  Federation" (the default), `booksmith` "Booksmith AI", `hermes`, `mysterion` and `aetherion`
+  ("<Name> (AI Freedom Trust Federation)"), all on `mail.aifreedomtrust.com`. The parenthesised form keeps the
+  Federation name visible so a program cannot present itself as an independent sender.
+- `validateMessage` accepts a payload `from` only if it is **byte-identical** to a canonical
+  `Name <address>` string in the allowed set. No trimming, case folding, quote handling or address parsing of
+  the payload value, so case, whitespace, quoting, display-name and look-alike-domain tricks all fail with
+  `422 sender_not_allowed`. The default sender is always allowed; the other four only if both in the table
+  and listed in `MAIL_SENDER_IDENTITIES` (default deny: empty). Unknown, duplicate or off-domain names in
+  that variable are configuration errors (the Worker answers `500 misconfigured`, the Node relay will not start).
+- The validated identity is what gets handed to Email Sending (Worker) or Mox webapi (Node relay); the
+  relay no longer always sends as `MAIL_FROM`.
+- `wrangler.jsonc`: `allowed_sender_addresses` lists the five addresses (binding-level defence in depth; the
+  policy is the gate) and `MAIL_SENDER_IDENTITIES` is `""`. Compose passes `AIFT_MAIL_SENDER_IDENTITIES`.
+- Tests: `cloudflare/mail-worker/test/sender-identities.test.mjs` (table; default deny; 28 spoof,
+  look-alike, display-name, case, whitespace, Unicode, header-injection and non-string cases, run against both
+  policy copies; configuration errors; end to end through the Worker relay) and
+  `ops/mail/relay/test/sender-identities.test.mjs` (config; the From that reaches Mox).
+
+What this does NOT do (honest limits)
+- **It does not decide who may use an identity.** Every caller with the shared HMAC secret can use any
+  *enabled* identity. V50 item 2 says a shared HMAC alone cannot authorize arbitrary From, so **do not enable
+  an extra identity for a caller that is not the gateway** until per-sender keys / grants exist (plan step 2,
+  Hermes owns the grant contract). Today only the gateway signs requests and it only sends the default.
+- Link policy is unchanged: one `MAIL_PUBLIC_BASE_URL` for every identity (plan step 3).
+- **Unverified: Cloudflare Email Sending accepting the four new local parts.** The domain is onboarded, so
+  any local part should work, but it has not been probed. Before enabling, do one signed send per identity to
+  the verified founder inbox and read SPF/DKIM/DMARC in the received headers.
+- **Unverified: Mox.** The Node relay hands Mox the identity as From; Mox webapi only accepts From addresses
+  that belong to the login account, so `domains.conf` needs those destinations (or aliases) on the `no-reply`
+  account before the Mox path can enable an identity. Not exercised against a real Mox.
+- Replies: none of the new addresses has an inbound route yet (`MAIL_INBOUND_ADDRESSES` is empty).
+
+Enable / rollback (each is a production change; founder go required)
+1. Deploy this branch (the Worker with the empty variable behaves as before).
+2. Probe one identity, then set `MAIL_SENDER_IDENTITIES` to that name only and redeploy.
+3. Rollback: set it back to `""` and redeploy, or use the existing kill switch (section 12). Roll the Worker
+   back to the previous version if needed.

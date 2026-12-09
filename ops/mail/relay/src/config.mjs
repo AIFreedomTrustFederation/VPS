@@ -2,7 +2,7 @@
 // read from a file under the mounted secrets directory (never from the
 // environment, never from Compose files, never logged).
 import { readFileSync, statSync } from 'node:fs';
-import { normalizeBaseUrl, parseFrom } from './policy.mjs';
+import { normalizeBaseUrl, parseFrom, parseEnabledIdentities, buildSenderIdentities } from './policy.mjs';
 
 function readSecretFile(path, { required = true, label }) {
   if (!path) {
@@ -20,6 +20,7 @@ export function loadConfig(env = process.env) {
   if (!env.MAIL_FROM) throw new Error('MAIL_FROM is required');
   if (!env.MAIL_PUBLIC_BASE_URL) throw new Error('MAIL_PUBLIC_BASE_URL is required');
   const sender = { raw: env.MAIL_FROM, ...parseFrom(env.MAIL_FROM, { allowLocalhost: env.MAIL_ALLOW_LOCALHOST_SENDER === '1' }) };
+  const identities = buildSenderIdentities(sender, parseEnabledIdentities(env.MAIL_SENDER_IDENTITIES));
   const hmacSecrets = [
     readSecretFile(env.MAIL_RELAY_HMAC_SECRET_FILE, { label: 'MAIL_RELAY_HMAC_SECRET' }),
     readSecretFile(env.MAIL_RELAY_HMAC_SECRET_NEXT_FILE, { required: false, label: 'MAIL_RELAY_HMAC_SECRET_NEXT' }),
@@ -35,6 +36,7 @@ export function loadConfig(env = process.env) {
     killSwitchFile: env.MAIL_RELAY_KILL_FILE || '/var/lib/aift-mail-relay/KILL',
     disabled: env.MAIL_RELAY_DISABLED === '1',
     sender,
+    identities,
     base: normalizeBaseUrl(env.MAIL_PUBLIC_BASE_URL),
     hmacSecrets,
     bearerToken: readSecretFile(env.MAIL_RELAY_BEARER_TOKEN_FILE, { required: false, label: 'MAIL_RELAY_BEARER_TOKEN' }),

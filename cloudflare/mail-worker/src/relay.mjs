@@ -58,7 +58,7 @@ export function createRelay({ config, db, email, log = () => {}, now = () => Dat
     try { payload = JSON.parse(new TextDecoder().decode(raw)); } catch { await store.bump('rejected_policy'); throw new HttpError(400, 'body_not_json'); }
     let message;
     try {
-      message = validateMessage(payload, { sender: config.sender, base: config.base });
+      message = validateMessage(payload, { sender: config.sender, base: config.base, identities: config.identities });
     } catch (err) {
       if (err instanceof PolicyViolation) { await store.bump('rejected_policy'); throw new HttpError(422, err.reason); }
       throw err;
@@ -85,7 +85,7 @@ export function createRelay({ config, db, email, log = () => {}, now = () => Dat
 
     try {
       await email.send({
-        from: config.sender.name ? { email: config.sender.address, name: config.sender.name } : config.sender.address,
+        from: message.from.name ? { email: message.from.address, name: message.from.name } : message.from.address,
         to: message.to,
         subject: message.subject,
         text: message.text,

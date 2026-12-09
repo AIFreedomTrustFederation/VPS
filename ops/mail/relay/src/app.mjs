@@ -76,7 +76,7 @@ export function createRelay({ config, store, mox, logger, now = () => Date.now()
     try { payload = JSON.parse(raw.toString('utf8')); } catch { store.bump('rejected_policy'); throw new HttpError(400, 'body_not_json'); }
     let message;
     try {
-      message = validateMessage(payload, { sender: config.sender, base: config.base });
+      message = validateMessage(payload, { sender: config.sender, base: config.base, identities: config.identities });
     } catch (err) {
       if (err instanceof PolicyViolation) { store.bump('rejected_policy'); throw new HttpError(422, err.reason); }
       throw err;
@@ -115,7 +115,7 @@ export function createRelay({ config, store, mox, logger, now = () => Date.now()
 
     let queueMsgId;
     try {
-      ({ queueMsgId } = await mox.send({ from: config.sender, to: message.to, subject: message.subject, text: message.text, relayId: reqId }));
+      ({ queueMsgId } = await mox.send({ from: message.from, to: message.to, subject: message.subject, text: message.text, relayId: reqId }));
     } catch (err) {
       const reason = err instanceof MoxError ? err.reason : 'mox_error';
       store.bump('handoff_failed');
