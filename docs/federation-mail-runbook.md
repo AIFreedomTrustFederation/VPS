@@ -338,6 +338,43 @@ disappearing. Sources: Termux issue
 phantom-process documentation by agnostic-apollo
 ([Android-Docs](https://github.com/agnostic-apollo/Android-Docs/blob/master/en/docs/apps/processes/phantom-cached-and-empty-processes.md)).
 
+**Automated (recommended on this phone, a Samsung SM-G781U1 on Android 13 / One UI 5.1,
+which has no "Disable child process restrictions" toggle):** one command in Termux,
+no computer needed:
+
+```bash
+cd ~/VPS && git pull && bash ops/mail/termux/aift-mail-termux-android-unlock.sh
+```
+
+What `aift-mail-termux-android-unlock.sh` does:
+1. Installs `android-tools` (adb) if it is missing.
+2. If adb is not connected yet, tries to open Developer options / the Wireless
+   debugging screen (`am start`), and prints the steps if that fails.
+3. Finds the **pairing** port itself by polling `adb mdns services` for
+   `_adb-tls-pairing._tcp` while you tap "Pair device with pairing code". Only if
+   that fails does it ask for the port.
+4. Asks for **only the 6-digit pairing code**: in a pop-up
+   (`termux-dialog text -n -t "ADB pairing code"`) when termux-api and the
+   Termux:API app are installed, otherwise at the Termux prompt. Android does not
+   let any app read the pairing code, so this one value has to be typed. The code
+   is never printed or saved.
+5. Runs `adb pair localhost:PORT CODE` (up to 3 tries), finds the **connect** port
+   (`_adb-tls-connect._tcp`), runs `adb connect localhost:PORT` and checks
+   `adb devices`. If adb is already connected, pairing is skipped.
+6. Applies `device_config set_sync_disabled_for_tests persistent` and
+   `device_config put activity_manager max_phantom_processes 2147483647`; on
+   Android 12L+ (sdk 32+) also `settings put global settings_enable_monitor_phantom_procs false`.
+7. Reads `max_phantom_processes` back and prints `PHANTOM LIMIT: PASS` or `FAIL`.
+8. Turns on `termux-wake-lock` and reminds you to set Termux battery to Unrestricted.
+   Wireless debugging can be turned off afterwards.
+
+Read-only check: `bash ops/mail/termux/aift-mail-termux-android-unlock.sh --status`.
+Undo: `bash ops/mail/termux/aift-mail-termux-android-unlock.sh --undo`.
+`aift-mail-termux-status.sh` and the preflight also print one `phantom limit:` line
+(raised / the value / `unknown - run android-unlock`); they never start adb or pair.
+
+Manual route, if you prefer:
+
 - **Android 14 and later (no computer needed):** enable Developer options
   (Settings › About phone › tap *Build number* 7 times), then
   **Settings › System › Developer options › Apps › "Disable child process restrictions"**

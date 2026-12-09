@@ -44,3 +44,4 @@ if [ -f "$AIFT_MAIL_PREFLIGHT_FILE" ] && command -v node >/dev/null 2>&1; then
 else
   echo "preflight: not run yet"
 fi
+phantom_limit_line

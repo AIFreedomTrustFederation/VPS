@@ -13,4 +13,12 @@ require_node
 ensure_dirs
 export AIFT_MAIL_HOSTNAME="${AIFT_MAIL_HOSTNAME:-mail.aifreedomtrust.com}"
 export AIFT_PREFLIGHT_OUT="$AIFT_MAIL_PREFLIGHT_FILE"
-exec node "$AIFT_MAIL_TERMUX_DIR/preflight.mjs" "$@"
+rc=0
+node "$AIFT_MAIL_TERMUX_DIR/preflight.mjs" "$@" || rc=$?
+# Non-fatal extra check: Android's background-process limit (read-only, only if adb
+# is already connected). Kept off stdout in --json mode so the JSON stays valid.
+case " $* " in
+  *" --json "*) phantom_limit_line >&2 ;;
+  *) phantom_limit_line ;;
+esac
+exit "$rc"

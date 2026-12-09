@@ -190,3 +190,40 @@ cleanup_stale_gobuild_dirs() {
   [ "$n" -gt 0 ] && say "Removed $n leftover Go build folder(s) from earlier installs"
   return 0
 }
+
+# --- Android phantom-process limit (read-only check) ------------------------------
+# One line for status/preflight. Only talks to a running adb server that already has
+# a connected device; it never starts adb, pairs, or changes anything.
+# "unknown - run android-unlock" when adb is missing or not connected.
+phantom_limit_line() {
+  local v=""
+  if ! command -v adb >/dev/null 2>&1; then
+    echo "phantom limit: unknown - run android-unlock (adb not installed)"
+    return 0
+  fi
+  if ! _adb_ro devices 2>/dev/null | awk 'NR > 1 && $2 == "device" { f = 1 } END { exit !f }'; then
+    echo "phantom limit: unknown - run android-unlock (adb not connected)"
+    return 0
+  fi
+  v="$(_adb_ro shell /system/bin/device_config get activity_manager max_phantom_processes 2>/dev/null | tr -d '\r[:space:]' || true)"
+  if ! [[ "$v" =~ ^[0-9]+$ ]]; then
+    v="$(_adb_ro shell dumpsys activity settings 2>/dev/null | tr -d '\r' \
+      | sed -n 's/.*max_phantom_processes=\([0-9][0-9]*\).*/\1/p' | head -n1 || true)"
+  fi
+  if [ "$v" = 2147483647 ]; then
+    echo "phantom limit: raised (max_phantom_processes = 2147483647)"
+  elif [[ "$v" =~ ^[0-9]+$ ]]; then
+    echo "phantom limit: $v (Android default is 32) - run android-unlock"
+  else
+    echo "phantom limit: unknown - run android-unlock (could not read it)"
+  fi
+  return 0
+}
+
+_adb_ro() {
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "${AIFT_ADB_TIMEOUT:-10}" adb "$@"
+  else
+    adb "$@"
+  fi
+}

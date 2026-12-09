@@ -424,5 +424,262 @@ class StatusLiveness(unittest.TestCase):
                 sleeper.wait()
 
 
+
+
+FAKE_ADB = r"""#!/bin/bash
+# Fake adb: state in $FAKE_ADB_STATE. Logs calls with any pairing code masked.
+S="$FAKE_ADB_STATE"
+printf '%s\n' "$*" | sed -E 's/(pair [^ ]+ )[0-9]+/\1<CODE>/' >> "$S/log"
+case "${1:-}" in
+  devices)
+    echo "List of devices attached"
+    [ -f "$S/connected" ] && printf 'localhost:37001\tdevice\n'
+    exit 0 ;;
+  mdns)
+    echo "List of discovered mdns services"
+    n=$(cat "$S/mdns_calls" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$S/mdns_calls"
+    if [ -z "${FAKE_NO_PAIRING:-}" ] && { [ -z "${FAKE_PAIR_AFTER:-}" ] || [ "$n" -gt "$FAKE_PAIR_AFTER" ]; }; then
+      printf 'adb-XXXX-abc\t_adb-tls-pairing._tcp\t10.0.0.5:41234\n'
+    fi
+    [ -n "${FAKE_NO_CONNECT_SVC:-}" ] || printf 'adb-XXXX-def\t_adb-tls-connect._tcp\t10.0.0.5:37001\n'
+    exit 0 ;;
+  pair)
+    if [ "${3:-}" = "${FAKE_GOOD_CODE:-123456}" ]; then
+      echo "Successfully paired to $2 [guid=adb-XXXX]"; touch "$S/paired"; exit 0
+    fi
+    echo "Failed: Wrong password or connection was dropped."; exit 1 ;;
+  connect)
+    if { [ -f "$S/paired" ] || [ -n "${FAKE_PREPAIRED:-}" ]; } && [ -z "${FAKE_CONNECT_FAIL:-}" ]; then
+      touch "$S/connected"; echo "connected to $2"; exit 0
+    fi
+    echo "failed to connect to $2"; exit 1 ;;
+  shell)
+    shift
+    case "$*" in
+      "getprop ro.build.version.sdk") echo "${FAKE_SDK:-33}" ;;
+      "/system/bin/device_config set_sync_disabled_for_tests persistent") echo persistent > "$S/sync" ;;
+      "/system/bin/device_config set_sync_disabled_for_tests none") echo none > "$S/sync" ;;
+      "/system/bin/device_config put activity_manager max_phantom_processes 2147483647")
+        [ -n "${FAKE_APPLY_FAIL:-}" ] || echo 2147483647 > "$S/limit" ;;
+      "/system/bin/device_config delete activity_manager max_phantom_processes") rm -f "$S/limit" ;;
+      "/system/bin/device_config get activity_manager max_phantom_processes") cat "$S/limit" 2>/dev/null || echo null ;;
+      "/system/bin/device_config get_sync_disabled_for_tests") cat "$S/sync" 2>/dev/null || echo none ;;
+      "settings put global settings_enable_monitor_phantom_procs false") echo false > "$S/monitor" ;;
+      "settings get global settings_enable_monitor_phantom_procs") cat "$S/monitor" 2>/dev/null || echo null ;;
+      *) exit 1 ;;
+    esac
+    exit 0 ;;
+esac
+exit 1
+"""
+
+FAKE_AM = r"""#!/bin/bash
+echo "$*" >> "$FAKE_ADB_STATE/am.log"
+if [[ "$*" == *WirelessDebuggingActivity* ]] && [ -n "${FAKE_AM_NO_WIRELESS:-}" ]; then
+  echo "Error: Activity class does not exist."; exit 1
+fi
+echo "Starting: Intent { act=android.intent.action.MAIN }"
+"""
+
+FAKE_DIALOG = r"""#!/bin/bash
+echo "$*" >> "$FAKE_ADB_STATE/dialog.log"
+[ -n "${FAKE_DIALOG_BROKEN:-}" ] && { echo "Termux:API app is not installed"; exit 1; }
+f="$FAKE_ADB_STATE/dialog_answers"
+if [ -s "$f" ]; then ans=$(head -n1 "$f"); sed -i 1d "$f"; else ans=""; fi
+printf '{\n  "code": -1,\n  "text": "%s"\n}\n' "$ans"
+"""
+
+
+class AndroidUnlock(unittest.TestCase):
+    """aift-mail-termux-android-unlock.sh with stubbed adb / am / termux-dialog."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.state = self.root / "state"
+        self.state.mkdir()
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        for name, body in (("adb", FAKE_ADB), ("am", FAKE_AM), ("termux-dialog", FAKE_DIALOG)):
+            p = self.bin / name
+            p.write_text(body)
+            p.chmod(0o755)
+        # coreutils etc. without adb: link the tools the script uses.
+        for tool in ("bash", "awk", "sed", "grep", "tr", "head", "sleep", "timeout", "cat", "rm", "mkdir", "touch"):
+            src = shutil.which(tool)
+            if src:
+                (self.bin / tool).symlink_to(src)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def env(self, **extra):
+        env = sandbox_env(str(self.root / "home"))
+        sysdirs = [d for d in os.environ.get("PATH", "/usr/bin:/bin").split(":")
+                   if d and not any((Path(d) / n).exists() for n in ("adb", "am", "termux-dialog", "termux-notification", "pkg"))]
+        env["PATH"] = ":".join([str(self.bin), *sysdirs])
+        env["FAKE_ADB_STATE"] = str(self.state)
+        env.update({"AIFT_UNLOCK_POLL_INTERVAL": "0", "AIFT_UNLOCK_PAIR_POLL_SECS": "0",
+                    "AIFT_UNLOCK_CONNECT_POLL_SECS": "0", "AIFT_UNLOCK_PRECHECK_POLL_SECS": "0"})
+        env.update({k: str(v) for k, v in extra.items()})
+        return env
+
+    def run_unlock(self, *args, stdin_tty=None, **extra):
+        cmd = ["bash", str(TERMUX / "aift-mail-termux-android-unlock.sh"), *args]
+        if stdin_tty is None:
+            return subprocess.run(cmd, capture_output=True, text=True, env=self.env(**extra), stdin=subprocess.DEVNULL)
+        # Give the script a pseudo-terminal so /dev/tty prompts work.
+        import pty
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.execvpe(cmd[0], cmd, self.env(**extra))
+        os.write(fd, stdin_tty.encode())
+        out = b""
+        while True:
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            out += chunk
+        _, status = os.waitpid(pid, 0)
+        return subprocess.CompletedProcess(cmd, os.waitstatus_to_exitcode(status), out.decode(errors="replace"), "")
+
+    def adb_log(self):
+        p = self.state / "log"
+        return p.read_text() if p.exists() else ""
+
+    def test_pair_success_detects_pairing_and_connect_ports_and_passes(self):
+        r = self.run_unlock(AIFT_ADB_PAIR_CODE="123456", FAKE_PAIR_AFTER=1)
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        self.assertIn("Found the pairing port automatically", out)
+        self.assertIn("Paired with this phone", out)
+        self.assertIn("PHANTOM LIMIT: PASS", out)
+        log = self.adb_log()
+        self.assertIn("pair localhost:41234 <CODE>", log)
+        self.assertIn("connect localhost:37001", log)
+        self.assertIn("device_config set_sync_disabled_for_tests persistent", log)
+        self.assertIn("device_config put activity_manager max_phantom_processes 2147483647", log)
+        self.assertIn("settings put global settings_enable_monitor_phantom_procs false", log)  # sdk 33 >= 32
+        self.assertNotIn("123456", out)
+        self.assertNotIn("10.0.0.5", out, "must not print the mDNS address")
+
+    def test_android_12_does_not_touch_monitor_setting(self):
+        r = self.run_unlock(AIFT_ADB_PAIR_CODE="123456", FAKE_SDK=31)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("settings put global settings_enable_monitor_phantom_procs", self.adb_log())
+
+    def test_android_14_mentions_dev_options_toggle(self):
+        r = self.run_unlock(AIFT_ADB_PAIR_CODE="123456", FAKE_SDK=34)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("Disable child process restrictions", r.stdout)
+
+    def test_wrong_code_retries_three_times_then_gives_up(self):
+        (self.state / "dialog_answers").write_text("000000\n111111\n222222\n")
+        r = self.run_unlock()
+        out = r.stdout + r.stderr
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("pairing failed 3 times", out)
+        self.assertEqual(self.adb_log().count("pair localhost:41234 <CODE>"), 3)
+        for c in ("000000", "111111", "222222"):
+            self.assertNotIn(c, out)
+        self.assertNotIn("device_config put", self.adb_log())
+
+    def test_dialog_popup_supplies_the_code_after_a_wrong_one(self):
+        (self.state / "dialog_answers").write_text("000000\n123456\n")
+        r = self.run_unlock()
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        self.assertIn("PHANTOM LIMIT: PASS", out)
+        dialog = (self.state / "dialog.log").read_text()
+        self.assertIn("text -n -t ADB pairing code", dialog)
+
+    def test_broken_dialog_falls_back_to_tty_prompt(self):
+        r = self.run_unlock(stdin_tty="123456\n", FAKE_DIALOG_BROKEN=1)
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        self.assertIn("ADB pairing code", out)
+        self.assertIn("PHANTOM LIMIT: PASS", out)
+
+    def test_pairing_port_prompt_fallback_when_mdns_has_none(self):
+        r = self.run_unlock("41234", "123456", FAKE_NO_PAIRING=1)
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        self.assertIn("pair localhost:41234 <CODE>", self.adb_log())
+
+    def test_already_connected_skips_pairing(self):
+        (self.state / "connected").touch()
+        r = self.run_unlock()
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        self.assertIn("pairing skipped", out)
+        self.assertNotIn("pair ", self.adb_log())
+        self.assertFalse((self.state / "am.log").exists(), "no need to open Settings")
+
+    def test_previously_paired_connects_via_mdns_without_pairing(self):
+        r = self.run_unlock(FAKE_PREPAIRED=1)
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        self.assertIn("pairing skipped", out)
+        self.assertNotIn("pair ", self.adb_log())
+
+    def test_verify_fail_when_setting_does_not_stick(self):
+        r = self.run_unlock(AIFT_ADB_PAIR_CODE="123456", FAKE_APPLY_FAIL=1)
+        out = r.stdout + r.stderr
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("PHANTOM LIMIT: FAIL", out)
+
+    def test_status_is_read_only(self):
+        (self.state / "connected").touch()
+        (self.state / "limit").write_text("2147483647\n")
+        r = self.run_unlock("--status")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("phantom limit: PASS (raised)", r.stdout)
+        log = self.adb_log()
+        self.assertNotRegex(log, r"put|delete|pair |connect | set_sync")
+
+    def test_status_without_connection_is_unknown(self):
+        r = self.run_unlock("--status")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("phantom limit: unknown - run android-unlock", r.stdout)
+
+    def test_undo_restores_defaults(self):
+        (self.state / "connected").touch()
+        (self.state / "limit").write_text("2147483647\n")
+        r = self.run_unlock("--undo")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("UNDO: PASS", r.stdout)
+        log = self.adb_log()
+        self.assertIn("device_config delete activity_manager max_phantom_processes", log)
+        self.assertIn("device_config set_sync_disabled_for_tests none", log)
+        self.assertFalse((self.state / "limit").exists())
+
+    def test_undo_without_connection_changes_nothing(self):
+        r = self.run_unlock("--undo", FAKE_NO_CONNECT_SVC=1)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotRegex(self.adb_log(), r"delete|set_sync")
+
+    def test_opens_wireless_debugging_then_falls_back_to_developer_options(self):
+        self.run_unlock(AIFT_ADB_PAIR_CODE="123456")
+        am_log = (self.state / "am.log").read_text()
+        self.assertIn("WirelessDebuggingActivity", am_log)
+        self.assertNotIn("APPLICATION_DEVELOPMENT_SETTINGS", am_log)
+        shutil.rmtree(self.state); self.state.mkdir()
+        self.run_unlock(AIFT_ADB_PAIR_CODE="123456", FAKE_AM_NO_WIRELESS=1)
+        am_log = (self.state / "am.log").read_text()
+        self.assertIn("APPLICATION_DEVELOPMENT_SETTINGS", am_log)
+
+    def test_status_and_preflight_report_phantom_limit(self):
+        for script in ("aift-mail-termux-status.sh",):
+            r = subprocess.run(["bash", str(TERMUX / script)], capture_output=True, text=True, env=self.env())
+            self.assertIn("phantom limit: unknown - run android-unlock", r.stdout + r.stderr)
+        (self.state / "connected").touch()
+        (self.state / "limit").write_text("2147483647\n")
+        r = subprocess.run(["bash", str(TERMUX / "aift-mail-termux-status.sh")], capture_output=True, text=True, env=self.env())
+        self.assertIn("phantom limit: raised", r.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

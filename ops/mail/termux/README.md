@@ -11,6 +11,7 @@ to a real host: [`docs/federation-mail-runbook.md`](../../../docs/federation-mai
 | `aift-mail-termux-start.sh [loopback\|live]` | nohup + `termux-wake-lock` supervision of Mox and the relay; loopback by default; live is gated |
 | `aift-mail-termux-stop.sh`, `-status.sh`, `-killswitch.sh` | stop, show, and the relay kill switch |
 | `aift-mail-termux-loopback-test.sh` (+ `loopback-e2e.mjs`) | 14-check end-to-end proof incl. rejection paths and a no-leak scan |
+| `aift-mail-termux-android-unlock.sh [--status\|--undo]` | raises Android's phantom-process limit over wireless debugging from Termux (adb via `android-tools`): auto-opens settings, auto-finds pairing and connect ports, asks only for the 6-digit code (pop-up or prompt), applies and reads back: PASS/FAIL |
 | `mox/*.template` | Mox config templates (TAB indented): loopback config and domains, live config |
 | `test/preflight.test.mjs` | preflight unit tests with mocked network results |
 
