@@ -102,7 +102,7 @@ try {
   await store.delete(s.token, { password: PW });
   check('account deletion removes the Cloudflare destination address', dest.length === 0);
   const d1Text = JSON.stringify(db.sqlite.prepare('SELECT * FROM sends').all()) + JSON.stringify(db.sqlite.prepare('SELECT * FROM nonces').all());
-  check('relay state holds no plaintext address', !d1Text.includes(ADDR) && !d1Text.includes('example.org'));
+  check('relay state holds no plaintext address', !d1Text.includes(ADDR) && !/example[.]org/.test(d1Text));
 } catch (err) {
   check(`unexpected error: ${String(err?.code || err?.message || err).slice(0, 80)}`, false);
 } finally {

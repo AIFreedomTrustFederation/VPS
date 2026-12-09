@@ -15,7 +15,7 @@ export class PolicyViolation extends Error {
 }
 
 // Same rules as the gateway's normalizeEmail (email.mjs), kept in sync on purpose.
-const LOCAL_RE = /^[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:[.'][a-z0-9!#$%&'*+/=?^_`{|}~-]+)*$/;
+const LOCAL_RE = /^[a-z0-9!#$%&'*+/=?^_`{|}~.-]+$/; // Dot placement checked separately; no ambiguous repetition.
 const LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
 export function normalizeRecipient(value) {
@@ -43,9 +43,12 @@ export function normalizeRecipient(value) {
 export function parseFrom(value, { allowLocalhost = false } = {}) {
   if (typeof value !== 'string') throw new PolicyViolation('sender_invalid');
   const trimmed = value.trim();
-  const angle = /^(.*?)\s*<([^<>\s]+)>$/.exec(trimmed);
-  const name = angle ? angle[1].replace(/^"|"$/g, '').trim() : '';
-  const address = angle ? angle[2] : trimmed;
+  const open = trimmed.indexOf('<');
+  const hasAngle = open !== -1 || trimmed.includes('>');
+  if (hasAngle && (open < 0 || !trimmed.endsWith('>'))) throw new PolicyViolation('sender_invalid');
+  const name = hasAngle ? trimmed.slice(0, open).trim().replace(/^"|"$/g, '').trim() : '';
+  const address = hasAngle ? trimmed.slice(open + 1, -1) : trimmed;
+  if (hasAngle && (!address || /[<>\s]/.test(address))) throw new PolicyViolation('sender_invalid');
   if (/[\r\n<>]/.test(name)) throw new PolicyViolation('sender_invalid');
   if (allowLocalhost && /^[a-z0-9._+-]{1,64}@localhost$/i.test(address)) return { name, address: address.toLowerCase() };
   return { name, address: normalizeRecipient(address) };
@@ -56,7 +59,9 @@ export function normalizeBaseUrl(value) {
   try { url = new URL(String(value)); } catch { throw new Error('MAIL_PUBLIC_BASE_URL is not a URL'); }
   if (url.protocol !== 'https:') throw new Error('MAIL_PUBLIC_BASE_URL must be https');
   if (url.username || url.password || url.search || url.hash) throw new Error('MAIL_PUBLIC_BASE_URL must be a plain origin/path');
-  const path = url.pathname.replace(/\/+$/, '');
+  let end = url.pathname.length;
+  while (end > 0 && url.pathname[end - 1] === '/') end--;
+  const path = url.pathname.slice(0, end);
   return { origin: url.origin, path, prefix: `${url.origin}${path}/` };
 }
 

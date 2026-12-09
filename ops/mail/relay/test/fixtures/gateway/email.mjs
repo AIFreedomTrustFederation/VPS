@@ -23,7 +23,7 @@ export const EMAIL_SENDS_PER_EMAIL_PER_HOUR = 5;
 export const EMAIL_SENDS_PER_EMAIL_PER_DAY = 10;
 export const EMAIL_SENDS_PER_IP_PER_HOUR = 20;
 
-const LOCAL_RE = /^[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:[.'][a-z0-9!#$%&'*+/=?^_`{|}~-]+)*$/;
+const LOCAL_RE = /^[a-z0-9!#$%&'*+/=?^_`{|}~.-]+$/; // Dot placement checked separately; no ambiguous repetition.
 const LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
 // Pragmatic, ASCII-only address validation. The local part is case-preserved
