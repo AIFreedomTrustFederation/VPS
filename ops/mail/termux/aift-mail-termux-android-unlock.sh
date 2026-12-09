@@ -27,15 +27,15 @@ UNLOCK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$UNLOCK_DIR/lib.sh"
 
 PHANTOM_MAX=2147483647
+# Give up at a port prompt after this many empty / cancelled answers in a row.
+MAX_BLANK_PROMPTS="${AIFT_UNLOCK_MAX_BLANK_PROMPTS:-5}"
 ADB_TIMEOUT="${AIFT_ADB_TIMEOUT:-20}"
 PAIR_POLL_SECS="${AIFT_UNLOCK_PAIR_POLL_SECS:-90}"
 CONNECT_POLL_SECS="${AIFT_UNLOCK_CONNECT_POLL_SECS:-20}"
 PRECHECK_POLL_SECS="${AIFT_UNLOCK_PRECHECK_POLL_SECS:-4}"
 POLL_INTERVAL="${AIFT_UNLOCK_POLL_INTERVAL:-2}"
-# A bare 6-digit number at a port prompt that is >= this is treated as a pairing
-# code typed in the wrong place (ports go up to 65535; wireless-debugging ports are
-# usually well above this).
-PORT_CODE_LOOKALIKE_MIN="${AIFT_PORT_CODE_LOOKALIKE_MIN:-100000}"
+# A bare number at a port prompt is a pairing code only if it has exactly 6 digits
+# and is above 65535 (so it cannot be a port). Any valid port, e.g. 36599, is a port.
 
 MODE=apply
 ARG_PORT=""
@@ -170,28 +170,109 @@ dialog can change the port and code):
 TXT
 }
 
+# Read a termux-dialog result (JSON, e.g. {"code":-1,"text":"..."}).
+# Prints the TOP-LEVEL "text" field only (never a nested "text" inside "values").
+# Returns 0 = OK with non-empty text, 2 = cancelled / dismissed (code -2) or empty
+# text, 1 = not a dialog JSON result (error text, nothing).
+dialog_result_text() {
+  local out="$1" flat code text
+  flat="$(printf '%s' "$out" | tr '\n\r\t' '   ')"
+  [[ "$flat" =~ ^[[:space:]]*\{ ]] || return 1
+  if command -v node >/dev/null 2>&1; then
+    local parsed rc=0
+    parsed="$(printf '%s' "$out" | node -e '
+      let s = "";
+      process.stdin.on("data", d => { s += d; });
+      process.stdin.on("end", () => {
+        let j;
+        try { j = JSON.parse(s); } catch (e) { process.exit(1); }
+        if (j === null || typeof j !== "object" || Array.isArray(j)) process.exit(1);
+        const code = j.code === undefined || j.code === null ? "" : String(j.code);
+        const text = j.text === undefined || j.text === null ? "" : String(j.text);
+        process.stdout.write(code + "\n" + text);
+      });' 2>/dev/null)" || rc=$?
+    if [ "$rc" = 0 ]; then
+      code="${parsed%%$'\n'*}"
+      if [ "$parsed" = "$code" ]; then text=""; else text="${parsed#*$'\n'}"; fi
+      text="$(trim "$text")"
+      if [ "$code" = "-2" ] || [ -z "$text" ]; then return 2; fi
+      printf '%s' "$text"
+      return 0
+    fi
+  fi
+  # awk fallback: walk the JSON tracking nesting depth and strings, and pick up
+  # only the "code" and "text" keys of the top-level object.
+  local parsed
+  parsed="$(printf '%s' "$out" | awk '
+    BEGIN { depth = 0; instr = 0; esc = 0; tok = ""; code = ""; text = ""; have_text = 0; lastkey = "" }
+    {
+      n = length($0)
+      for (i = 1; i <= n; i++) {
+        c = substr($0, i, 1)
+        if (instr) {
+          if (esc) { tok = tok c; esc = 0; continue }
+          if (c == "\\") { esc = 1; continue }
+          if (c == "\"") {
+            instr = 0
+            if (depth == 1) {
+              rest = substr($0, i + 1)
+              if (rest ~ /^[[:space:]]*:/) { lastkey = tok }
+              else if (lastkey == "text") { text = tok; have_text = 1; lastkey = "" }
+            }
+            tok = ""
+            continue
+          }
+          tok = tok c
+          continue
+        }
+        if (c == "\"") { instr = 1; tok = ""; continue }
+        if (c == "{" || c == "[") { depth++; continue }
+        if (c == "}" || c == "]") { depth--; continue }
+        if (depth == 1 && lastkey == "code" && c ~ /[-0-9]/) { code = code c; continue }
+        if (depth == 1 && c == ",") { lastkey = "" }
+      }
+      if (instr) tok = tok " "
+    }
+    END { printf "%s\n%s", code, text }
+  ')"
+  code="${parsed%%$'\n'*}"
+  if [ "$parsed" = "$code" ]; then text=""; else text="${parsed#*$'\n'}"; fi
+  text="$(trim "$text")"
+  if [ "$code" = "-2" ] || [ -z "$text" ]; then return 2; fi
+  printf '%s' "$text"
+  return 0
+
+}
+
 # Ask the user for a value. Uses a termux-dialog pop-up when termux-api works,
-# otherwise /dev/tty. The value goes to stdout (outer whitespace trimmed, inner
-# spaces kept so "IP:port code" survives); prompts go to stderr.
+# otherwise /dev/tty. If the pop-up is cancelled, dismissed or comes back empty,
+# falls back to the /dev/tty prompt. The value goes to stdout (outer whitespace
+# trimmed, inner spaces kept so "IP:port code" survives); prompts go to stderr.
+# Returns 1 (nothing printed) when no value was entered anywhere.
 # $3 = yes for a digits-only keyboard (codes), no to allow "IP:port" pastes.
 ask_user() {
-  local title="$1" hint="$2" numeric="$3" out val=""
+  local title="$1" hint="$2" numeric="$3" out val="" rc=0
   if command -v termux-dialog >/dev/null 2>&1; then
     if [ "$numeric" = yes ]; then
       out="$(timeout 180 termux-dialog text -n -t "$title" -i "$hint" 2>/dev/null || true)"
     else
       out="$(timeout 180 termux-dialog text -t "$title" -i "$hint" 2>/dev/null || true)"
     fi
-    val="$(printf '%s' "$out" | tr '\n' ' ' | sed -n 's/.*"text"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
-    val="$(trim "$val")"
-    if [ -n "$val" ]; then printf '%s' "$val"; return 0; fi
-    # Empty: cancelled, or the Termux:API app is not installed. Fall through.
+    rc=0
+    val="$(dialog_result_text "$out")" || rc=$?
+    if [ "$rc" = 0 ] && [ -n "$val" ]; then printf '%s' "$val"; return 0; fi
+    if [ "$rc" = 1 ] && [ -n "$(trim "$out")" ] && ! printf '%s' "$out" | grep -qiE 'not installed|error|exception|failed'; then
+      # Not JSON and not an error: some builds print the plain text.
+      val="$(trim "$out")"
+      if [[ "$val" != *$'\n'* ]]; then printf '%s' "$val"; return 0; fi
+    fi
+    # Cancelled, dismissed, empty, or the Termux:API app is not installed. Fall through.
   fi
   if have_tty; then
     printf '%s (%s): ' "$title" "$hint" >/dev/tty
     IFS= read -r val </dev/tty || val=""
-    printf '%s' "$(trim "$val")"
-    return 0
+    val="$(trim "$val")"
+    if [ -n "$val" ]; then printf '%s' "$val"; return 0; fi
   fi
   return 1
 }
@@ -208,7 +289,7 @@ can_ask() { command -v termux-dialog >/dev/null 2>&1 || have_tty; }
 
 # Parse what the user typed at a port prompt. Accepts:
 #   PORT              e.g. 41234
-#   IP:PORT           pasted from the popup
+#   IP:PORT           pasted from the popup (also localhost:PORT)
 #   IP:PORT CODE      or "CODE IP:PORT" / "PORT CODE" on one line
 # Sets P_PORT, P_IP, P_CODE (only the ones present).
 # Returns 0 = a port was found, 2 = it looks like the 6-digit pairing code,
@@ -225,8 +306,12 @@ parse_port_input() {
     if [[ "$tok" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}:([0-9]{1,5})$ ]]; then
       P_IP="${tok%:*}"
       P_PORT="${tok##*:}"
+    elif [[ "$tok" =~ ^localhost:([0-9]{1,5})$ ]]; then
+      P_PORT="${tok##*:}"
     elif [[ "$tok" =~ ^[0-9]+$ ]]; then
-      if [ -z "$P_PORT" ] && valid_port "$tok" && { [ "${#tok}" -ne 6 ] || [ "$tok" -lt "$PORT_CODE_LOOKALIKE_MIN" ]; }; then
+      if [ -z "$P_PORT" ] && valid_port "$tok"; then
+        # Any valid port (1-65535, e.g. a 5-digit 36599) is a port. Only an
+        # exactly-6-digit number above 65535 can be a pairing code.
         P_PORT="$tok"
       elif [[ "$tok" =~ ^[0-9]{6}$ ]] && [ -z "$P_CODE" ]; then
         P_CODE="$tok"
@@ -305,7 +390,12 @@ ask_pairing_endpoint() {
   ASK_PORT="" ASK_IP="" ASK_CODE=""
   for ((i = 1; i <= tries; i++)); do
     input="$(ask_user "ADB pairing port" "paste 'IP address & Port' from the pairing dialog, e.g. IP:port" no || true)"
-    if [ -z "$input" ] && ! can_ask; then return 1; fi
+    input="$(trim "$input")"
+    if [ -z "$input" ]; then
+      if ! can_ask; then return 1; fi
+      warn "no pairing port was entered (pop-up cancelled or empty). Please enter the port after the colon in the pairing dialog."
+      continue
+    fi
     rc=0
     parse_port_input "$input" || rc=$?
     if [ "$rc" = 0 ]; then
@@ -432,24 +522,38 @@ try_auto_connect() {
 }
 
 # Last resort after pairing: ask for the main-screen "IP address & Port" (bare
-# port or pasted IP:port).
+# port or pasted IP:port). Only a real connection try with a valid port counts as
+# an attempt: an empty / cancelled pop-up, a pairing code typed here, or junk
+# makes the script ask again without spending an attempt.
 prompt_connect() {
-  local attempt input rc
-  for attempt in 1 2 3; do
+  local tries=0 blanks=0 bad=0 input rc
+  while [ "$tries" -lt 3 ]; do
     input="$(ask_user "ADB connect port" "paste 'IP address & Port' from the Wireless debugging screen, e.g. IP:port" no || true)"
-    if [ -z "$input" ] && ! can_ask; then return 1; fi
+    input="$(trim "$input")"
+    if [ -z "$input" ]; then
+      blanks=$((blanks + 1))
+      if ! can_ask || [ "$blanks" -ge "$MAX_BLANK_PROMPTS" ]; then
+        warn "no connect port was entered."
+        return 1
+      fi
+      warn "no connect port was entered (pop-up cancelled or empty). Please type the number after the colon under 'IP address & Port' on the main Wireless debugging screen."
+      continue
+    fi
     rc=0
     parse_port_input "$input" || rc=$?
-    if [ "$rc" = 2 ]; then
-      warn "that looks like a pairing code; the connect port is the number after the colon under 'IP address & Port' on the main Wireless debugging screen."
-      continue
-    fi
     if [ "$rc" != 0 ]; then
-      warn "that is not a port (try the number after the colon, or paste 'IP:port')."
+      bad=$((bad + 1))
+      if [ "$rc" = 2 ]; then
+        warn "that looks like a pairing code; the connect port is the number after the colon under 'IP address & Port' on the main Wireless debugging screen."
+      else
+        warn "that is not a port (try the number after the colon, or paste 'IP:port')."
+      fi
+      if [ "$bad" -ge 5 ]; then return 1; fi
       continue
     fi
+    tries=$((tries + 1))
     if connect_with_fallbacks "$P_PORT" "$P_IP"; then return 0; fi
-    warn "could not connect with that port (attempt $attempt/3)"
+    warn "could not connect with that port (attempt $tries/3)"
   done
   return 1
 }

@@ -255,7 +255,7 @@ The founder ran the first version on the phone (Termux, Node v26.3.1, aarch64):
 - **Install:** the gobuilds linux/arm64 Mox v0.0.17 downloaded and its SHA-256
   matched the pin, but running it failed with `"…/mail/bin/mox" has unexpected e_type: 2`.
 - **Preflight:** worked as designed. Outbound port 25 timed out, the public address
-  was a residential ISP address with an ISP-controlled PTR, no CGNAT. Verdict:
+  was a residential Xfinity (Comcast) address with an ISP-controlled PTR, no CGNAT. Verdict:
   **DEV/TEST NODE ONLY**.
 - **`start loopback`:** failed with `mox localserve -initonly failed`, same cause.
 - **Loopback test:** reported that loopback mode was not running.
@@ -360,6 +360,24 @@ port prompt was used. The 6-digit code was typed into the port prompt, and stale
 port/code values from a closed popup caused
 `error: protocol fault (couldn't read status message): Success` on every retry.
 Fixed in this commit (below, items 3-5).
+
+**Phone results at `619dcb42` (user-reported terminal output):** pairing succeeded
+("Paired (via localhost)"). The connect step then failed: it printed
+"could not connect with that port (attempt 1/3)" and "(attempt 2/3)", the
+"ADB connect port" pop-up appeared, then "that looks like a pairing code", then
+"ERROR: adb is not connected". A manual `adb connect localhost:<connect port>`
+worked, and the bootstrap re-run passed every step (**BOOTSTRAP: PASS**, loopback
+end-to-end 14/14). Cause in the script: the pop-up result was read with a greedy
+pattern that took the *last* `"text"` in the JSON, so a stale nested `"text"` in
+termux-dialog's `values` array (an earlier answer, e.g. the pairing code) could be
+used instead of what was typed; and every pass through the connect prompt counted as
+an attempt, even when nothing was entered. Fixed in this commit: the pop-up result
+is parsed as JSON and only the top-level `text` is used; `code` -2 (cancelled /
+dismissed) or empty text falls back to the Termux prompt; an empty or cancelled
+answer, a pairing code, or junk at the connect prompt asks again without spending
+one of the 3 connection attempts; the connect prompt accepts a bare port,
+`IP:port` and `localhost:port`; a number is treated as a pairing code only when it
+has exactly 6 digits and is above 65535, so a 5-digit port is always accepted.
 
 What `aift-mail-termux-android-unlock.sh` does:
 1. Installs `android-tools` (adb) if it is missing.

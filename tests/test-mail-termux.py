@@ -496,6 +496,12 @@ echo "Starting: Intent { act=android.intent.action.MAIN }"
 FAKE_DIALOG = r"""#!/bin/bash
 echo "$*" >> "$FAKE_ADB_STATE/dialog.log"
 [ -n "${FAKE_DIALOG_BROKEN:-}" ] && { echo "Termux:API app is not installed"; exit 1; }
+# Lines in dialog_raw (one per dialog call) are printed verbatim when present:
+# full JSON results, e.g. a cancel {"code":-2,"text":""}.
+rf="$FAKE_ADB_STATE/dialog_raw"
+if [ -s "$rf" ]; then
+  head -n1 "$rf"; sed -i 1d "$rf"; exit 0
+fi
 f="$FAKE_ADB_STATE/dialog_answers"
 if [ -s "$f" ]; then ans=$(head -n1 "$f"); sed -i 1d "$f"; else ans=""; fi
 printf '{\n  "code": -1,\n  "text": "%s"\n}\n' "$ans"
@@ -767,6 +773,98 @@ class AndroidUnlock(unittest.TestCase):
         self.assertIn("connect <ip>:37001", log)
         self.assertNotIn("10.0.0.9", out)
         self.assertNotIn("10.0.0.5", out)
+
+    def _funcs(self):
+        funcs = self.root / "funcs.sh"
+        shutil.copy(TERMUX / "lib.sh", self.root / "lib.sh")
+        src = (TERMUX / "aift-mail-termux-android-unlock.sh").read_text()
+        funcs.write_text(src[:src.index("# -------")] + "\n")
+        return funcs
+
+    def _dialog_parse(self, raw, hide_node=False):
+        env = self.env()
+        if hide_node:
+            nonode = self.root / "nonode"
+            nonode.mkdir(exist_ok=True)
+            for t in ("bash", "sed", "tr", "grep", "awk", "cat", "dirname"):
+                if not (nonode / t).exists():
+                    (nonode / t).symlink_to(shutil.which(t))
+            env["PATH"] = str(nonode)
+        r = subprocess.run(["bash", "-c", '. "$1"; rc=0; v="$(dialog_result_text "$2")" || rc=$?; printf "%s|%s" "$rc" "$v"',
+                            "_", str(self._funcs()), raw], capture_output=True, text=True, env=env)
+        return r.stdout
+
+    def test_dialog_json_uses_top_level_text_and_detects_cancel(self):
+        cases = {
+            '{\n  "code": -1,\n  "text": "36599"\n}\n': "0|36599",
+            # stale nested "text" inside "values" (a previous dialog's answer) is ignored
+            '{"code":-1,"text":"36599","index":-1,"values":[{"index":0,"text":"587592"}]}': "0|36599",
+            '{"values":[{"index":0,"text":"587592"}],"code":-1,"text":"36599"}': "0|36599",
+            '{"code":-1,"text":"localhost:36599"}': "0|localhost:36599",
+            '{"code":-2,"text":""}': "2|",
+            '{"code":-2,"text":"36599"}': "2|",
+            '{"code":-1,"text":""}': "2|",
+            '{"code":-1,"values":[{"text":"587592"}]}': "2|",
+            "Termux:API app is not installed": "1|",
+            "": "1|",
+        }
+        for hide_node in (False, True):
+            for raw, want in cases.items():
+                self.assertEqual(self._dialog_parse(raw, hide_node), want,
+                                 f"raw={raw!r} hide_node={hide_node}")
+
+    def test_parse_port_input_accepts_36599_and_localhost(self):
+        cases = {
+            "36599": (0, "36599", "", ""),
+            "localhost:36599": (0, "36599", "", ""),
+            "10.0.0.7:36599": (0, "36599", "10.0.0.7", ""),
+            "65535": (0, "65535", "", ""),
+            "65536": (1, "", "", ""),
+            "587592": (2, "", "", "587592"),
+            "": (1, "", "", ""),
+        }
+        for text, (rc, port, ip, code) in cases.items():
+            r = subprocess.run(["bash", "-c", '. "$1"; rc=0; parse_port_input "$2" || rc=$?; printf "%s|%s|%s|%s" "$rc" "$P_PORT" "$P_IP" "$P_CODE"',
+                                "_", str(self._funcs()), text], capture_output=True, text=True, env=self.env())
+            self.assertEqual(r.stdout, f"{rc}|{port}|{ip}|{code}", f"input {text!r}: {r.stderr}")
+
+    def test_connect_prompt_dialog_json_with_stale_nested_code_connects_36599(self):
+        # Phone case: pairing worked, mDNS has no connect service, the "ADB connect
+        # port" pop-up result carries a stale nested "text" (the pairing code).
+        (self.state / "dialog_raw").write_text(
+            '{"code":-1,"text":"36599","index":-1,"values":[{"index":0,"text":"123456"}]}\n')
+        r = self.run_unlock(AIFT_ADB_PAIR_PORT="41234", AIFT_ADB_PAIR_CODE="123456",
+                            FAKE_NO_PAIRING=1, FAKE_NO_CONNECT_SVC=1)
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        self.assertIn("Paired (via localhost)", out)
+        self.assertIn("connect localhost:36599", self.adb_log())
+        self.assertNotIn("attempt", out.split("Paired (via localhost)")[1])
+        self.assertNotIn("123456", out)
+
+    def test_connect_prompt_cancelled_dialog_falls_back_to_tty(self):
+        (self.state / "dialog_raw").write_text('{"code":-2,"text":""}\n')  # connect pop-up cancelled
+        r = self.run_unlock(stdin_tty="36599\n", AIFT_ADB_PAIR_PORT="41234", AIFT_ADB_PAIR_CODE="123456",
+                            FAKE_NO_PAIRING=1, FAKE_NO_CONNECT_SVC=1)
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        self.assertIn("connect localhost:36599", self.adb_log())
+        self.assertNotIn("could not connect with that port", out)
+        self.assertNotIn("looks like a pairing code; the connect port", out)
+
+    def test_connect_prompt_empty_answers_do_not_spend_attempts(self):
+        # Pop-up cancelled and nothing typed at the terminal, three times, then the
+        # port: no "attempt n/3" lines, and it still connects.
+        (self.state / "dialog_raw").write_text(
+            '{"code":-2,"text":""}\n{"code":-2,"text":""}\n{"code":-1,"text":""}\n'
+            '{"code":-1,"text":"36599"}\n')
+        r = self.run_unlock(stdin_tty="\n\n\n", AIFT_ADB_PAIR_PORT="41234", AIFT_ADB_PAIR_CODE="123456",
+                            FAKE_NO_PAIRING=1, FAKE_NO_CONNECT_SVC=1)
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        self.assertIn("no connect port was entered", out)
+        self.assertNotIn("could not connect with that port", out)
+        self.assertIn("connect localhost:36599", self.adb_log())
 
 
 STUB_STEP = r"""#!/bin/bash
