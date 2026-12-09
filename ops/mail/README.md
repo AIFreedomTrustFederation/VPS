@@ -6,5 +6,9 @@
 - `termux/`: native Termux (Android, no Docker, no root) bring-up: installer with SHA-256-verified Mox, `preflight` (can this node deliver?), start/stop, and a loopback mode that proves Worker→relay→Mox→local mailbox with no mail leaving the phone. See [`termux/README.md`](termux/README.md).
 - `scripts/`: secret file creation (never prints values), kill switch, 45-minute queue expiry.
 
+Proposed production path (not deployed): GitHub + Cloudflare free plan, see
+[`docs/federation-mail-cloudflare.md`](../../docs/federation-mail-cloudflare.md) and `cloudflare/mail-worker/`.
+This directory is then the reference implementation, dev/test and backup path.
+
 Nothing here is deployed. Install, DNS, provider requests, warm-up and rollback:
 [`docs/federation-mail-runbook.md`](../../docs/federation-mail-runbook.md).

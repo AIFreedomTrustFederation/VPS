@@ -4,6 +4,10 @@ Status: **local DEV/TEST operation evidenced; public mail production remains unv
 Every step below that buys, creates, publishes or sets a production secret is
 marked with its authorization class and needs the founder's explicit go.
 
+> **Direction update (2026-12-08):** the proposed production path is now GitHub + Cloudflare free
+> plan (`docs/federation-mail-cloudflare.md`, `cloudflare/mail-worker/`); this Mox/phone design stays as
+> the dev/test and backup path. Nothing there is deployed either.
+
 Module: `ops/mail/` (Compose, relay, Mox config templates, scripts, and `ops/mail/termux/` for the phone).
 Design source: the V45 Federation mail plan (FIAM-INFRA-01/02, ledger issue
 `AIFreedomTrustFederation/www.aifreedomtrust.com#82`).

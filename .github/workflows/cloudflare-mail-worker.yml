@@ -1,0 +1,69 @@
+# Federation mail Worker (Cloudflare Workers Free plan). See docs/federation-mail-cloudflare.md.
+# Tests run on every change under cloudflare/mail-worker/ with NO secrets.
+# The deploy job is OFF until the founder approves the A2 items in that document and sets the
+# repository variable CF_MAIL_DEPLOY=enabled; it then needs the production-style environment
+# `cloudflare-mail` (required reviewer) and the secrets CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID.
+name: Cloudflare mail Worker
+
+on:
+  push:
+    branches: [main]
+    paths: ['cloudflare/mail-worker/**', '.github/workflows/cloudflare-mail-worker.yml']
+  pull_request:
+    paths: ['cloudflare/mail-worker/**', '.github/workflows/cloudflare-mail-worker.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloudflare-mail-worker-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Use Node.js 22
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 22
+      - name: Unit tests (no network, no secrets)
+        run: npm --prefix cloudflare/mail-worker test
+
+  deploy:
+    needs: test
+    if: ${{ vars.CF_MAIL_DEPLOY == 'enabled' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: cloudflare-mail
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Use Node.js 22
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 22
+      - name: Apply D1 migrations
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          wranglerVersion: '4.172.1'
+          workingDirectory: cloudflare/mail-worker
+          command: d1 migrations apply DB --remote
+      - name: Deploy Worker
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          wranglerVersion: '4.172.1'
+          workingDirectory: cloudflare/mail-worker
+          command: deploy

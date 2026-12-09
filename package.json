@@ -25,7 +25,7 @@
     "node-agent:build": "npm --workspace apps/aift-node-agent run build",
     "android:sync": "bash scripts/aift-android-runtime-bootstrap.sh",
     "android:build": "bash scripts/aift-build-android-runtime.sh",
-    "test:mail": "node --test 'ops/mail/relay/test/*.test.mjs' 'ops/mail/termux/test/*.test.mjs' && python3 -B tests/test-mail-compose.py && python3 -B tests/test-mail-termux.py",
+    "test:mail": "node --test 'ops/mail/relay/test/*.test.mjs' 'ops/mail/termux/test/*.test.mjs' 'cloudflare/mail-worker/test/*.test.mjs' && python3 -B tests/test-mail-compose.py && python3 -B tests/test-mail-termux.py",
     "test:network": "sh -n ops/network/start.sh && bash -n ops/network/smoke.sh && python3 -B tests/test-network-compose.py"
   }
 }
