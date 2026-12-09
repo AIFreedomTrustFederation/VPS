@@ -502,6 +502,15 @@ printf '{\n  "code": -1,\n  "text": "%s"\n}\n' "$ans"
 """
 
 
+FAKE_IP = r"""#!/bin/bash
+# Fake `ip`: reports a Wi-Fi IPv4 on wlan0 when FAKE_WLAN_IP is set.
+if [ -n "${FAKE_WLAN_IP:-}" ] && [[ "$*" == *"wlan0"* ]]; then
+  echo "12: wlan0    inet ${FAKE_WLAN_IP}/24 brd 10.0.0.255 scope global wlan0"
+fi
+exit 0
+"""
+
+
 class AndroidUnlock(unittest.TestCase):
     """aift-mail-termux-android-unlock.sh with stubbed adb / am / termux-dialog."""
 
@@ -512,7 +521,7 @@ class AndroidUnlock(unittest.TestCase):
         self.state.mkdir()
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        for name, body in (("adb", FAKE_ADB), ("am", FAKE_AM), ("termux-dialog", FAKE_DIALOG)):
+        for name, body in (("adb", FAKE_ADB), ("am", FAKE_AM), ("termux-dialog", FAKE_DIALOG), ("ip", FAKE_IP)):
             p = self.bin / name
             p.write_text(body)
             p.chmod(0o755)
@@ -694,22 +703,6 @@ class AndroidUnlock(unittest.TestCase):
 
 
 
-
-FAKE_IP = r"""#!/bin/bash
-# Fake `ip`: reports a Wi-Fi IPv4 on wlan0 when FAKE_WLAN_IP is set.
-if [ -n "${FAKE_WLAN_IP:-}" ] && [[ "$*" == *"wlan0"* ]]; then
-  echo "12: wlan0    inet ${FAKE_WLAN_IP}/24 brd 10.0.0.255 scope global wlan0"
-fi
-exit 0
-"""
-
-
-class UnlockParsingAndFallback(AndroidUnlock):
-    def setUp(self):
-        super().setUp()
-        p = self.bin / "ip"
-        p.write_text(FAKE_IP)
-        p.chmod(0o755)
 
     def test_parse_port_input_variants(self):
         import subprocess as sp
