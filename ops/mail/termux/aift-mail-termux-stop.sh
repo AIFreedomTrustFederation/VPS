@@ -43,5 +43,7 @@ if is_running mox; then
 fi
 stop_pid mox
 rm -f "$AIFT_MAIL_RUN_DIR/mode"
-command -v termux-wake-unlock >/dev/null 2>&1 && termux-wake-unlock || true
+if command -v termux-wake-unlock >/dev/null 2>&1; then
+  termux-wake-unlock || true
+fi
 echo "mail layer stopped"
