@@ -62,6 +62,7 @@ require_node
 say "Node $(node --version) OK (>= 22)"
 
 ensure_dirs
+cleanup_stale_gobuild_dirs
 
 # --- Mox binary -----------------------------------------------------------------
 verify_sha() {
@@ -111,26 +112,26 @@ build_mox_android() {
   if ! env -u GOBIN GOPATH="$gp" GOOS=android GOARCH=arm64 CGO_ENABLED=0 \
       GOFLAGS="${GOFLAGS:+$GOFLAGS }-trimpath" \
       go install -buildmode=pie "github.com/mjl-/mox@$MOX_VERSION"; then
-    rm -rf "$gp"
+    remove_gobuild_dir "$gp"
     die "building Mox from source failed (see the go output above)"
   fi
   built=""
   for c in "$gp/bin/mox" "$gp/bin/android_arm64/mox"; do
     [ -f "$c" ] && { built="$c"; break; }
   done
-  [ -n "$built" ] || { rm -rf "$gp"; die "go install finished but no mox binary was produced"; }
+  [ -n "$built" ] || { remove_gobuild_dir "$gp"; die "go install finished but no mox binary was produced"; }
 
   t="$(elf_type "$built")"
   interp="$(elf_interp "$built")"
   say "Built binary ELF type: $t (need DYN = PIE); interpreter: ${interp:-none}"
   if [ "$t" != DYN ]; then
-    rm -rf "$gp"
+    remove_gobuild_dir "$gp"
     die "built Mox is $t, not DYN (PIE). Android cannot run it. Refusing to install."
   fi
   case "$interp" in
     "" | /system/bin/linker64) ;;
     *)
-      rm -rf "$gp"
+      remove_gobuild_dir "$gp"
       die "built Mox asks for the loader '$interp', which Android does not have (GOOS was not android). Refusing to install."
       ;;
   esac
@@ -138,11 +139,11 @@ build_mox_android() {
   if ver="$(mox_reports_version "$built")"; then
     say "Mox runs: $("$built" version 2>&1 | head -n1)"
   else
-    rm -rf "$gp"
+    remove_gobuild_dir "$gp"
     die "built Mox did not report $MOX_VERSION (got: ${ver:-nothing}). Refusing to install."
   fi
   mv -f "$built" "$AIFT_MOX_BIN"
-  rm -rf "$gp"
+  remove_gobuild_dir "$gp"
   printf '%s\n' "source-build GOOS=android GOARCH=arm64 -buildmode=pie $(go version | cut -d' ' -f3) sha256=$(sha256sum "$AIFT_MOX_BIN" | cut -d' ' -f1)" >"$AIFT_MAIL_BIN_DIR/mox.origin"
   chmod 600 "$AIFT_MAIL_BIN_DIR/mox.origin"
 }

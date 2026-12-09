@@ -156,3 +156,37 @@ elf_interp() {
   [ -f "$f" ] || return 0
   head -c 65536 "$f" | grep -aoE '/(system/bin/linker64|(lib|lib64)/ld-[a-z0-9_.-]+\.so\.[0-9])' | head -n1 || true
 }
+
+# Remove a temporary Go build directory (GOPATH of the on-device Mox build).
+# Go's module cache is read-only, so a plain `rm -rf` prints thousands of
+# "Permission denied" lines. `go clean -modcache` knows how to remove it; then
+# make everything writable and delete the rest. Quiet; never fails the caller.
+remove_gobuild_dir() {
+  local d="$1"
+  [ -n "$d" ] && [ -d "$d" ] || return 0
+  case "$d" in
+    "$AIFT_MAIL_BIN_DIR"/gobuild.*) ;;
+    *) return 0 ;;   # only ever touch our own gobuild.* folders
+  esac
+  if [ -d "$d/pkg/mod" ] && command -v go >/dev/null 2>&1; then
+    GOMODCACHE="$d/pkg/mod" go clean -modcache >/dev/null 2>&1 || true
+  fi
+  chmod -R u+w "$d" 2>/dev/null || true
+  rm -rf "$d" 2>/dev/null || true
+  if [ -e "$d" ]; then
+    warn "could not fully remove $d; remove it by hand: chmod -R u+w '$d' && rm -rf '$d'"
+  fi
+  return 0
+}
+
+# Remove gobuild.* folders left behind by earlier (interrupted) installs.
+cleanup_stale_gobuild_dirs() {
+  local d n=0
+  for d in "$AIFT_MAIL_BIN_DIR"/gobuild.*; do
+    [ -d "$d" ] || continue
+    remove_gobuild_dir "$d"
+    n=$((n + 1))
+  done
+  [ "$n" -gt 0 ] && say "Removed $n leftover Go build folder(s) from earlier installs"
+  return 0
+}

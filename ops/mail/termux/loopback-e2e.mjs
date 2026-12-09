@@ -26,6 +26,7 @@ const base = env.AIFT_MAIL_PUBLIC_BASE_URL || 'https://booksmith.aifreedomtrust.
 const readSecret = (name) => readFileSync(join(secretsDir, name), 'utf8').trim();
 const relayUrl = `http://127.0.0.1:${relayPort}`;
 
+const progress = (m) => process.stderr.write(`[loopback-test] ${m}\n`);
 const results = [];
 const check = (name, ok, detail = '') => {
   results.push({ name, ok });
@@ -54,16 +55,19 @@ const sink = http.createServer((req, res) => {
     res.writeHead(200).end('ok');
   });
 });
+progress('opening the local mailbox sink (Mox incoming webhook)');
 await new Promise((resolve, reject) => { sink.once('error', reject); sink.listen(sinkPort, '127.0.0.1', resolve); });
 
 let ok = false;
 const killFile = join(stateDir, 'KILL');
 try {
+  progress('step 1/5: checking the relay and kill switch');
   const h0 = await health().catch(() => null);
   if (!check('relay is up on 127.0.0.1', Boolean(h0), `port ${relayPort}`)) throw new Error('relay not running (start it first)');
   if (!check('kill switch is off', h0.status === 'ok' && !existsSync(killFile))) throw new Error('relay is disabled');
   const delivered0 = h0.counters.hook_delivered || 0;
 
+  progress('step 2/5: sending one signed request (simulated gateway Worker) and waiting for the local mailbox');
   const sender = new FetchEmailSender({ url: `${relayUrl}/v1/send`, secret: readSecret('relay-hmac-secret'), from, allowHttp: true });
 
   // 1. Happy path ----------------------------------------------------------------
@@ -83,6 +87,7 @@ try {
   const delivered = await until(async () => ((await health()).counters.hook_delivered || 0) > delivered0, 20000);
   check('Mox reported "delivered" to the relay (outgoing webhook)', Boolean(delivered));
 
+  progress('step 3/5: rejection paths (bad signature, off-allowlist link, replay, stale timestamp)');
   // 2. Rejections never reach Mox --------------------------------------------------
   const before = incoming.length;
   const bad = new FetchEmailSender({ url: `${relayUrl}/v1/send`, secret: 'wrong-secret-wrong-secret-wrong-secret-0000', from, allowHttp: true });
@@ -97,6 +102,7 @@ try {
   const staleRes = await fetch(`${relayUrl}/v1/send`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-aift-signature': signWebhook(readSecret('relay-hmac-secret'), Math.floor(Date.now() / 1000) - 3600, stale) }, body: stale });
   check('stale timestamp rejected (401)', staleRes.status === 401);
 
+  progress('step 4/5: kill switch');
   // 3. Kill switch ------------------------------------------------------------------
   writeFileSync(killFile, '');
   await sender.send({ to: `k.${rand()}@example.org`, subject: 's', text: text(link) }).then(() => check('kill switch blocks sending', false), (e) => check('kill switch blocks sending (503)', /503/.test(e.message)));
@@ -104,6 +110,7 @@ try {
   await sleep(500);
   check('mailbox received nothing from the rejected requests', incoming.length >= before && incoming.slice(before).every((m) => !String(m.Text).includes('phish')));
 
+  progress('step 5/5: scanning logs and relay state for leaks');
   // 4. No bodies in logs or relay state ------------------------------------------
   // Mox is an MTA: its info log names envelope addresses (that is inherent). The
   // one-time link must appear NOWHERE, and the relay must not hold the address.

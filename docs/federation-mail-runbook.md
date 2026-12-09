@@ -299,6 +299,64 @@ env -u GOBIN GOPATH=<temp> GOOS=android GOARCH=arm64 CGO_ENABLED=0 GOFLAGS=-trim
 - `start loopback` now prints Mox's own output when `localserve -initonly` fails
   (also saved in `logs/mox-init.log`).
 
+### Second phone run (2026-12-08, after `2530cd6`)
+
+- **Install:** the on-device Mox build succeeded. The cleanup step then printed
+  thousands of `rm: cannot remove .../gobuild.XXXXXX/pkg/mod/...: Permission denied`
+  lines: Go's module cache is read-only. Fixed: cleanup now runs
+  `go clean -modcache` on that folder, then `chmod -R u+w` and `rm -rf`, quietly,
+  and also removes `gobuild.*` folders left by earlier runs.
+- **Start loopback:** succeeded (proot supplied resolv.conf; Mox and the relay came up).
+- **Loopback test:** printed nothing, then Termux showed
+  `[Process completed (signal 9) - press Enter]`: the session was killed.
+
+**Loopback test, cause analysis.**
+- *Self-kill: ruled out by code review.* The loopback test, stop and killswitch
+  scripts contain no `pkill`, `killall`, `kill 0`, `kill -1` or process-group kill.
+  The only `kill` calls are in the stop script and act on the single pid read from
+  its pid file. The test itself only starts an HTTP sink inside its own Node process.
+- *Android killing the session: most likely, not confirmed.* Since Android 12,
+  Android's "phantom process killer" sends SIGKILL to an app's child processes
+  (and can take the session with them) once there are more than 32 such processes
+  across all apps, or when they use a lot of CPU. The mail layer adds several
+  processes (proot, Mox, the relay, the test's Node). The exact reason is not known
+  without a log; other Android killers (low-memory killer) also use SIGKILL.
+  To confirm: connect the phone to a computer and run
+  `adb logcat -d | grep -iE "phantom|lowmemorykiller|lmkd|kill"` soon after it happens.
+
+**What to do next time it happens:** the test now prints a progress line before each
+step (to stderr), so the last line shows how far it got. Then run
+`bash ops/mail/termux/aift-mail-termux-status.sh`: it reports for Mox and the relay
+whether the recorded pid is **alive**, **DEAD** (recorded but not running), or
+reused by another program.
+
+### Android background-process limit ("phantom process killer")
+
+Symptoms: `[Process completed (signal 9) - press Enter]` in Termux, processes
+disappearing. Sources: Termux issue
+[termux-app#2366](https://github.com/termux/termux-app/issues/2366) and the
+phantom-process documentation by agnostic-apollo
+([Android-Docs](https://github.com/agnostic-apollo/Android-Docs/blob/master/en/docs/apps/processes/phantom-cached-and-empty-processes.md)).
+
+- **Android 14 and later (no computer needed):** enable Developer options
+  (Settings › About phone › tap *Build number* 7 times), then
+  **Settings › System › Developer options › Apps › "Disable child process restrictions"**
+  = on. The toggle turns itself off again if Developer options are disabled, so leave
+  Developer options on. Some phone makers rename or move it; search settings for
+  "child process".
+- **Android 12 and 13 (needs a computer with `adb`, or wireless debugging):**
+  ```bash
+  adb shell "/system/bin/device_config set_sync_disabled_for_tests persistent"
+  adb shell "/system/bin/device_config put activity_manager max_phantom_processes 2147483647"
+  ```
+  The first stops Google Play services from resetting the value; the second raises
+  the limit from the default 32. On Android 12 these do not stop the separate
+  "excessive CPU" killing. Check with
+  `adb shell "/system/bin/dumpsys activity settings | grep max_phantom_processes"`.
+- **Always:** run `termux-wake-lock` (the start script does this when available) and
+  exclude Termux from battery optimisation. The wake lock helps against sleep, not
+  against the phantom-process killer.
+
 ### How the loopback proof works, and its three honest caveats
 
 - **Sender is `no-reply@localhost` in loopback mode.** Mox's local test mode

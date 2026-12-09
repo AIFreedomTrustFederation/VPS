@@ -8,9 +8,29 @@ mode="$(cat "$AIFT_MAIL_RUN_DIR/mode" 2>/dev/null || echo none)"
 echo "node:      $AIFT_NODE_NAME"
 echo "home:      $AIFT_MAIL_HOME"
 echo "mode:      $mode"
-for p in mox relay; do
-  if is_running "$p"; then echo "$p:      running (pid $(cat "$(pid_file "$p")"))"; else echo "$p:      stopped"; fi
-done
+# Is the recorded pid alive, and is it really our process (not a reused pid)?
+describe_proc() {
+  local name="$1" pf pid cmd
+  pf="$(pid_file "$name")"
+  if [ ! -f "$pf" ]; then echo "$name:      stopped (no pid file)"; return 0; fi
+  pid="$(cat "$pf" 2>/dev/null || true)"
+  if [ -z "$pid" ]; then echo "$name:      stopped (empty pid file)"; return 0; fi
+  if ! kill -0 "$pid" 2>/dev/null; then
+    echo "$name:      DEAD (pid $pid recorded but not running: killed by Android, crashed, or stopped)"
+    return 0
+  fi
+  cmd=""
+  if [ -r "/proc/$pid/cmdline" ]; then cmd="$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null || true)"; fi
+  if [ -z "$cmd" ]; then cmd="$(ps -o args= -p "$pid" 2>/dev/null || true)"; fi
+  if [ -z "$cmd" ]; then
+    echo "$name:      alive (pid $pid; could not read its command line)"
+  elif [[ "$cmd" == *mox* || "$cmd" == *main.mjs* || "$cmd" == *proot* ]]; then
+    echo "$name:      alive (pid $pid)"
+  else
+    echo "$name:      pid $pid is alive but is another program (pid reused?): ${cmd:0:60}"
+  fi
+}
+for p in mox relay; do describe_proc "$p"; done
 code="$(curl -s -o /dev/null -m 3 -w '%{http_code}' "http://127.0.0.1:$AIFT_MOX_METRICS_PORT/metrics" 2>/dev/null || true)"
 echo "mox http:  ${code:-none} (metrics :$AIFT_MOX_METRICS_PORT)"
 if health="$(curl -fsS -m 3 "http://127.0.0.1:$AIFT_RELAY_PORT/healthz" 2>/dev/null)"; then

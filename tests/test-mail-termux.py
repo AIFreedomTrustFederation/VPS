@@ -365,5 +365,64 @@ class StartShowsMoxError(unittest.TestCase):
             self.assertIn("mox localserve -initonly failed", r.stderr)
 
 
+class GoBuildCleanup(unittest.TestCase):
+    def test_readonly_module_cache_is_removed_quietly(self):
+        with tempfile.TemporaryDirectory() as home:
+            h = Path(home)
+            stale = h / "bin/gobuild.stale"
+            (stale / "pkg/mod/example.com/x@v1").mkdir(parents=True)
+            f = stale / "pkg/mod/example.com/x@v1/a.go"
+            f.write_text("package x\n")
+            for d in (stale / "pkg/mod/example.com/x@v1", stale / "pkg/mod/example.com"):
+                d.chmod(0o555)
+            other = h / "bin/keepme"
+            other.mkdir()
+            r = subprocess.run(["bash", "-c", f'. "{TERMUX}/lib.sh"; cleanup_stale_gobuild_dirs'],
+                               capture_output=True, text=True, env=sandbox_env(home))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertNotIn("Permission denied", r.stdout + r.stderr)
+            self.assertFalse(stale.exists())
+            self.assertTrue(other.exists(), "must not touch non-gobuild folders")
+
+    def test_remove_refuses_paths_outside_gobuild_pattern(self):
+        with tempfile.TemporaryDirectory() as home:
+            victim = Path(home) / "bin/mox-data"
+            victim.mkdir(parents=True)
+            subprocess.run(["bash", "-c", f'. "{TERMUX}/lib.sh"; remove_gobuild_dir "{victim}"'],
+                           capture_output=True, env=sandbox_env(home))
+            self.assertTrue(victim.exists())
+
+
+class NoBroadKills(unittest.TestCase):
+    def test_no_pkill_killall_or_group_kills(self):
+        for p in list(TERMUX.glob("*.sh")) + list(TERMUX.glob("*.mjs")):
+            text = p.read_text(encoding="utf-8")
+            with self.subTest(file=p.name):
+                self.assertNotRegex(text, r"\b(pkill|killall)\b")
+                self.assertNotRegex(text, r"\bkill\s+(-\w+\s+)?(0|-1)\b")
+                self.assertNotRegex(text, r"process\.kill\(")
+
+
+class StatusLiveness(unittest.TestCase):
+    def status(self, home):
+        return subprocess.run(["bash", str(TERMUX / "aift-mail-termux-status.sh")],
+                              capture_output=True, text=True, env=sandbox_env(home)).stdout
+
+    def test_reports_dead_alive_and_reused_pids(self):
+        with tempfile.TemporaryDirectory() as home:
+            run = Path(home) / "run"
+            run.mkdir(parents=True)
+            (run / "mox.pid").write_text("999999")
+            sleeper = subprocess.Popen(["sleep", "30"])
+            try:
+                (run / "relay.pid").write_text(str(sleeper.pid))
+                out = self.status(home)
+                self.assertIn("mox:      DEAD", out)
+                self.assertIn("another program", out)
+            finally:
+                sleeper.kill()
+                sleeper.wait()
+
+
 if __name__ == "__main__":
     unittest.main()
