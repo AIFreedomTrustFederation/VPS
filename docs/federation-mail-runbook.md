@@ -510,3 +510,28 @@ Move checklist (each A-class step needs its own go):
 
 If you later want the gateway Worker to reach a phone-hosted relay (not recommended), it
 needs a tunnel (A2) and the same HMAC; inbound mail would still be impossible.
+
+
+## 12. Verify everything and sync the repos (one script, Termux or any Linux box)
+
+`scripts/aift-verify-and-sync.sh` checks the whole Federation mail build and brings the local repos up to date. It sends **no mail**
+and changes nothing on GitHub unless you run it with `--merge` and type the full word `MERGE`.
+
+Paste in Termux (downloads the script to a file, shows its SHA-256, then runs it in dry-run mode):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/AIFreedomTrustFederation/VPS/feat/federation-mail-relay/scripts/aift-verify-and-sync.sh -o ~/aift-verify-and-sync.sh && sha256sum ~/aift-verify-and-sync.sh && bash ~/aift-verify-and-sync.sh
+```
+
+| Step | What it does |
+|---|---|
+| Sync | Clones `VPS` and `www.aifreedomtrust.com` into `~/aift-repos` if missing, `git fetch --all --prune`, fast-forwards local `main`, and creates or fast-forwards a local tracking branch for every open same-repo PR (`gh pr list` if `gh` is logged in, else the public GitHub API, else all remote branches). Uncommitted work stops that repo's sync (or `--stash` stashes it). A local branch that is ahead or diverged is reported and left alone. |
+| Verify | In throw-away sparse worktrees (your checkout is untouched) runs, on `main`, each merge candidate and FIAM-02: Termux tests, mail-compose tests, preflight tests, relay tests, mail-worker tests, this script's own tests, the gateway tests, and the gateway to relay e2e. `--all-prs` runs them on every PR branch. |
+| Live (read only) | DNS over HTTPS (Cloudflare, and a second resolver for the MX): MX x3, one SPF, DKIM `cf2024-1`, DMARC `p=none` on the apex and on `mail.`, the `cf-bounce.mail` MX/SPF/DKIM; the Worker's `/healthz`; and one **unsigned, empty** POST to `/v1/send`, which must be rejected (`503 relay_disabled` while the kill switch is on, `401 signature_missing` once unlocked). The expected state is read from `MAIL_RELAY_DISABLED` in `cloudflare/mail-worker/wrangler.jsonc` on the mail branch (override: `--expect-locked` / `--expect-unlocked`), so drift between the repo and the deployed Worker is a FAIL. |
+| Merge | Only with `--merge`, only if every check passed, never with `--skip-live` or `--skip-sync`. The merge of the candidates (default: the VPS mail branch and the www email-verification branch; override with `AIFT_VPS_MERGE` / `AIFT_WWW_MERGE`) is rehearsed in a worktree and the suites run on the merged result. Then it prints the plan, warns that pushing `main` starts deploy workflows (the www repo deploys the gateway), and requires you to type `MERGE`. A conflict aborts that merge and refuses the run. It fast-forwards local `main` and runs a plain `git push origin main` (never forced; branch protection may reject it and the script says so). |
+
+Flags: `--dry-run` (default), `--merge`, `--skip-live`, `--skip-sync`, `--all-prs`, `--stash`, `--expect-locked`, `--expect-unlocked`, `--yes` (accepts Termux package installs only), `--help`.
+Missing Termux packages (git, nodejs, python, curl; optional gh) are installed only after a y/N prompt. Node 22.13+ with `node:sqlite` is required for the mail-worker tests and the e2e; without it they FAIL rather than silently skip.
+
+The log is `~/.aift-sacramento-node-001/mail/verify-<timestamp>.log` (0600). Everything shown or logged passes through a sanitizer that removes
+IPv4/IPv6 addresses, serial/ICCID/IMEI/android_id/adb identifiers, long digit runs, tokens and URL credentials. Tests: `python3 tests/test-verify-and-sync.py` (offline: local bare repos and a local mock of GitHub, DoH and the Worker).
