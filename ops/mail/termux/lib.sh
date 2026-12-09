@@ -19,13 +19,13 @@ AIFT_MAIL_PREFLIGHT_FILE="$AIFT_MAIL_HOME/preflight.json"
 AIFT_MOX_BIN="${AIFT_MOX_BIN:-$AIFT_MAIL_BIN_DIR/mox}"
 
 # Same values the gateway Worker uses (EMAIL_FROM, EMAIL_PUBLIC_BASE_URL).
-AIFT_MAIL_FROM="${AIFT_MAIL_FROM:-Booksmith AI <no-reply@mail.aifreedomtrust.com>}"
+AIFT_MAIL_FROM="${AIFT_MAIL_FROM:-AI Freedom Trust Federation <no-reply@mail.aifreedomtrust.com>}"
 AIFT_MAIL_PUBLIC_BASE_URL="${AIFT_MAIL_PUBLIC_BASE_URL:-https://booksmith.aifreedomtrust.com}"
 AIFT_MOX_WEBAPI_LOGIN="${AIFT_MOX_WEBAPI_LOGIN:-no-reply@mail.aifreedomtrust.com}"
 # Loopback mode sends as no-reply@localhost: Mox's local test mode exempts only the
 # domain "localhost" from its DNS check of the sender domain, so this is what lets
 # the whole path run with no internet and no DNS records.
-AIFT_MAIL_LOOPBACK_FROM="${AIFT_MAIL_LOOPBACK_FROM:-Booksmith AI <no-reply@localhost>}"
+AIFT_MAIL_LOOPBACK_FROM="${AIFT_MAIL_LOOPBACK_FROM:-AI Freedom Trust Federation <no-reply@localhost>}"
 
 # High, unprivileged ports only: Android cannot bind below 1024 without root.
 AIFT_RELAY_PORT="${AIFT_RELAY_PORT:-8787}"

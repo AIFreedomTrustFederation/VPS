@@ -15,7 +15,7 @@ test('happy path: 202, one plain-text send from the fixed sender, nothing else',
   assert.equal(r.body.status, 'accepted');
   assert.equal(ctx.email.sent.length, 1);
   const m = ctx.email.sent[0];
-  assert.deepEqual(m.from, { email: 'no-reply@mail.aifreedomtrust.com', name: 'Booksmith AI' });
+  assert.deepEqual(m.from, { email: 'no-reply@mail.aifreedomtrust.com', name: 'AI Freedom Trust Federation' });
   assert.equal(m.to, RECIPIENT);
   assert.equal(m.subject, 'Your sign-in link');
   assert.ok(m.text.includes(LINK));

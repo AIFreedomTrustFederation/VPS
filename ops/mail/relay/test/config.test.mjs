@@ -16,7 +16,7 @@ test('loads secrets from 0600 files and non-secrets from env', () => {
   const { dir, put } = secretsDir();
   try {
     const cfg = loadConfig({
-      MAIL_FROM: 'Booksmith AI <no-reply@mail.aifreedomtrust.com>',
+      MAIL_FROM: 'AI Freedom Trust Federation <no-reply@mail.aifreedomtrust.com>',
       MAIL_PUBLIC_BASE_URL: 'https://booksmith.aifreedomtrust.com',
       MAIL_RELAY_HMAC_SECRET_FILE: put('hmac'),
       MAIL_RELAY_HASH_KEY_FILE: put('hash'),
@@ -36,7 +36,7 @@ test('refuses group/world-readable or short secrets, and bad settings', () => {
   const { dir, put } = secretsDir();
   try {
     const base = {
-      MAIL_FROM: 'Booksmith AI <no-reply@mail.aifreedomtrust.com>',
+      MAIL_FROM: 'AI Freedom Trust Federation <no-reply@mail.aifreedomtrust.com>',
       MAIL_PUBLIC_BASE_URL: 'https://booksmith.aifreedomtrust.com',
       MAIL_RELAY_HASH_KEY_FILE: put('hash'),
       MOX_WEBHOOK_TOKEN_FILE: put('hook'),
@@ -59,7 +59,7 @@ test('a localhost sender is accepted only with MAIL_ALLOW_LOCALHOST_SENDER=1 (Te
   const { dir, put } = secretsDir();
   try {
     const env = {
-      MAIL_FROM: 'Booksmith AI <no-reply@localhost>',
+      MAIL_FROM: 'AI Freedom Trust Federation <no-reply@localhost>',
       MAIL_PUBLIC_BASE_URL: 'https://booksmith.aifreedomtrust.com',
       MAIL_RELAY_HMAC_SECRET_FILE: put('hmac'),
       MAIL_RELAY_HASH_KEY_FILE: put('hash'),

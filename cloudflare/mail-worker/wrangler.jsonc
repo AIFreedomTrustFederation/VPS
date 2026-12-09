@@ -8,7 +8,7 @@
   // Use the free workers.dev URL for the gateway -> Worker call; no DNS record is needed.
   "workers_dev": true,
   "vars": {
-    "MAIL_FROM": "Booksmith AI <no-reply@mail.aifreedomtrust.com>",
+    "MAIL_FROM": "AI Freedom Trust Federation <no-reply@mail.aifreedomtrust.com>",
     "MAIL_PUBLIC_BASE_URL": "https://booksmith.aifreedomtrust.com",
     // YYYY-MM-DD (UTC). Empty = most conservative cap (10/day). Set when sending starts.
     "MAIL_WARMUP_START": "",

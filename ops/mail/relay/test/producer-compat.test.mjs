@@ -5,9 +5,9 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
-const UPSTREAM_BLOB = 'e80bc9c796a006a1733a6c8075365a3c343f13e5';
+const UPSTREAM_BLOB = 'ee7db4681ecc002a55b7c50ec0f64766798af668';
 
-test('vendored email.mjs is byte-identical to gateway blob e80bc9c7 (commit ab8d710)', () => {
+test('vendored email.mjs is byte-identical to gateway blob ee7db468 (commit 5a32417)', () => {
   const bytes = readFileSync(new URL('./fixtures/gateway/email.mjs', import.meta.url));
   const blob = createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
   assert.equal(blob, UPSTREAM_BLOB);

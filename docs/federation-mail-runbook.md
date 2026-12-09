@@ -70,7 +70,7 @@ install -d -m 0700 -o 10001 -g 10001 /opt/aift/mail/relay-state
 #    Do the same for node:22-alpine.
 export AIFT_MOX_IMAGE_DIGEST=sha256:...   AIFT_NODE_IMAGE_DIGEST=sha256:...
 export AIFT_MAIL_ROOT=/opt/aift/mail AIFT_MAIL_SECRETS_DIR=/opt/aift/secrets/mail
-export AIFT_MAIL_FROM='Booksmith AI <no-reply@mail.aifreedomtrust.com>'
+export AIFT_MAIL_FROM='AI Freedom Trust Federation <no-reply@mail.aifreedomtrust.com>'
 export AIFT_MAIL_PUBLIC_BASE_URL='https://booksmith.aifreedomtrust.com'   # = gateway EMAIL_PUBLIC_BASE_URL
 export AIFT_MOX_WEBAPI_LOGIN=no-reply@mail.aifreedomtrust.com
 # Keep these in /opt/aift/mail/.env (0600) for later compose commands.
@@ -535,3 +535,8 @@ Missing Termux packages (git, nodejs, python, curl; optional gh) are installed o
 
 The log is `~/.aift-sacramento-node-001/mail/verify-<timestamp>.log` (0600). Everything shown or logged passes through a sanitizer that removes
 IPv4/IPv6 addresses, serial/ICCID/IMEI/android_id/adb identifiers, long digit runs, tokens and URL credentials. Tests: `python3 tests/test-verify-and-sync.py` (offline: local bare repos and a local mock of GitHub, DoH and the Worker).
+
+
+### Federation sender cutover (candidate, not deployed)
+
+Coordinate gateway `EMAIL_FROM` and relay `MAIL_FROM` / Termux `AIFT_MAIL_FROM` to `AI Freedom Trust Federation <no-reply@mail.aifreedomtrust.com>` in the same authorized commissioning window. Keep the existing authenticated address, sender binding, link allowlist, HMAC, quotas, replay checks and kill-switch state. Earlier evidence tables describe their historical sender. If a mismatch occurs, pause sends and restore the previously working paired configuration. Do not change the public identity-link origin until the root-domain identity flow handles token fragments and real external verification/reset tests pass. No arbitrary sender override is authorized by this change.

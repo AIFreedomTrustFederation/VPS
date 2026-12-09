@@ -6,7 +6,7 @@ import { createLogger } from '../src/logger.mjs';
 import { createRelay } from '../src/app.mjs';
 import { normalizeBaseUrl, parseFrom } from '../src/policy.mjs';
 
-export const FROM = 'Booksmith AI <no-reply@mail.aifreedomtrust.com>';
+export const FROM = 'AI Freedom Trust Federation <no-reply@mail.aifreedomtrust.com>';
 export const BASE = 'https://booksmith.aifreedomtrust.com';
 export const SECRET = 'test-hmac-secret-0123456789abcdef-current';
 export const NEXT_SECRET = 'test-hmac-secret-0123456789abcdef-next0000';

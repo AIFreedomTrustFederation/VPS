@@ -71,7 +71,7 @@ test('base URL must be https', () => {
 
 test('parseFrom: localhost only with allowLocalhost, and recipients are never relaxed', () => {
   assert.throws(() => parseFrom('no-reply@localhost'), PolicyViolation);
-  assert.equal(parseFrom('Booksmith AI <no-reply@localhost>', { allowLocalhost: true }).address, 'no-reply@localhost');
+  assert.equal(parseFrom('AI Freedom Trust Federation <no-reply@localhost>', { allowLocalhost: true }).address, 'no-reply@localhost');
   assert.throws(() => parseFrom('a@[127.0.0.1]', { allowLocalhost: true }), PolicyViolation);
   assert.throws(() => parseFrom('a b@localhost', { allowLocalhost: true }), PolicyViolation);
   assert.throws(() => normalizeRecipient('someone@localhost'), PolicyViolation);

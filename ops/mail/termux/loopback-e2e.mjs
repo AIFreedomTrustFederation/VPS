@@ -20,7 +20,7 @@ const sinkPort = Number(env.AIFT_INCOMING_SINK_PORT || 8789);
 const secretsDir = need('AIFT_MAIL_SECRETS_DIR');
 const logDir = need('AIFT_MAIL_LOG_DIR');
 const stateDir = need('AIFT_MAIL_RELAY_STATE_DIR');
-const from = env.AIFT_MAIL_FROM || 'Booksmith AI <no-reply@mail.aifreedomtrust.com>';
+const from = env.AIFT_MAIL_FROM || 'AI Freedom Trust Federation <no-reply@mail.aifreedomtrust.com>';
 const fromAddress = /<([^<>]+)>\s*$/.exec(from)?.[1] ?? from;
 const base = env.AIFT_MAIL_PUBLIC_BASE_URL || 'https://booksmith.aifreedomtrust.com';
 const readSecret = (name) => readFileSync(join(secretsDir, name), 'utf8').trim();

@@ -27,7 +27,7 @@ const SECRET = randomBytes(32).toString('hex');
 const HASH_KEY = randomBytes(32).toString('hex');
 const ACCOUNT = '0123456789abcdef0123456789abcdef';
 const CF_TOKEN = 'mock-email-routing-addresses-token-0000';
-const FROM = 'Booksmith AI <no-reply@mail.aifreedomtrust.com>';
+const FROM = 'AI Freedom Trust Federation <no-reply@mail.aifreedomtrust.com>';
 const BASE = 'https://booksmith.aifreedomtrust.com';
 const results = [];
 const check = (name, ok) => { results.push(ok); console.log(`[${ok ? 'PASS' : 'FAIL'}] ${name}`); };

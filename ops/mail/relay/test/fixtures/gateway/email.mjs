@@ -113,7 +113,7 @@ export class TestEmailSender extends EmailSender {
 // not log the body, the URL, or the response. Retries are left to the provider
 // (or the operator) so a slow provider cannot hold a registration request.
 export class FetchEmailSender extends EmailSender {
-  constructor({ url, token = null, secret = null, from = 'Booksmith AI <no-reply@booksmith.aifreedomtrust.com>', timeoutMs = 10000, fetchImpl = globalThis.fetch, allowHttp = false } = {}) {
+  constructor({ url, token = null, secret = null, from = 'AI Freedom Trust Federation <no-reply@mail.aifreedomtrust.com>', timeoutMs = 10000, fetchImpl = globalThis.fetch, allowHttp = false } = {}) {
     super();
     if (typeof url !== 'string' || (!url.startsWith('https://') && !url.startsWith('http://'))) {
       throw new PolicyError(500, 'email_sender_misconfigured', 'email webhook URL is invalid');
@@ -181,7 +181,7 @@ export function buildEmailSender(env = {}) {
         url: env.EMAIL_WEBHOOK_URL,
         token,
         secret,
-        from: env.EMAIL_FROM || 'Booksmith AI <no-reply@booksmith.aifreedomtrust.com>',
+        from: env.EMAIL_FROM || 'AI Freedom Trust Federation <no-reply@mail.aifreedomtrust.com>',
         timeoutMs: env.EMAIL_TIMEOUT_MS,
         allowHttp: env.EMAIL_WEBHOOK_ALLOW_HTTP === '1',
       });

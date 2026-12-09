@@ -4,7 +4,7 @@ import { hmacHex } from '../src/crypto.mjs';
 import { loadConfig } from '../src/config.mjs';
 import { createRelay } from '../src/relay.mjs';
 
-export const FROM = 'Booksmith AI <no-reply@mail.aifreedomtrust.com>';
+export const FROM = 'AI Freedom Trust Federation <no-reply@mail.aifreedomtrust.com>';
 export const BASE = 'https://booksmith.aifreedomtrust.com';
 export const SECRET = 'test-hmac-secret-0123456789abcdef-current';
 export const NEXT_SECRET = 'test-hmac-secret-0123456789abcdef-next0000';
