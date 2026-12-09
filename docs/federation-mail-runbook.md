@@ -343,8 +343,23 @@ which has no "Disable child process restrictions" toggle):** one command in Term
 no computer needed:
 
 ```bash
-cd ~/VPS && git pull && bash ops/mail/termux/aift-mail-termux-android-unlock.sh
+cd ~/VPS && git pull && bash ops/mail/termux/aift-mail-termux-bootstrap.sh
 ```
+
+`aift-mail-termux-bootstrap.sh` runs, in order: git pull (best-effort) ›
+android-unlock (skipped if `--status` already shows the raised limit) › install ›
+start loopback › loopback-test › status. It stops at the first failed step with a
+clear message and ends with a PASS/FAIL summary per step. The full output is also
+saved to `~/.aift-sacramento-node-001/mail/logs/bootstrap-<timestamp>.log` (0600,
+IPv4 addresses and 6-digit codes scrubbed, 127.0.0.1 kept) and that path is printed
+at the end, so it can be shared.
+
+**Phone results after `c0c326ec` (Samsung S20 FE, Android 13):** the Settings intent
+opened Wireless debugging. mDNS pairing-port detection failed both times, so the
+port prompt was used. The 6-digit code was typed into the port prompt, and stale
+port/code values from a closed popup caused
+`error: protocol fault (couldn't read status message): Success` on every retry.
+Fixed in this commit (below, items 3-5).
 
 What `aift-mail-termux-android-unlock.sh` does:
 1. Installs `android-tools` (adb) if it is missing.
@@ -352,15 +367,26 @@ What `aift-mail-termux-android-unlock.sh` does:
    debugging screen (`am start`), and prints the steps if that fails.
 3. Finds the **pairing** port itself by polling `adb mdns services` for
    `_adb-tls-pairing._tcp` while you tap "Pair device with pairing code". Only if
-   that fails does it ask for the port.
+   that fails does it ask for the port. The port prompt accepts a bare port, the
+   `IP:port` pasted from the popup, or `IP:port code` on one line. If you type the
+   6-digit code there, it says so ("that looks like the pairing code; the port is
+   the number after the colon") and asks again instead of exiting.
 4. Asks for **only the 6-digit pairing code**: in a pop-up
    (`termux-dialog text -n -t "ADB pairing code"`) when termux-api and the
    Termux:API app are installed, otherwise at the Termux prompt. Android does not
    let any app read the pairing code, so this one value has to be typed. The code
    is never printed or saved.
-5. Runs `adb pair localhost:PORT CODE` (up to 3 tries), finds the **connect** port
-   (`_adb-tls-connect._tcp`), runs `adb connect localhost:PORT` and checks
-   `adb devices`. If adb is already connected, pairing is skipped.
+5. Runs `adb pair localhost:PORT CODE`. If localhost fails (for example a protocol
+   fault), it tries the phone's Wi-Fi IPv4 (`ip -4 addr show wlan0`, or `ifconfig`,
+   or the IP you pasted) with the same port and code in the same attempt. Up to 3
+   attempts; **after every failed attempt it asks for a fresh port and code** and
+   tells you to tap "Pair device with pairing code" again, because both change when
+   the dialog is reopened. Port/code given by args or env are used only for the
+   first attempt. Then it finds the **connect** port (`_adb-tls-connect._tcp`) and
+   runs `adb connect` (localhost, then Wi-Fi IP); if needed it asks for the
+   main-screen port, accepting an `IP:port` paste. If adb is already connected,
+   pairing is skipped. Messages say only "via localhost" or "via the phone's
+   Wi-Fi address"; IPv4 addresses in adb error lines are replaced with `<ip>`.
 6. Applies `device_config set_sync_disabled_for_tests persistent` and
    `device_config put activity_manager max_phantom_processes 2147483647`; on
    Android 12L+ (sdk 32+) also `settings put global settings_enable_monitor_phantom_procs false`.

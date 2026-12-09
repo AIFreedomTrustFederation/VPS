@@ -429,7 +429,7 @@ class StatusLiveness(unittest.TestCase):
 FAKE_ADB = r"""#!/bin/bash
 # Fake adb: state in $FAKE_ADB_STATE. Logs calls with any pairing code masked.
 S="$FAKE_ADB_STATE"
-printf '%s\n' "$*" | sed -E 's/(pair [^ ]+ )[0-9]+/\1<CODE>/' >> "$S/log"
+printf '%s\n' "$*" | sed -E 's/(pair [^ ]+ )[0-9]+/\1<CODE>/' | sed -E 's/([0-9]{1,3}\.){3}[0-9]{1,3}/<ip>/g' >> "$S/log"
 case "${1:-}" in
   devices)
     echo "List of devices attached"
@@ -444,11 +444,23 @@ case "${1:-}" in
     [ -n "${FAKE_NO_CONNECT_SVC:-}" ] || printf 'adb-XXXX-def\t_adb-tls-connect._tcp\t10.0.0.5:37001\n'
     exit 0 ;;
   pair)
+    host="${2%:*}"; port="${2##*:}"
+    # Optional port file: the pairing port currently shown by the popup.
+    if [ -f "$S/pair_port" ] && [ "$port" != "$(cat "$S/pair_port")" ]; then
+      echo "Failed: Wrong password or connection was dropped."; exit 1
+    fi
+    if [ "$host" = localhost ] && [ -n "${FAKE_LOCALHOST_PAIR_FAULT:-}" ]; then
+      echo "error: protocol fault (couldn't read status message): Success"; exit 1
+    fi
     if [ "${3:-}" = "${FAKE_GOOD_CODE:-123456}" ]; then
       echo "Successfully paired to $2 [guid=adb-XXXX]"; touch "$S/paired"; exit 0
     fi
     echo "Failed: Wrong password or connection was dropped."; exit 1 ;;
   connect)
+    host="${2%:*}"
+    if [ "$host" = localhost ] && [ -n "${FAKE_LOCALHOST_CONNECT_FAIL:-}" ]; then
+      echo "failed to connect to $2"; exit 1
+    fi
     if { [ -f "$S/paired" ] || [ -n "${FAKE_PREPAIRED:-}" ]; } && [ -z "${FAKE_CONNECT_FAIL:-}" ]; then
       touch "$S/connected"; echo "connected to $2"; exit 0
     fi
@@ -555,7 +567,7 @@ class AndroidUnlock(unittest.TestCase):
         out = r.stdout + r.stderr
         self.assertEqual(r.returncode, 0, out)
         self.assertIn("Found the pairing port automatically", out)
-        self.assertIn("Paired with this phone", out)
+        self.assertIn("Paired (via localhost)", out)
         self.assertIn("PHANTOM LIMIT: PASS", out)
         log = self.adb_log()
         self.assertIn("pair localhost:41234 <CODE>", log)
@@ -679,6 +691,176 @@ class AndroidUnlock(unittest.TestCase):
         (self.state / "limit").write_text("2147483647\n")
         r = subprocess.run(["bash", str(TERMUX / "aift-mail-termux-status.sh")], capture_output=True, text=True, env=self.env())
         self.assertIn("phantom limit: raised", r.stdout)
+
+
+
+
+FAKE_IP = r"""#!/bin/bash
+# Fake `ip`: reports a Wi-Fi IPv4 on wlan0 when FAKE_WLAN_IP is set.
+if [ -n "${FAKE_WLAN_IP:-}" ] && [[ "$*" == *"wlan0"* ]]; then
+  echo "12: wlan0    inet ${FAKE_WLAN_IP}/24 brd 10.0.0.255 scope global wlan0"
+fi
+exit 0
+"""
+
+
+class UnlockParsingAndFallback(AndroidUnlock):
+    def setUp(self):
+        super().setUp()
+        p = self.bin / "ip"
+        p.write_text(FAKE_IP)
+        p.chmod(0o755)
+
+    def test_parse_port_input_variants(self):
+        import subprocess as sp
+        funcs = self.root / "aift-mail-termux-android-unlock.sh"
+        shutil.copy(TERMUX / "lib.sh", self.root / "lib.sh")
+        src = (TERMUX / "aift-mail-termux-android-unlock.sh").read_text()
+        funcs.write_text(src[:src.index("# -------")] + "\n")
+        cases = {
+            "41234": (0, "41234", "", ""),
+            "10.0.0.7:41234": (0, "41234", "10.0.0.7", ""),
+            "10.0.0.7:41234 587592": (0, "41234", "10.0.0.7", "587592"),
+            "587592 10.0.0.7:41234": (0, "41234", "10.0.0.7", "587592"),
+            "587592": (2, "", "", "587592"),
+            "abc": (1, "", "", ""),
+        }
+        for text, (rc, port, ip, code) in cases.items():
+            r = sp.run(["bash", "-c", '. "$1"; rc=0; parse_port_input "$2" || rc=$?; printf "%s|%s|%s|%s" "$rc" "$P_PORT" "$P_IP" "$P_CODE"',
+                        "_", str(funcs), text], capture_output=True, text=True, env=self.env())
+            self.assertEqual(r.stdout, f"{rc}|{port}|{ip}|{code}", f"input {text!r}: {r.stderr}")
+
+    def test_code_typed_in_port_prompt_reasks_instead_of_exiting(self):
+        (self.state / "dialog_answers").write_text("587592\n41234\n123456\n")
+        r = self.run_unlock(FAKE_NO_PAIRING=1)
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        self.assertIn("that looks like the pairing code", out)
+        self.assertIn("pair localhost:41234 <CODE>", self.adb_log())
+        self.assertNotIn("587592", out)
+
+    def test_ip_port_code_on_one_line_pairs_without_code_prompt(self):
+        (self.state / "dialog_answers").write_text("10.0.0.7:41234 123456\n")
+        r = self.run_unlock(FAKE_NO_PAIRING=1)
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        self.assertIn("pair localhost:41234 <CODE>", self.adb_log())
+        self.assertNotIn("10.0.0.7", out)
+        self.assertNotIn("123456", out)
+
+    def test_failed_pair_reprompts_for_fresh_port_and_code(self):
+        # Env has stale values from a closed popup (wrong code). After the failure the
+        # script must ask again, not reuse them.
+        (self.state / "dialog_answers").write_text("41235\n123456\n")
+        r = self.run_unlock(AIFT_ADB_PAIR_PORT="41234", AIFT_ADB_PAIR_CODE="000000", FAKE_NO_PAIRING=1)
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        self.assertIn("Tap 'Pair device with pairing code' again", out)
+        log = self.adb_log()
+        self.assertIn("pair localhost:41234 <CODE>", log)
+        self.assertIn("pair localhost:41235 <CODE>", log)
+        self.assertNotIn("000000", out)
+
+    def test_localhost_protocol_fault_falls_back_to_wifi_ip(self):
+        r = self.run_unlock(AIFT_ADB_PAIR_CODE="123456", FAKE_LOCALHOST_PAIR_FAULT=1,
+                            FAKE_WLAN_IP="10.0.0.9", FAKE_LOCALHOST_CONNECT_FAIL=1)
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        self.assertIn("protocol fault", out)
+        self.assertIn("Paired (via the phone's Wi-Fi address)", out)
+        log = self.adb_log()
+        self.assertIn("pair localhost:41234 <CODE>", log)
+        self.assertIn("pair <ip>:41234 <CODE>", log)
+        self.assertIn("connect <ip>:37001", log)
+        self.assertNotIn("10.0.0.9", out)
+        self.assertNotIn("10.0.0.5", out)
+
+
+STUB_STEP = r"""#!/bin/bash
+name="$(basename "$0" .sh)"
+echo "stub $name $*" >> "$BOOT_LOG"
+[ "${STUB_FAIL:-}" = "$name" ] && { echo "stub $name failed"; exit 1; }
+if [ "$name" = aift-mail-termux-android-unlock ] && [ "${1:-}" = --status ]; then
+  if [ -n "${STUB_ALREADY_RAISED:-}" ]; then echo "phantom limit: PASS (raised)"; else echo "phantom limit: not raised (default 32) - run android-unlock"; fi
+fi
+exit 0
+"""
+
+
+class Bootstrap(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.dir = self.root / "termux"
+        self.dir.mkdir()
+        shutil.copy(TERMUX / "lib.sh", self.dir / "lib.sh")
+        shutil.copy(TERMUX / "aift-mail-termux-bootstrap.sh", self.dir / "aift-mail-termux-bootstrap.sh")
+        for n in ("aift-mail-termux-android-unlock", "aift-mail-termux-install",
+                  "aift-mail-termux-start", "aift-mail-termux-loopback-test", "aift-mail-termux-status"):
+            p = self.dir / f"{n}.sh"
+            p.write_text(STUB_STEP)
+            p.chmod(0o755)
+        self.log = self.root / "boot.log"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_boot(self, *args, **extra):
+        env = sandbox_env(str(self.root / "home"))
+        env["BOOT_LOG"] = str(self.log)
+        env.update({k: str(v) for k, v in extra.items()})
+        return subprocess.run(["bash", str(self.dir / "aift-mail-termux-bootstrap.sh"), "--skip-pull", *args],
+                              capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL)
+
+    def steps(self):
+        return self.log.read_text().splitlines() if self.log.exists() else []
+
+    def test_runs_all_steps_in_order_and_writes_log(self):
+        r = self.run_boot()
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        self.assertEqual(self.steps(), [
+            "stub aift-mail-termux-android-unlock --status",
+            "stub aift-mail-termux-android-unlock ",
+            "stub aift-mail-termux-install ",
+            "stub aift-mail-termux-start loopback",
+            "stub aift-mail-termux-loopback-test ",
+            "stub aift-mail-termux-status ",
+        ])
+        self.assertIn("BOOTSTRAP: PASS", out)
+        logs = list((self.root / "home/logs").glob("bootstrap-*.log"))
+        self.assertEqual(len(logs), 1)
+        self.assertIn(str(logs[0]), out)
+        self.assertIn("===== Bootstrap summary =====", logs[0].read_text())
+        self.assertEqual(stat.S_IMODE(logs[0].stat().st_mode), 0o600)
+
+    def test_skips_unlock_when_already_raised(self):
+        r = self.run_boot(STUB_ALREADY_RAISED=1)
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        self.assertIn("android-unlock   SKIPPED (already raised)", out)
+        self.assertNotIn("stub aift-mail-termux-android-unlock ", self.steps())
+
+    def test_stops_at_first_failure(self):
+        r = self.run_boot(STUB_FAIL="aift-mail-termux-start")
+        out = r.stdout + r.stderr
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('Stopped: "start loopback" failed', out)
+        self.assertIn("start loopback   FAIL (exit 1)", out)
+        self.assertIn("loopback-test    NOT RUN", out)
+        self.assertIn("status           NOT RUN", out)
+        self.assertNotIn("stub aift-mail-termux-loopback-test ", self.steps())
+        self.assertIn("BOOTSTRAP: FAIL", out)
+
+    def test_log_scrubs_ips_and_codes_but_keeps_loopback(self):
+        env_script = self.dir / "aift-mail-termux-status.sh"
+        env_script.write_text('#!/bin/bash\necho "peer 10.0.0.9 code 587592 local 127.0.0.1"\n')
+        r = self.run_boot()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        log = next((self.root / "home/logs").glob("bootstrap-*.log")).read_text()
+        self.assertNotIn("10.0.0.9", log)
+        self.assertNotIn("587592", log)
+        self.assertIn("127.0.0.1", log)
 
 
 if __name__ == "__main__":

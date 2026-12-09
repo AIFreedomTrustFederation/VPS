@@ -10,8 +10,8 @@
 # reads them back.
 #
 # Android does not let any app read the pairing code, so the code is the one thing the
-# user has to type. Everything stays on this phone (localhost only); the code is never
-# printed or saved.
+# user has to type. Everything stays on this phone (localhost, with the phone's own
+# Wi-Fi address as a fallback); the code is never printed or saved.
 #
 # Usage:
 #   bash ops/mail/termux/aift-mail-termux-android-unlock.sh            # pair/connect if needed, apply, verify
@@ -32,6 +32,10 @@ PAIR_POLL_SECS="${AIFT_UNLOCK_PAIR_POLL_SECS:-90}"
 CONNECT_POLL_SECS="${AIFT_UNLOCK_CONNECT_POLL_SECS:-20}"
 PRECHECK_POLL_SECS="${AIFT_UNLOCK_PRECHECK_POLL_SECS:-4}"
 POLL_INTERVAL="${AIFT_UNLOCK_POLL_INTERVAL:-2}"
+# A bare 6-digit number at a port prompt that is >= this is treated as a pairing
+# code typed in the wrong place (ports go up to 65535; wireless-debugging ports are
+# usually well above this).
+PORT_CODE_LOOKALIKE_MIN="${AIFT_PORT_CODE_LOOKALIKE_MIN:-100000}"
 
 MODE=apply
 ARG_PORT=""
@@ -167,7 +171,9 @@ TXT
 }
 
 # Ask the user for a value. Uses a termux-dialog pop-up when termux-api works,
-# otherwise /dev/tty. The value goes to stdout; prompts go to stderr.
+# otherwise /dev/tty. The value goes to stdout (outer whitespace trimmed, inner
+# spaces kept so "IP:port code" survives); prompts go to stderr.
+# $3 = yes for a digits-only keyboard (codes), no to allow "IP:port" pastes.
 ask_user() {
   local title="$1" hint="$2" numeric="$3" out val=""
   if command -v termux-dialog >/dev/null 2>&1; then
@@ -176,38 +182,164 @@ ask_user() {
     else
       out="$(timeout 180 termux-dialog text -t "$title" -i "$hint" 2>/dev/null || true)"
     fi
-    val="$(printf '%s' "$out" | tr -d '\n' | sed -n 's/.*"text"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
-    val="${val//[[:space:]]/}"
+    val="$(printf '%s' "$out" | tr '\n' ' ' | sed -n 's/.*"text"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+    val="$(trim "$val")"
     if [ -n "$val" ]; then printf '%s' "$val"; return 0; fi
     # Empty: cancelled, or the Termux:API app is not installed. Fall through.
   fi
   if have_tty; then
     printf '%s (%s): ' "$title" "$hint" >/dev/tty
     IFS= read -r val </dev/tty || val=""
-    val="${val//[[:space:]]/}"
-    printf '%s' "$val"
+    printf '%s' "$(trim "$val")"
     return 0
   fi
   return 1
 }
 
-pair_once() {
-  local port="$1" code="$2" out
-  out="$(adb_t pair "localhost:$port" "$code" 2>&1 || true)"
-  if printf '%s' "$out" | grep -qi 'successfully paired'; then return 0; fi
-  # Print adb's reason, but never the code.
+trim() {
+  local v="$1"
+  v="${v#"${v%%[![:space:]]*}"}"
+  v="${v%"${v##*[![:space:]]}"}"
+  printf '%s' "$v"
+}
+
+# Can we ask the user anything (pop-up or terminal)?
+can_ask() { command -v termux-dialog >/dev/null 2>&1 || have_tty; }
+
+# Parse what the user typed at a port prompt. Accepts:
+#   PORT              e.g. 41234
+#   IP:PORT           pasted from the popup
+#   IP:PORT CODE      or "CODE IP:PORT" / "PORT CODE" on one line
+# Sets P_PORT, P_IP, P_CODE (only the ones present).
+# Returns 0 = a port was found, 2 = it looks like the 6-digit pairing code,
+#         1 = not understood.
+parse_port_input() {
+  local in tok
+  in="$(trim "$1")"
+  P_PORT="" P_IP="" P_CODE=""
+  [ -n "$in" ] || return 1
+  # normalise separators: commas, and spaces around ':'
+  in="${in//,/ }"
+  in="$(printf '%s' "$in" | sed -E 's/[[:space:]]*:[[:space:]]*/:/g')"
+  for tok in $in; do
+    if [[ "$tok" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}:([0-9]{1,5})$ ]]; then
+      P_IP="${tok%:*}"
+      P_PORT="${tok##*:}"
+    elif [[ "$tok" =~ ^[0-9]+$ ]]; then
+      if [ -z "$P_PORT" ] && valid_port "$tok" && { [ "${#tok}" -ne 6 ] || [ "$tok" -lt "$PORT_CODE_LOOKALIKE_MIN" ]; }; then
+        P_PORT="$tok"
+      elif [[ "$tok" =~ ^[0-9]{6}$ ]] && [ -z "$P_CODE" ]; then
+        P_CODE="$tok"
+      else
+        return 1
+      fi
+    else
+      return 1
+    fi
+  done
+  if [ -n "$P_PORT" ] && valid_port "$P_PORT"; then return 0; fi
+  if [ -n "$P_CODE" ]; then return 2; fi
+  return 1
+}
+
+# The phone's own Wi-Fi IPv4 (wlan0), used only as a fallback host for adb.
+# Kept in memory; never written to the repo.
+wlan_ipv4() {
+  local v=""
+  if command -v ip >/dev/null 2>&1; then
+    v="$(ip -4 -o addr show wlan0 2>/dev/null | awk '{ for (i = 1; i <= NF; i++) if ($i == "inet") { split($(i + 1), a, "/"); print a[1]; exit } }' || true)"
+  fi
+  if [ -z "$v" ] && command -v ifconfig >/dev/null 2>&1; then
+    v="$(ifconfig wlan0 2>/dev/null | awk '/inet (addr:)?/ { for (i = 1; i <= NF; i++) { t = $i; sub(/^addr:/, "", t); if (t ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) { print t; exit } } }' || true)"
+  fi
+  printf '%s' "$v"
+}
+
+# Hosts to try, in order: localhost, the IP the user pasted, the Wi-Fi IP.
+candidate_hosts() {
+  local pasted="${1:-}" w seen=" localhost "
+  printf 'localhost\n'
+  w="$(wlan_ipv4)"
+  for h in "$pasted" "$w"; do
+    [ -n "$h" ] || continue
+    [[ "$h" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || continue
+    case "$seen" in *" $h "*) continue ;; esac
+    seen="$seen$h "
+    printf '%s\n' "$h"
+  done
+}
+
+# Hide IPv4 addresses in adb output before showing it.
+redact_ips() { sed -E 's/([0-9]{1,3}\.){3}[0-9]{1,3}/<ip>/g'; }
+
+# adb pair HOST:PORT CODE. 0 = paired. Sets PAIR_ERR to adb's first line (code masked).
+pair_host() {
+  local host="$1" port="$2" code="$3" out
+  out="$(adb_t pair "$host:$port" "$code" 2>&1 || true)"
+  if printf '%s' "$out" | grep -qi 'successfully paired'; then PAIR_ERR=""; return 0; fi
   out="${out//"$code"/******}"
-  printf '[AIFT mail] pairing failed: %s\n' "$(printf '%s' "$out" | head -n1)" >&2
+  PAIR_ERR="$(printf '%s' "$out" | redact_ips | grep -v '^[[:space:]]*$' | head -n1 || true)"
+  return 1
+}
+
+# One pairing attempt: localhost first; if that fails, the pasted IP / Wi-Fi IP
+# with the same port and code.
+pair_with_fallbacks() {
+  local port="$1" code="$2" pasted="${3:-}" h first=1
+  while IFS= read -r h; do
+    if pair_host "$h" "$port" "$code"; then
+      if [ "$first" = 1 ]; then say "Paired (via localhost)."; else say "Paired (via the phone's Wi-Fi address)."; fi
+      return 0
+    fi
+    printf '[AIFT mail] pairing via %s failed: %s\n' "$([ "$first" = 1 ] && echo localhost || echo 'the Wi-Fi address')" "${PAIR_ERR:-no output}" >&2
+    first=0
+  done < <(candidate_hosts "$pasted")
+  return 1
+}
+
+# Ask for the pairing port (and maybe the code on the same line). Never exits on
+# bad input: says what was wrong and asks again (up to $1 tries).
+# Sets ASK_PORT, ASK_IP, ASK_CODE.
+ask_pairing_endpoint() {
+  local tries="${1:-5}" i rc input
+  ASK_PORT="" ASK_IP="" ASK_CODE=""
+  for ((i = 1; i <= tries; i++)); do
+    input="$(ask_user "ADB pairing port" "paste 'IP address & Port' from the pairing dialog, e.g. IP:port" no || true)"
+    if [ -z "$input" ] && ! can_ask; then return 1; fi
+    rc=0
+    parse_port_input "$input" || rc=$?
+    if [ "$rc" = 0 ]; then
+      ASK_PORT="$P_PORT" ASK_IP="$P_IP" ASK_CODE="$P_CODE"
+      return 0
+    elif [ "$rc" = 2 ]; then
+      warn "that looks like the pairing code; the port is the number after the colon in 'IP address & Port'. Please enter the port."
+    else
+      warn "that is not a port (try the number after the colon, or paste 'IP:port')."
+    fi
+  done
   return 1
 }
 
 do_pair() {
-  local attempt port code new_port
-  # Port: explicit (args/env), else detected from mDNS while the user taps "Pair".
+  local attempt port code pasted new_port paired=0 rc
+  port="" code="" pasted=""
+
+  # First attempt only: env/args, else mDNS detection.
   port="$PAIR_PORT"
-  if [ -n "$port" ] && ! valid_port "$port"; then
-    warn "the given pairing port is not a number from 1 to 65535; ignoring it"
-    port=""
+  code="$PAIR_CODE"
+  if [ -n "$port" ]; then
+    rc=0
+    parse_port_input "$port" || rc=$?
+    if [ "$rc" = 0 ]; then
+      port="$P_PORT"; pasted="$P_IP"
+      [ -z "$code" ] && [ -n "$P_CODE" ] && code="$P_CODE"
+    elif [ "$rc" = 2 ]; then
+      warn "the given pairing port looks like a 6-digit pairing code; ignoring it (the port is the number after the colon)"
+      port=""
+    else
+      warn "the given pairing port is not valid; ignoring it"
+      port=""
+    fi
   fi
   if [ -z "$port" ]; then
     say "Looking for the pairing port (tap 'Pair device with pairing code' now)..."
@@ -216,49 +348,72 @@ do_pair() {
       say "Found the pairing port automatically."
     else
       warn "could not detect the pairing port automatically"
-      for attempt in 1 2 3; do
-        port="$(ask_user "ADB pairing port" "port under 'IP address & Port' in the pairing dialog" yes || true)"
-        valid_port "$port" && break
-        port=""
-      done
-      [ -n "$port" ] || die "no pairing port. Open 'Pair device with pairing code' and run this again."
+      ask_pairing_endpoint 5 || die "no pairing port. Open 'Pair device with pairing code' and run this again."
+      port="$ASK_PORT" pasted="$ASK_IP"
+      [ -z "$code" ] && [ -n "$ASK_CODE" ] && code="$ASK_CODE"
     fi
   fi
 
   for attempt in 1 2 3; do
-    code="$PAIR_CODE"
     if [ -n "$code" ] && ! valid_code "$code"; then
       warn "the given pairing code is not 6 digits; asking for it"
       code=""
     fi
     if [ -z "$code" ]; then
-      code="$(ask_user "ADB pairing code" "6-digit code in the pairing dialog" yes || true)"
+      code="$(ask_user "ADB pairing code" "6-digit Wi-Fi pairing code" yes || true)"
+      code="${code//[[:space:]]/}"
     fi
     if ! valid_code "$code"; then
-      if [ -z "$code" ] && ! command -v termux-dialog >/dev/null 2>&1 && ! have_tty; then
+      if ! can_ask; then
         die "no pairing code given and no terminal to ask on. Pass it: AIFT_ADB_PAIR_CODE=NNNNNN (with the pairing port)"
       fi
-      warn "that is not a 6-digit code (attempt $attempt/3)"
-      PAIR_CODE=""
-      continue
+      [ -n "$code" ] && warn "that is not a 6-digit code"
+      code="$(ask_user "ADB pairing code" "6-digit Wi-Fi pairing code" yes || true)"
+      code="${code//[[:space:]]/}"
+      if ! valid_code "$code"; then
+        if [ "$attempt" -lt 3 ]; then continue; fi
+        die "no valid 6-digit pairing code. Open 'Pair device with pairing code' and re-run."
+      fi
     fi
-    if pair_once "$port" "$code"; then
-      say "Paired with this phone."
-      return 0
+
+    if pair_with_fallbacks "$port" "$code" "$pasted"; then
+      paired=1
+      break
     fi
-    PAIR_CODE=""
-    # The pairing dialog may have been closed (new port). Look again.
-    new_port="$(poll_mdns_port _adb-tls-pairing._tcp "$POLL_INTERVAL" || true)"
-    [ -n "$new_port" ] && port="$new_port"
+
+    # Failed: the popup's port and code change when it is reopened, so never reuse
+    # them. Ask for FRESH values for the next attempt.
+    code="" port="" pasted=""
+    PAIR_PORT="" PAIR_CODE=""
+    if [ "$attempt" -lt 3 ]; then
+      say "Pairing attempt $attempt/3 failed. Tap 'Pair device with pairing code' again: the port and code change each time the dialog opens."
+      new_port="$(poll_mdns_port _adb-tls-pairing._tcp "$POLL_INTERVAL" || true)"
+      if [ -n "$new_port" ]; then
+        port="$new_port"
+      else
+        ask_pairing_endpoint 5 || die "no pairing port. Open 'Pair device with pairing code' and run this again."
+        port="$ASK_PORT" pasted="$ASK_IP"
+        code="$ASK_CODE"
+      fi
+    fi
   done
-  die "pairing failed 3 times. Open 'Pair device with pairing code' again and re-run."
+  [ "$paired" = 1 ] || die "pairing failed 3 times. Open 'Pair device with pairing code' again and re-run."
 }
 
-connect_port() {
-  local port="$1" out
-  out="$(adb_t connect "localhost:$port" 2>&1 || true)"
+# adb connect HOST:PORT. 0 = connected.
+connect_host() {
+  local host="$1" port="$2" out
+  out="$(adb_t connect "$host:$port" 2>&1 || true)"
   printf '%s' "$out" | grep -qiE '^connected to|already connected' || return 1
   adb_connected
+}
+
+connect_with_fallbacks() {
+  local port="$1" pasted="${2:-}" h
+  while IFS= read -r h; do
+    if connect_host "$h" "$port"; then return 0; fi
+  done < <(candidate_hosts "$pasted")
+  return 1
 }
 
 # Try the connect port from env, then the one advertised over mDNS. No prompts.
@@ -267,18 +422,33 @@ try_auto_connect() {
   local secs="${1:-$CONNECT_POLL_SECS}" port
   if adb_connected; then return 0; fi
   port="$CONNECT_PORT"
-  if [ -n "$port" ] && valid_port "$port" && connect_port "$port"; then return 0; fi
+  if [ -n "$port" ]; then
+    parse_port_input "$port" || true
+    if [ -n "$P_PORT" ] && connect_with_fallbacks "$P_PORT" "$P_IP"; then return 0; fi
+  fi
   port="$(poll_mdns_port _adb-tls-connect._tcp "$secs" || true)"
-  if [ -n "$port" ] && connect_port "$port"; then return 0; fi
+  if [ -n "$port" ] && connect_with_fallbacks "$port"; then return 0; fi
   return 1
 }
 
-# Last resort after pairing: ask for the "IP address & Port" port.
+# Last resort after pairing: ask for the main-screen "IP address & Port" (bare
+# port or pasted IP:port).
 prompt_connect() {
-  local port attempt
+  local attempt input rc
   for attempt in 1 2 3; do
-    port="$(ask_user "ADB connect port" "port under 'IP address & Port' on the Wireless debugging screen" yes || true)"
-    if valid_port "$port" && connect_port "$port"; then return 0; fi
+    input="$(ask_user "ADB connect port" "paste 'IP address & Port' from the Wireless debugging screen, e.g. IP:port" no || true)"
+    if [ -z "$input" ] && ! can_ask; then return 1; fi
+    rc=0
+    parse_port_input "$input" || rc=$?
+    if [ "$rc" = 2 ]; then
+      warn "that looks like a pairing code; the connect port is the number after the colon under 'IP address & Port' on the main Wireless debugging screen."
+      continue
+    fi
+    if [ "$rc" != 0 ]; then
+      warn "that is not a port (try the number after the colon, or paste 'IP:port')."
+      continue
+    fi
+    if connect_with_fallbacks "$P_PORT" "$P_IP"; then return 0; fi
     warn "could not connect with that port (attempt $attempt/3)"
   done
   return 1
