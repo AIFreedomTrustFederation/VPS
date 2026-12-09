@@ -544,3 +544,8 @@ Enable / rollback (each is a production change; founder go required)
 2. Probe one identity, then set `MAIL_SENDER_IDENTITIES` to that name only and redeploy.
 3. Rollback: set it back to `""` and redeploy, or use the existing kill switch (section 12). Roll the Worker
    back to the previous version if needed.
+
+
+### Per-sender credential boundary (candidate; not commissioned)
+
+The existing gateway HMAC keys authorize only the configured institutional sender. Enabling an additional identity requires a distinct HMAC secret for that identity: Worker secret `MAIL_SENDER_HMAC_BOOKSMITH`, `MAIL_SENDER_HMAC_HERMES`, `MAIL_SENDER_HMAC_MYSTERION` or `MAIL_SENDER_HMAC_AETHERION`; Node uses the matching `_FILE` variable (Compose maps the private mounted files `sender-<identity>-hmac`). Each secret is at least 32 characters and must be different from all configured default and other sender keys. Generate and provision privately using the existing authorized secret-management path; no values in GitHub. Leave MAIL_SENDER_IDENTITIES empty until provisioned, independently reviewed and authorized. Removal of a sender from the enabled list disables it. The exact body and timestamp remain signed; sender selection merely selects the credential to verify. This protects against cross-sender use of a single workload key; it does not yet establish per-recipient grant enforcement, individual human consent, key rotation without interruption for additional identities, or production delivery. Do not issue a key to an untrusted agent or expand allowed links. Prior shared-HMAC limitations in historical receipts are superseded only at this candidate's source level. Verify real delivery and Mox aliases separately.

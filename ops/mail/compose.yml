@@ -70,6 +70,10 @@ services:
       MAIL_RELAY_DISABLED: "${AIFT_MAIL_RELAY_DISABLED:-0}"
       # Per-program sender identities switched on (default deny: empty). See docs/federation-mail-cloudflare.md section 14.
       MAIL_SENDER_IDENTITIES: "${AIFT_MAIL_SENDER_IDENTITIES:-}"
+      MAIL_SENDER_HMAC_BOOKSMITH_FILE: /run/aift-mail/sender-booksmith-hmac
+      MAIL_SENDER_HMAC_HERMES_FILE: /run/aift-mail/sender-hermes-hmac
+      MAIL_SENDER_HMAC_MYSTERION_FILE: /run/aift-mail/sender-mysterion-hmac
+      MAIL_SENDER_HMAC_AETHERION_FILE: /run/aift-mail/sender-aetherion-hmac
       MAIL_RELAY_STATE_DIR: /var/lib/aift-mail-relay
       MAIL_RELAY_KILL_FILE: /var/lib/aift-mail-relay/KILL
       MOX_WEBAPI_URL: "http://127.0.0.1:1080/webapi/v0/"

@@ -25,6 +25,18 @@ export function loadConfig(env = process.env) {
     readSecretFile(env.MAIL_RELAY_HMAC_SECRET_FILE, { label: 'MAIL_RELAY_HMAC_SECRET' }),
     readSecretFile(env.MAIL_RELAY_HMAC_SECRET_NEXT_FILE, { required: false, label: 'MAIL_RELAY_HMAC_SECRET_NEXT' }),
   ].filter(Boolean);
+  // Existing gateway keys authorize the default identity only. Every additional
+  // identity requires its own independently provisioned secret. Never fall back.
+  const senderHmacSecrets = new Map();
+  const usedSecrets = new Set(hmacSecrets);
+  for (const identity of identities.values()) {
+    if (identity.key === 'default') continue;
+    const name = 'MAIL_SENDER_HMAC_' + identity.key.toUpperCase().replaceAll('-', '_');
+    const key = readSecretFile(env[`${name}_FILE`], { label: name });
+    if (usedSecrets.has(key)) throw new Error('MAIL_SENDER_HMAC: keys must be distinct');
+    usedSecrets.add(key);
+    senderHmacSecrets.set(identity.key, [key]);
+  }
   const warmupStart = env.MAIL_WARMUP_START || null;
   if (warmupStart && !/^\d{4}-\d{2}-\d{2}$/.test(warmupStart)) throw new Error('MAIL_WARMUP_START must be YYYY-MM-DD');
   const steadyDailyCap = Number(env.MAIL_DAILY_CAP_MAX || 1000);
@@ -39,6 +51,7 @@ export function loadConfig(env = process.env) {
     identities,
     base: normalizeBaseUrl(env.MAIL_PUBLIC_BASE_URL),
     hmacSecrets,
+    senderHmacSecrets,
     bearerToken: readSecretFile(env.MAIL_RELAY_BEARER_TOKEN_FILE, { required: false, label: 'MAIL_RELAY_BEARER_TOKEN' }),
     hashKey: readSecretFile(env.MAIL_RELAY_HASH_KEY_FILE, { label: 'MAIL_RELAY_HASH_KEY' }),
     webhookToken: readSecretFile(env.MOX_WEBHOOK_TOKEN_FILE, { label: 'MOX_WEBHOOK_TOKEN' }),

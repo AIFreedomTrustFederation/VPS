@@ -63,17 +63,25 @@ export function createRelay({ config, store, mox, logger, now = () => Date.now()
       const auth = String(req.headers.authorization || '');
       if (!safeEqual(auth, `Bearer ${config.bearerToken}`)) { store.bump('rejected_auth'); throw new HttpError(401, 'bearer_invalid'); }
     }
+    // Parse only the bounded body to select a credential. No sender is trusted
+    // until the signature over the exact same raw bytes and policy both pass.
+    let payload;
+    let malformed = false;
+    try { payload = JSON.parse(raw.toString('utf8')); } catch { malformed = true; }
+    const selected = config.identities?.get(payload?.from);
+    const secrets = selected && selected.key !== 'default'
+      ? (config.senderHmacSecrets?.get(selected.key) || [])
+      : config.hmacSecrets;
     let nonce;
     try {
-      ({ nonce } = verifySignature({ header: req.headers['x-aift-signature'], rawBody: raw, secrets: config.hmacSecrets, nowMs: now() }));
+      ({ nonce } = verifySignature({ header: req.headers['x-aift-signature'], rawBody: raw, secrets, nowMs: now() }));
     } catch (err) {
       if (err instanceof SignatureError) { store.bump('rejected_signature'); throw new HttpError(401, err.reason); }
       throw err;
     }
     if (store.seenNonce(nonce, now())) { store.bump('rejected_replay'); throw new HttpError(409, 'replay'); }
 
-    let payload;
-    try { payload = JSON.parse(raw.toString('utf8')); } catch { store.bump('rejected_policy'); throw new HttpError(400, 'body_not_json'); }
+    if (malformed) { store.bump('rejected_policy'); throw new HttpError(400, 'body_not_json'); }
     let message;
     try {
       message = validateMessage(payload, { sender: config.sender, base: config.base, identities: config.identities });

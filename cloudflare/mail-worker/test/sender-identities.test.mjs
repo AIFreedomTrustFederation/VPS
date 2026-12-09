@@ -11,6 +11,8 @@ import { makeRelay, signedRequest, goodBody, fakeEmail, baseEnv, HAVE_SQLITE, FR
 const opts = { skip: !HAVE_SQLITE && 'node:sqlite is not available on this Node' };
 const D = 'mail.aifreedomtrust.com';
 const ALL = ['booksmith', 'hermes', 'mysterion', 'aetherion'];
+const keys = Object.fromEntries(ALL.map(k => [k, 'test-only-distinct-sender-key-' + k + '-0123456789']));
+const keyEnv = Object.fromEntries(ALL.map(k => ['MAIL_SENDER_HMAC_' + k.toUpperCase(), keys[k]]));
 const raw = (key) => worker.SENDER_IDENTITY_TABLE[key] + ' <' + key + '@' + D + '>';
 const sender = { raw: FROM, ...worker.parseFrom(FROM) };
 const base = worker.normalizeBaseUrl(BASE);
@@ -137,12 +139,12 @@ test('Worker end to end: nothing enabled by default, so another identity is 422 
 });
 
 test('Worker end to end: an enabled identity is sent with its own address and display name', opts, async () => {
-  const ctx = makeRelay({ env: { MAIL_SENDER_IDENTITIES: 'hermes,booksmith' } });
-  let res = await ctx.relay.fetch(await signedRequest(goodBody({ from: raw('hermes') })));
+  const ctx = makeRelay({ env: { MAIL_SENDER_IDENTITIES: 'hermes,booksmith', ...keyEnv } });
+  let res = await ctx.relay.fetch(await signedRequest(goodBody({ from: raw('hermes') }), { secret: keys.hermes }));
   assert.equal(res.status, 202);
   assert.deepEqual(ctx.email.sent[0].from, { email: 'hermes@' + D, name: 'Hermes (AI Freedom Trust Federation)' });
   ctx.clock.t += 61000;
-  res = await ctx.relay.fetch(await signedRequest(goodBody({ from: raw('booksmith') }), { t: Math.floor(ctx.clock.t / 1000), }));
+  res = await ctx.relay.fetch(await signedRequest(goodBody({ from: raw('booksmith') }), { t: Math.floor(ctx.clock.t / 1000), secret: keys.booksmith }));
   assert.equal(res.status, 202);
   assert.deepEqual(ctx.email.sent[1].from, { email: 'booksmith@' + D, name: 'Booksmith AI' });
   // Not enabled: refused, no third send.
@@ -158,7 +160,7 @@ test('Worker end to end: an enabled identity is sent with its own address and di
 });
 
 test('Worker end to end: a spoofed From is refused even with every identity enabled, and a refused From is never rate-counted as a send', opts, async () => {
-  const ctx = makeRelay({ env: { MAIL_SENDER_IDENTITIES: ALL.join(',') }, email: fakeEmail() });
+  const ctx = makeRelay({ env: { MAIL_SENDER_IDENTITIES: ALL.join(','), ...keyEnv }, email: fakeEmail() });
   for (const [name, from] of Object.entries(spoofs)) {
     const res = await ctx.relay.fetch(await signedRequest(goodBody({ from }), { raw: JSON.stringify(goodBody({ from })), t: Math.floor(ctx.clock.t / 1000) + (name.length % 5) }));
     assert.ok([409, 422].includes(res.status), name + ' ' + res.status);
@@ -166,4 +168,21 @@ test('Worker end to end: a spoofed From is refused even with every identity enab
   }
   assert.equal(ctx.email.sent.length, 0);
   assert.equal(await ctx.relay.store.sentToday(ctx.clock.t), 0);
+});
+
+
+test('enabled identities require separate secrets; shared or repeated keys are refused', () => {
+  assert.throws(() => loadConfig(baseEnv({ MAIL_SENDER_IDENTITIES: 'hermes' })), /MAIL_SENDER_HMAC_HERMES/);
+  assert.throws(() => loadConfig(baseEnv({ MAIL_SENDER_IDENTITIES: 'hermes', MAIL_SENDER_HMAC_HERMES: baseEnv().MAIL_RELAY_HMAC_SECRET })), /distinct/);
+  assert.throws(() => loadConfig(baseEnv({ MAIL_SENDER_IDENTITIES: 'hermes,booksmith', MAIL_SENDER_HMAC_HERMES: keys.hermes, MAIL_SENDER_HMAC_BOOKSMITH: keys.hermes })), /distinct/);
+});
+test('Worker rejects default key impersonation and cross-sender key reuse before delivery', opts, async () => {
+  const ctx = makeRelay({ env: { MAIL_SENDER_IDENTITIES: 'hermes,booksmith', ...keyEnv } });
+  for (const [from, secret] of [[raw('hermes'), undefined], [raw('booksmith'), keys.hermes], [FROM, keys.hermes]]) {
+    const r = await ctx.relay.fetch(await signedRequest(goodBody({ from }), { secret }));
+    assert.equal(r.status, 401);
+  }
+  assert.equal(ctx.email.sent.length, 0);
+  assert.equal(await ctx.relay.store.sentToday(ctx.clock.t), 0);
+  assert.equal((await ctx.relay.fetch(await signedRequest(goodBody({ from: raw('hermes') }), { secret: keys.hermes }))).status, 202);
 });
