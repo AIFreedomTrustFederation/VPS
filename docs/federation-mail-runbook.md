@@ -1,6 +1,6 @@
 # Federation mail runbook (Mox + signed relay)
 
-Status: **code only. Nothing is installed, no host exists, no DNS is published.**
+Status: **local DEV/TEST operation evidenced; public mail production remains unverified and unauthorized.** Founder-supplied physical Termux bootstrap at commit `619dcb42` passed 6/6 stages and 14/14 loopback checks on 2026-12-08. This is historical local evidence, not confirmation that the service is currently running or that public SMTP, production DNS, reboot recovery, or independent acceptance have passed. Subsequent dialog fixes at `607516c6` require physical retest. See the [V46 network architecture](federation-network-architecture.md).
 Every step below that buys, creates, publishes or sets a production secret is
 marked with its authorization class and needs the founder's explicit go.
 
