@@ -16,11 +16,13 @@ export AIFT_KUBO_IMAGE_DIGEST=sha256:REPLACE_WITH_VERIFIED_DIGEST
 export AIFT_NETWORK_ROOT="$HOME/.aift-network-lab"
 export AIFT_NETWORK_UID="$(id -u)" AIFT_NETWORK_GID="$(id -g)"
 python3 prepare.py "$AIFT_NETWORK_ROOT"
-docker compose -f compose.yml config --quiet
-docker compose -f compose.yml up -d --pull never --wait
-docker compose -f compose.yml exec -T node-a ipfs swarm peers
-docker compose -f compose.yml ps
+docker compose --profile lab -f compose.yml config --quiet
+docker compose --profile lab -f compose.yml up -d --pull never --wait
+docker compose --profile lab -f compose.yml exec -T node-a ipfs swarm peers
+docker compose --profile lab -f compose.yml ps
 ```
+
+`node-b` is in the `lab` profile. The commands above use `--profile lab` for the two-peer lab. For a single-node `node-a` deployment, omit `--profile lab`; the smoke script always passes it.
 
 No host port is exposed; use local CLI via docker compose exec. Never commit state, config, swarm.key or identity material. Keep state outside Git; do not point this module at existing IPFS data. Do not run as root. The key is generated once on the host, persisted mode 0600, never printed. If it differs on restart, the node refuses to start. Back up keys through existing authorized encrypted mechanisms.
 
@@ -32,7 +34,7 @@ Uses a unique Compose project and temporary state, two distinct real Kubo peers,
 
 ## Stop / rollback
 ```sh
-docker compose -f compose.yml down
+docker compose --profile lab -f compose.yml down
 ```
 Retains bind-mounted state. Do not delete data or keys unless independently backed up and authorized. Restore previous configuration/image via existing protected workflow; do not overwrite an initialized repository.
 

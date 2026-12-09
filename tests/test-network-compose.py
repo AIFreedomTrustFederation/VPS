@@ -33,6 +33,17 @@ class NetworkComposeTests(unittest.TestCase):
             self.assertTrue(all(not v["bind"]["create_host_path"] for v in service["volumes"]))
         self.assertNotEqual(self.doc["services"]["node-a"]["volumes"][0]["source"], self.doc["services"]["node-b"]["volumes"][0]["source"])
         self.assertEqual(self.doc["services"]["node-b"]["profiles"], ["lab"])
+    def test_two_peer_lab_profile_and_readme_commands(self):
+        self.assertEqual(self.doc["services"]["node-b"]["profiles"], ["lab"])
+        for service in self.doc["services"].values():
+            self.assertIn("command", service)
+            self.assertEqual(service["command"], [])
+        readme = (MODULE / "README.md").read_text()
+        self.assertIn("--profile lab -f compose.yml config --quiet", readme)
+        self.assertIn("--profile lab -f compose.yml up -d", readme)
+        self.assertIn("--profile lab -f compose.yml down", readme)
+        smoke = (MODULE / "smoke.sh").read_text()
+        self.assertIn("--profile lab", smoke)
     def test_private_config(self):
         for line in ("AutoConf.Enabled false", "Bootstrap '[]'", "Routing.Type", "Discovery.MDNS.Enabled false", "Swarm.DisableNatPortMap true", "Addresses.API /ip4/127.0.0.1/tcp/5001", "Addresses.Gateway '[]'", "cmp -s", "exec ipfs daemon"):
             self.assertIn(line, self.start)
