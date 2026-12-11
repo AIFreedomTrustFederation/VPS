@@ -1,0 +1,271 @@
+import hashlib
+import http.client
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+OBJECTS = Path(__file__).resolve().parent / "objects.py"
+PEER_TOKEN = "peer-shared-secret"
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Node:
+    def __init__(self, root: Path, port: int, node_id: str, peers: str = "",
+                 master: bytes = b"m" * 32, tenants: dict | None = None):
+        self.root = root
+        self.port = port
+        self.node_id = node_id
+        self.peers = peers
+        self.proc = None
+        self.master = master
+        root.mkdir(parents=True, exist_ok=True)
+        secret = root / ".master"
+        secret.write_bytes(master)
+        secret.chmod(0o600)
+        tenants = tenants or {
+            "t-alice": {"tenant": "alice", "write": True},
+            "t-bob": {"tenant": "bob", "write": True},
+            "t-admin": {"tenant": "ops", "admin": True, "write": True},
+        }
+        tf = root / ".tenants.json"
+        tf.write_text(json.dumps(tenants))
+        tf.chmod(0o600)
+        self.tenants_file = tf
+
+    def start(self):
+        env = os.environ.copy()
+        env["AIFT_PEER_TOKEN"] = PEER_TOKEN
+        self.proc = subprocess.Popen(
+            [sys.executable, str(OBJECTS), "--root", str(self.root), "--node-id", self.node_id,
+             "--port", str(self.port), "--peers", self.peers, "--tenants", str(self.tenants_file),
+             "--master-secret-file", str(self.root / ".master")],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+        )
+        line = self.proc.stdout.readline()
+        if not line.startswith("{"):
+            raise RuntimeError("node failed to start: " + line + self.proc.stderr.read())
+        return self
+
+    def stop(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+
+    def req(self, method, path, token=None, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        hdrs = dict(headers or {})
+        if token:
+            hdrs["Authorization"] = f"Bearer {token}"
+        conn.request(method, path, body=body, headers=hdrs)
+        resp = conn.getresponse()
+        data = resp.read()
+        result = (resp.status, dict(resp.getheaders()), data)
+        conn.close()
+        return result
+
+    def get_json(self, path, token):
+        status, _, body = self.req("GET", path, token)
+        return status, json.loads(body) if body else None
+
+
+class StorageTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        root = Path(cls.tmp.name)
+        cls.master = b"k" * 32
+        cls.port_a, cls.port_b, cls.port_c = free_port(), free_port(), free_port()
+        cls.node_a = Node(root / "a", cls.port_a, "node-a",
+                          peers=f"http://127.0.0.1:{cls.port_b}", master=cls.master).start()
+        cls.node_b = Node(root / "b", cls.port_b, "node-b",
+                          peers=f"http://127.0.0.1:{cls.port_a}", master=cls.master).start()
+        cls.node_c = Node(root / "c", cls.port_c, "node-c", master=cls.master).start()
+        cls.payload = b"federation object storage payload \x00\x01\x02" * 5000
+        cls.alice = "t-alice"
+        cls.bob = "t-bob"
+        cls.admin = "t-admin"
+
+    @classmethod
+    def tearDownClass(cls):
+        for node in (cls.node_a, cls.node_b, cls.node_c):
+            node.stop()
+        cls.tmp.cleanup()
+
+    def test_upload_download_checksum(self):
+        status, headers, body = self.node_a.req(
+            "POST", "/v1/objects", self.alice, self.payload,
+            {"Content-Type": "application/octet-stream"})
+        self.assertEqual(status, 201)
+        created = json.loads(body)
+        self.assertEqual(created["sha256"], hashlib.sha256(self.payload).hexdigest())
+        status2, headers2, body2 = self.node_a.req("GET", f"/v1/objects/{created['object_id']}", self.alice)
+        self.assertEqual(status2, 200)
+        self.assertEqual(body2, self.payload)
+        self.assertEqual(headers2["X-Object-SHA256"], created["sha256"])
+        self.assertEqual(headers2["X-Object-Encryption"], "AES-256-GCM")
+        self.assertEqual(headers2["Accept-Ranges"], "bytes")
+
+    def test_unauthorized_and_tenant_isolation(self):
+        status, _, _ = self.node_a.req("GET", f"/v1/objects/{'a'*64}")
+        self.assertEqual(status, 401)
+        status, _, created = self.node_a.req("POST", "/v1/objects", self.alice, b"alice-data")
+        object_id = json.loads(created)["object_id"]
+        status, _, _ = self.node_a.req("GET", f"/v1/objects/{object_id}", self.bob)
+        self.assertEqual(status, 403)
+        status, _, _ = self.node_a.req("GET", f"/v1/objects/{object_id}")
+        self.assertEqual(status, 401)
+        # Bob can store his own object and read it.
+        self.node_a.req("POST", "/v1/objects", self.bob, b"bob-data")
+
+    def test_range_and_416(self):
+        status, _, created = self.node_a.req("POST", "/v1/objects", self.alice, self.payload)
+        object_id = json.loads(created)["object_id"]
+        status, headers, body = self.node_a.req(
+            "GET", f"/v1/objects/{object_id}", self.alice, headers={"Range": "bytes=0-99"})
+        self.assertEqual(status, 206)
+        self.assertEqual(body, self.payload[:100])
+        self.assertEqual(headers["Content-Range"], f"bytes 0-99/{len(self.payload)}")
+        status2, _, body2 = self.node_a.req(
+            "GET", f"/v1/objects/{object_id}", self.alice, headers={"Range": "bytes=999999999-"})
+        self.assertEqual(status2, 416)
+
+    def test_duplicate_is_idempotent(self):
+        status1, _, first = self.node_a.req("POST", "/v1/objects", self.alice, self.payload)
+        status2, _, second = self.node_a.req("POST", "/v1/objects", self.alice, self.payload)
+        self.assertEqual(status1, 201)
+        self.assertEqual(json.loads(first)["object_id"], json.loads(second)["object_id"])
+        status, _, listed = self.node_a.req("GET", "/v1/objects?limit=100", self.alice)
+        objects = json.loads(listed)["objects"]
+        self.assertEqual(sum(1 for o in objects if o["sha256"] == hashlib.sha256(self.payload).hexdigest()), 1)
+
+    def test_quota_enforcement(self):
+        small = Node(Path(self.tmp.name) / "quota", free_port(), "node-quota", master=self.master,
+                     tenants={"t-small": {"tenant": "small", "write": True, "quota": 1000}}).start()
+        self.addCleanup(small.stop)
+        status, _, _ = small.req("POST", "/v1/objects", "t-small", b"x" * 2000)
+        self.assertEqual(status, 507)
+        status, _, body = small.req("GET", "/v1/quota", "t-small")
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertEqual(data["quota_bytes"], 1000)
+        self.assertEqual(data["used_bytes"], 0)
+
+    def test_expiration_and_authorized_deletion(self):
+        past = "2020-01-01T00:00:00Z"
+        status, _, created = self.node_a.req(
+            "POST", f"/v1/objects?expires_at={past}", self.alice, b"expired")
+        self.assertEqual(status, 201)
+        object_id = json.loads(created)["object_id"]
+        status, _, _ = self.node_a.req("GET", f"/v1/objects/{object_id}", self.alice)
+        self.assertEqual(status, 410)
+        status, _, _ = self.node_a.req("GET", f"/v1/objects/{object_id}", self.alice)
+        self.assertEqual(status, 404, "expired object should be deleted")
+        status, _, _ = self.node_a.req("DELETE", f"/v1/objects/{object_id}", self.alice)
+        self.assertEqual(status, 404)
+
+    def test_resumable_upload(self):
+        content = b"resumable " * 4096  # ~57KB, two chunks
+        digest = hashlib.sha256(content).hexdigest()
+        status, _, created = self.node_a.req(
+            "POST", "/v1/uploads", self.alice, json.dumps({"size": len(content), "sha256": digest}).encode(),
+            {"Content-Type": "application/json"})
+        self.assertEqual(status, 201)
+        upload_id = json.loads(created)["upload_id"]
+        # incomplete upload is rejected
+        status, _, _ = self.node_a.req("POST", f"/v1/uploads/{upload_id}/complete", self.alice,
+                                      json.dumps({"sha256": digest}).encode(),
+                                      {"Content-Type": "application/json"})
+        self.assertEqual(status, 409)
+        for index in range(0, len(content), 256 * 1024):
+            status, _, _ = self.node_a.req(
+                "PUT", f"/v1/uploads/{upload_id}/chunks/{index // (256 * 1024)}", self.alice,
+                content[index:index + 256 * 1024], {"Content-Type": "application/octet-stream"})
+            self.assertEqual(status, 201)
+        status, _, completed = self.node_a.req(
+            "POST", f"/v1/uploads/{upload_id}/complete", self.alice,
+            json.dumps({"sha256": digest}).encode(), {"Content-Type": "application/json"})
+        self.assertEqual(status, 201, completed)
+        object_id = json.loads(completed)["object_id"]
+        status, _, body = self.node_a.req("GET", f"/v1/objects/{object_id}", self.alice)
+        self.assertEqual(body, content)
+
+    def test_replication_to_second_node(self):
+        status, _, created = self.node_a.req("POST", "/v1/objects", self.alice, self.payload)
+        object_id = json.loads(created)["object_id"]
+        # Give replication a moment (synchronous, but be robust).
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            status, _, listed = self.node_b.req("GET", "/v1/objects?limit=100", self.alice)
+            objects = json.loads(listed)["objects"]
+            if any(o["object_id"] == object_id for o in objects):
+                break
+            time.sleep(0.1)
+        else:
+            self.fail("object not replicated to node-b")
+        status, _, body = self.node_b.req("GET", f"/v1/objects/{object_id}", self.alice)
+        self.assertEqual(status, 200)
+        self.assertEqual(body, self.payload)
+
+    def test_repair_after_node_offline(self):
+        self.node_b.stop()
+        content = b"after-outage" * 5000
+        status, _, created = self.node_a.req("POST", "/v1/objects", self.alice, content)
+        self.assertEqual(status, 201)
+        object_id = json.loads(created)["object_id"]
+        # Node-b is offline; A records the replication failure but serves locally.
+        status, _, body = self.node_a.req("GET", f"/v1/objects/{object_id}", self.alice)
+        self.assertEqual(body, content)
+        # Bring B back and run bounded repair from A.
+        self.node_b.start()
+        status, _, result = self.node_a.req("POST", "/v1/admin/repair", self.admin, b"{}",
+                                           {"Content-Type": "application/json"})
+        self.assertEqual(status, 200, result)
+        deadline = time.time() + 8
+        while time.time() < deadline:
+            status, _, body = self.node_b.req("GET", f"/v1/objects/{object_id}", self.alice)
+            if status == 200 and body == content:
+                return
+            time.sleep(0.1)
+        self.fail("repair did not restore the missing replica")
+
+    def test_integrity_challenge_metadata(self):
+        status, _, created = self.node_a.req("POST", "/v1/objects", self.alice, self.payload)
+        object_id = json.loads(created)["object_id"]
+        status, _, body = self.node_a.req("GET", f"/v1/objects/{object_id}/challenge", self.alice)
+        self.assertEqual(status, 200)
+        challenge = json.loads(body)
+        self.assertEqual(challenge["sha256"], hashlib.sha256(self.payload).hexdigest())
+        self.assertEqual(sum(c["plaintext_size"] for c in challenge["chunks"]), len(self.payload))
+        self.assertEqual(len(challenge["chunks"]), (len(self.payload) + 256 * 1024 - 1) // (256 * 1024))
+        for record in challenge["chunks"]:
+            self.assertEqual(len(record["ciphertext_sha256"]), 64)
+
+    def test_backup_and_restore(self):
+        status, _, created = self.node_a.req("POST", "/v1/objects", self.alice, self.payload)
+        object_id = json.loads(created)["object_id"]
+        backup = Path(self.tmp.name) / "backup"
+        shutil.copytree(self.node_a.root, backup)
+        restored = Node(backup, free_port(), "node-restore", master=self.master).start()
+        self.addCleanup(restored.stop)
+        status, _, body = restored.req("GET", f"/v1/objects/{object_id}", self.alice)
+        self.assertEqual(status, 200)
+        self.assertEqual(body, self.payload)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
