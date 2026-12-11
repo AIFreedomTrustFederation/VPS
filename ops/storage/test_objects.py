@@ -3,6 +3,7 @@ import hashlib
 import http.client
 import json
 import os
+import secrets
 import shutil
 import socket
 import subprocess
@@ -15,7 +16,7 @@ from pathlib import Path
 import objects as objects_lib
 
 OBJECTS = Path(__file__).resolve().parent / "objects.py"
-PEER_TOKEN = "peer-shared-secret"
+PEER_TOKEN = secrets.token_hex(32)
 
 
 def free_port() -> int:
@@ -26,14 +27,13 @@ def free_port() -> int:
 
 class Node:
     def __init__(self, root: Path, port: int, node_id: str, peers: str = "",
-                 master: bytes = b"m" * 32, tenants: dict | None = None,
+                 tenants: dict | None = None,
                  extra_args: list[str] | None = None):
         self.root = root
         self.port = port
         self.node_id = node_id
         self.peers = peers
         self.proc = None
-        self.master = master
         self.extra_args = extra_args or []
         root.mkdir(parents=True, exist_ok=True)
         key = root / ".node-key"
@@ -94,13 +94,12 @@ class StorageTest(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
         root = Path(cls.tmp.name)
-        cls.master = b"k" * 32
         cls.port_a, cls.port_b, cls.port_c = free_port(), free_port(), free_port()
         cls.node_a = Node(root / "a", cls.port_a, "node-a",
-                          peers=f"http://127.0.0.1:{cls.port_b}", master=cls.master).start()
+                          peers=f"http://127.0.0.1:{cls.port_b}").start()
         cls.node_b = Node(root / "b", cls.port_b, "node-b",
-                          peers=f"http://127.0.0.1:{cls.port_a}", master=cls.master).start()
-        cls.node_c = Node(root / "c", cls.port_c, "node-c", master=cls.master).start()
+                          peers=f"http://127.0.0.1:{cls.port_a}").start()
+        cls.node_c = Node(root / "c", cls.port_c, "node-c").start()
         cls.payload = b"federation object storage payload \x00\x01\x02" * 5000
         cls.alice = "t-alice"
         cls.bob = "t-bob"
@@ -160,7 +159,7 @@ class StorageTest(unittest.TestCase):
         self.assertEqual(sum(1 for o in objects if o["sha256"] == hashlib.sha256(self.payload).hexdigest()), 1)
 
     def test_quota_enforcement(self):
-        small = Node(Path(self.tmp.name) / "quota", free_port(), "node-quota", master=self.master,
+        small = Node(Path(self.tmp.name) / "quota", free_port(), "node-quota",
                      tenants={"t-small": {"tenant": "small", "write": True, "quota": 1000}}).start()
         self.addCleanup(small.stop)
         status, _, _ = small.req("POST", "/v1/objects", "t-small", b"x" * 2000)
@@ -266,7 +265,7 @@ class StorageTest(unittest.TestCase):
         object_id = json.loads(created)["object_id"]
         backup = Path(self.tmp.name) / "backup"
         shutil.copytree(self.node_a.root, backup)
-        restored = Node(backup, free_port(), "node-restore", master=self.master).start()
+        restored = Node(backup, free_port(), "node-restore").start()
         self.addCleanup(restored.stop)
         status, _, body = restored.req("GET", f"/v1/objects/{object_id}", self.alice)
         self.assertEqual(status, 200)
@@ -292,6 +291,26 @@ class StorageTest(unittest.TestCase):
             objects_lib.unwrap_key(a_key, third)
         with self.assertRaises(Exception):
             objects_lib.unwrap_key(b_key, third)
+
+    def test_private_metadata_permissions(self):
+        status, _, created = self.node_a.req("POST", "/v1/objects", self.alice, self.payload[:5000])
+        self.assertEqual(status, 201)
+        object_id = json.loads(created)["object_id"]
+        status, _, _ = self.node_b.req("GET", f"/v1/objects/{object_id}/metadata", self.alice)
+        self.assertEqual(status, 200)
+        for node in (self.node_a, self.node_b):
+            self.assertOwnerOnly(node.root / ".node-key")
+            peer = node.root / "peer_keys.json"
+            if peer.exists():
+                self.assertOwnerOnly(peer)
+            for tenant in (node.root / "tenants").glob("*.json"):
+                self.assertOwnerOnly(tenant)
+            self.assertOwnerOnly(node.root / "objects" / object_id / "meta.json")
+
+    def assertOwnerOnly(self, path: Path) -> None:
+        self.assertTrue(path.is_file(), f"missing {path}")
+        mode = path.stat().st_mode & 0o777
+        self.assertEqual(mode, 0o600, f"{path} mode {oct(mode)} is not owner-only")
 
     @unittest.skipUnless(os.environ.get("AIFT_KUBO_BIN"), "AIFT_KUBO_BIN not set")
     def test_kubo_backend_and_read_through(self):

@@ -48,8 +48,9 @@ Key properties:
   resolves it per request. Rollback restarts the previous verified bundle.
 * **Encryption at rest.** AES-256-GCM per chunk with a per-object key sealed to the owning node's X25519 public key
   (libsodium SealedBox); there is no shared master secret; plaintext is not written for direct uploads. Resumable chunks are also
-  encrypted at rest. Kubo 0.43.2 runs natively and stores/pins ciphertext chunks by CID;
-  reads fall back to Kubo when a local chunk is missing.
+  encrypted at rest. Kubo v0.43.2 runs natively (pinned to the verified OCI index digest
+  `sha256:31b965f24ee47e3cb3832a5e3973f5102dd643932a9621a8c2fd7dbe5a0a799b`) and stores/pins
+  ciphertext chunks by CID; reads fall back to Kubo when a local chunk is missing.
 
 ## 3. Acceptance actually executed (local)
 
@@ -152,14 +153,21 @@ The previously tested 52-file bundle's root digest is
   `unless-stopped` restart and 20s graceful shutdown; `profiles.py supervise` restarts unhealthy
   units (max 3) and stops gracefully on SIGTERM.
 * **CI.** PR #71 merged at `c30c371c5c5f3e47aee1d56215f8f012e212e722`; its hosted Local QA and
-  source-evidence checks passed. PR #30 (Cortex hygiene) is open with red gitleaks/verify jobs
-  and expired logs; local lint, typecheck, build and preflight pass. Do not merge #30 until its
-  checks are repaired/re-run.
+  source-evidence checks passed. PR #72 (per-node sealed keys, native Kubo, Compose modules,
+  supervised restart) merged at `dd9a00d80cd8cd0497305d13e613500d6b5495ee`. This branch pins
+  Kubo v0.43.2 by digest, writes private metadata owner-only (0600), and removes the unused
+  test master seam: 14/14 object-storage tests (including the new permissions test and native
+  Kubo read-through), 49/49 full acceptance with rebuild `6283f63`/`422fae37`, and 1/1 Compose
+  profile test. PR #30 (Cortex hygiene) is open with red gitleaks/verify jobs and expired logs;
+  local lint, typecheck, build and preflight pass. Do not merge #30 until its checks are
+  repaired/re-run.
 * **Host blocker.** The enrolled key `/opt/data/aift-ssh/hermes-vps-ed25519` is present
   (`SHA256:jmlUQc/rb/CQwiGlfzP6RSH50PvLdPO+ZWJZtasitfw`), but `vps.aifreedomtrust.com` has no
   public A/AAAA/CNAME record, no SSH user/IP is recorded here, and the terminal backend is
   local (`TERMINAL_ENV=local`). Live VPS commissioning and a second physical storage machine
   therefore remain blocked pending a resolvable host/IP/user or an isolated acceptance hostname.
   The Pages deployment is preserved as recovery.
-* **Status.** Implemented and locally tested (49 automated tests + browser acceptance). Hosted,
-  independently accepted, physically verified and production deployed are not claimed.
+* **Status.** Implemented and locally tested (50 automated tests: 49 acceptance + 1 Compose,
+  including per-node key isolation, private metadata permissions, and native Kubo 0.43.2
+  read-through; plus browser acceptance). Hosted, independently accepted, physically verified
+  and production deployed are not claimed.
