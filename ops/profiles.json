@@ -1,0 +1,89 @@
+{
+  "schema": "aift.service-profiles.v1",
+  "note": "Declarative native profiles. Docker is not required and is not used by the tested components.",
+  "profiles": {
+    "bootstrap": {
+      "description": "Detect environment, verify dependencies, measure resources, enroll only when authorized, discover services, report health.",
+      "modules": ["discovery", "enrollment", "health"],
+      "resources": {"max_cpu_share": 0.10, "max_memory_mib": 128, "max_disk_mib": 512},
+      "auto_start": []
+    },
+    "development": {
+      "description": "Local origins and gateway for pre-production acceptance; no public exposure.",
+      "modules": ["cortex-serve", "gateway"],
+      "resources": {"max_memory_mib": 1024, "max_cpu_share": 1.0},
+      "auto_start": ["cortex-serve", "gateway"]
+    },
+    "storage": {
+      "description": "Federation object storage with replication, quotas, retention and repair.",
+      "modules": ["object-storage"],
+      "resources": {"max_memory_mib": 2048, "max_cpu_share": 1.0},
+      "auto_start": ["object-storage"]
+    },
+    "compute": {
+      "description": "Remote worker execution via AIFT-OS leases; no scheduler is introduced here.",
+      "modules": ["aift-os-worker"],
+      "resources": {"max_memory_mib": 4096, "max_cpu_share": 2.0},
+      "auto_start": []
+    },
+    "gateway": {
+      "description": "Host routing, isolation, limits, streaming and WebSocket relay to active origins.",
+      "modules": ["gateway"],
+      "resources": {"max_memory_mib": 512, "max_cpu_share": 1.0},
+      "auto_start": ["gateway"]
+    },
+    "application-hosting": {
+      "description": "Verified static release origins with atomic promotion and rollback.",
+      "modules": ["cortex-serve", "cortex-promote", "gateway"],
+      "resources": {"max_memory_mib": 1024, "max_cpu_share": 1.0},
+      "auto_start": ["cortex-serve"]
+    },
+    "inference": {
+      "description": "AIFT-Runtime/Aetherion local and distributed inference; not started here.",
+      "modules": ["aift-runtime", "aetherion"],
+      "resources": {"max_memory_mib": 6144, "max_cpu_share": 2.0},
+      "auto_start": []
+    },
+    "mail": {
+      "description": "Existing sovereign mail relay and notifications.",
+      "modules": ["vps-mail"],
+      "resources": {"max_memory_mib": 1024, "max_cpu_share": 1.0},
+      "auto_start": []
+    },
+    "validator": {
+      "description": "Consensus/quorum service with fail-closed behavior when quorum is lost.",
+      "modules": ["validator"],
+      "resources": {"max_memory_mib": 2048, "max_cpu_share": 1.0},
+      "auto_start": []
+    },
+    "archive": {
+      "description": "Restic-backed offline archives and restoration.",
+      "modules": ["restic-archive"],
+      "resources": {"max_memory_mib": 2048, "max_disk_mib": 512000},
+      "auto_start": []
+    },
+    "recovery": {
+      "description": "Backup verification, restore drills and recovery receipts.",
+      "modules": ["backup-verify", "restore-drill"],
+      "resources": {"max_memory_mib": 2048, "max_cpu_share": 1.0},
+      "auto_start": []
+    },
+    "production": {
+      "description": "Commissioned production: verified origins, gateway, storage replication and backups.",
+      "modules": ["cortex-serve", "cortex-promote", "gateway", "object-storage"],
+      "resources": {"max_memory_mib": 4096, "max_cpu_share": 2.0},
+      "auto_start": ["cortex-serve", "gateway", "object-storage"]
+    }
+  },
+  "implemented_units": {
+    "cortex-serve": {"command": "python3 ops/cortex/serve.py", "verified": true},
+    "cortex-promote": {"command": "python3 ops/cortex/promote.py", "verified": true},
+    "gateway": {"command": "python3 ops/gateway/gateway.py", "verified": true},
+    "object-storage": {"command": "python3 ops/storage/objects.py", "verified": true},
+    "release-ingest": {"command": "python3 ops/artifacts/ingest.py", "verified": true}
+  },
+  "not_implemented_modules": [
+    "aift-os-worker", "aift-runtime", "aetherion", "vps-mail", "validator",
+    "restic-archive", "backup-verify", "restore-drill", "discovery", "enrollment", "health"
+  ]
+}
