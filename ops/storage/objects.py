@@ -31,6 +31,13 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+import base64
+from nacl.public import PrivateKey, PublicKey, SealedBox
+
+try:
+    from .kubo import Kubo
+except ImportError:  # executed as a script
+    from kubo import Kubo
 
 CHUNK_SIZE = 256 * 1024
 MAX_OBJECT = 2 * 1024 * 1024 * 1024
@@ -54,25 +61,55 @@ def atomic_write(path: Path, data: bytes) -> None:
     os.replace(tmp, path)
 
 
-def seal(master: bytes, key: bytes) -> tuple[str, str]:
-    nonce = os.urandom(12)
-    return nonce.hex(), AESGCM(master).encrypt(nonce, key, AAD).hex()
+def b64e(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
 
 
-def unseal(master: bytes, nonce_hex: str, wrapped_hex: str) -> bytes:
-    return AESGCM(master).decrypt(bytes.fromhex(nonce_hex), bytes.fromhex(wrapped_hex), AAD)
+def b64d(text: str) -> bytes:
+    return base64.b64decode(text.encode("ascii"))
+
+
+def wrap_key(public_key_b64: str, dek: bytes) -> str:
+    """Seal a data key to a node X25519 public key (libsodium SealedBox)."""
+    return b64e(SealedBox(PublicKey(b64d(public_key_b64))).encrypt(dek))
+
+
+def unwrap_key(private_key_b64: str, wrapped_b64: str) -> bytes:
+    return SealedBox(PrivateKey(b64d(private_key_b64))).decrypt(b64d(wrapped_b64))
+
+
+def load_or_create_node_key(path: Path) -> tuple[str, str]:
+    """Return (private_b64, public_b64) for a dedicated owner-only node key."""
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError("node key path must be a regular file")
+    if path.exists():
+        if path.stat().st_mode & 0o077:
+            raise ValueError("node key file must be owner-only (0600)")
+        private = json.loads(path.read_text())["private_key"]
+        PrivateKey(b64d(private))  # validate before use
+        return private, b64e(bytes(PrivateKey(b64d(private)).public_key))
+    private = b64e(os.urandom(32))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="ascii") as stream:
+        json.dump({"private_key": private}, stream)
+    return private, b64e(bytes(PrivateKey(b64d(private)).public_key))
 
 
 class Store:
     def __init__(self, root: Path, node_id: str, peers: list[str], quota_bytes: int,
-                 tokens: dict[str, dict], master: bytes):
+                 tokens: dict[str, dict], node_key_file: Path, kubo_api: str | None = None):
         self.root = root
         self.node_id = node_id
         self.peers = [p.rstrip("/") for p in peers if p and p != node_id]
         self.quota_bytes = quota_bytes
         self.tokens = tokens  # sha256(token) -> {tenant, quota?, write?, admin?}
-        self.master = master
+        self.node_private, self.node_public = load_or_create_node_key(Path(node_key_file))
+        self.kubo = Kubo(kubo_api) if kubo_api else None
         self.tenant_keys: dict[str, bytes] = {}
+        self.broken_tenants: set[str] = set()
+        self.peer_keys: dict[str, str] = {}
+        self.peer_nodes: dict[str, str] = {}
         self.lock = threading.RLock()
         self.uploads: dict[str, dict] = {}
         (root / "objects").mkdir(parents=True, exist_ok=True)
@@ -85,25 +122,55 @@ class Store:
                 self.peers = [p for p in (stored or peers) if p and p != node_id]
             except ValueError:
                 pass
+        keys_file = root / "peer_keys.json"
+        if keys_file.is_file():
+            try:
+                blob = json.loads(keys_file.read_text())
+                self.peer_keys = blob.get("keys", {})
+                self.peer_nodes = blob.get("nodes", {})
+            except ValueError:
+                self.peer_keys = {}
+                self.peer_nodes = {}
         self._load_keys()
 
     def _load_keys(self) -> None:
         for path in (self.root / "tenants").glob("*.json"):
             try:
                 blob = json.loads(path.read_text())
-                self.tenant_keys[path.stem] = unseal(self.master, blob["nonce"], blob["wrapped"])
-            except (ValueError, KeyError):
-                continue
+                self.tenant_keys[path.stem] = unwrap_key(self.node_private, blob["wrapped"])
+            except (ValueError, KeyError, TypeError):
+                self.broken_tenants.add(path.stem)
 
     def tenant_key(self, tenant: str) -> bytes:
+        if tenant in self.broken_tenants:
+            raise ValueError("tenant key cannot be unwrapped with this node key")
         key = self.tenant_keys.get(tenant)
         if key is None:
             key = os.urandom(32)
             self.tenant_keys[tenant] = key
-            nonce, wrapped = seal(self.master, key)
             atomic_write(self.root / "tenants" / f"{tenant}.json",
-                         json.dumps({"nonce": nonce, "wrapped": wrapped}).encode())
+                         json.dumps({"wrapped": wrap_key(self.node_public, key)}).encode())
         return key
+
+    def ensure_peer_key(self, peer: str) -> str:
+        peer = peer.rstrip("/")
+        if peer in self.peer_keys and peer in self.peer_nodes:
+            return self.peer_keys[peer]
+        req = urllib.request.Request(
+            f"{peer}/v1/internal/peer-key",
+            headers={"Authorization": f"Bearer {os.environ['AIFT_PEER_TOKEN']}"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            payload = json.loads(resp.read())
+        public = payload["public_key"]
+        PublicKey(b64d(public))  # fail closed on malformed keys
+        self.peer_keys[peer] = public
+        if payload.get("node"):
+            self.peer_nodes[peer] = payload["node"]
+        atomic_write(self.root / "peer_keys.json",
+                     json.dumps({"keys": self.peer_keys, "nodes": self.peer_nodes},
+                                indent=2, sort_keys=True).encode())
+        return public
 
     def authenticate(self, header: str | None) -> dict | None:
         if not header or not header.startswith("Bearer "):
@@ -142,15 +209,20 @@ class Store:
                 nonce = os.urandom(12)
                 ct = AESGCM(key).encrypt(nonce, chunk, f"{object_id}:{index}".encode())
                 atomic_write(chunk_dir / f"{index:06d}.bin", ct)
-                detail.append({"index": index, "nonce": nonce.hex(),
-                               "ciphertext_sha256": sha256_bytes(ct),
-                               "plaintext_sha256": sha256_bytes(chunk),
-                               "plaintext_size": len(chunk)})
-            nonce, wrapped = seal(self.master, key)
+                record = {"index": index, "nonce": nonce.hex(),
+                          "ciphertext_sha256": sha256_bytes(ct),
+                          "plaintext_sha256": sha256_bytes(chunk),
+                          "plaintext_size": len(chunk)}
+                if self.kubo is not None:
+                    cid = self.kubo.add_bytes(ct)
+                    self.kubo.pin_add(cid)
+                    record["cid"] = cid
+                detail.append(record)
             meta = {
                 "object_id": object_id, "tenant": tenant, "sha256": sha256_bytes(plaintext),
                 "size": len(plaintext), "chunks": len(chunks), "chunk_size": CHUNK_SIZE,
-                "cipher": "AES-256-GCM", "key_nonce": nonce, "key_wrapped": wrapped,
+                "cipher": "AES-256-GCM",
+                "key_wraps": {self.node_id: wrap_key(self.node_public, key)},
                 "created": now(), "expires_at": expiry, "pinned": pinned,
                 "replicated_to": [], "chunks_detail": detail,
             }
@@ -161,7 +233,22 @@ class Store:
         meta = self.meta(object_id)
         if meta is None:
             raise KeyError(object_id)
-        key = unseal(self.master, meta["key_nonce"], meta["key_wrapped"])
+        key = None
+        wraps = meta.get("key_wraps", {})
+        if self.node_id in wraps:
+            try:
+                key = unwrap_key(self.node_private, wraps[self.node_id])
+            except Exception:
+                key = None
+        if key is None:
+            for wrapped in wraps.values():
+                try:
+                    key = unwrap_key(self.node_private, wrapped)
+                    break
+                except Exception:
+                    continue
+        if key is None:
+            raise ValueError("object key unavailable to this node")
         detail = {c["index"]: c for c in meta["chunks_detail"]}
         end = meta["size"] - 1 if end is None else min(end, meta["size"] - 1)
         if start > end:
@@ -171,7 +258,14 @@ class Store:
             record = detail.get(index)
             if record is None:
                 raise ValueError("missing chunk")
-            ct = (self.object_dir(object_id) / "chunks" / f"{index:06d}.bin").read_bytes()
+            chunk_path = self.object_dir(object_id) / "chunks" / f"{index:06d}.bin"
+            if chunk_path.is_file():
+                ct = chunk_path.read_bytes()
+            elif self.kubo is not None and record.get("cid"):
+                ct = self.kubo.cat(record["cid"])
+                atomic_write(chunk_path, ct)
+            else:
+                raise ValueError("missing chunk")
             if sha256_bytes(ct) != record["ciphertext_sha256"]:
                 raise ValueError("chunk integrity failure")
             plain = AESGCM(key).decrypt(bytes.fromhex(record["nonce"]), ct,
@@ -219,6 +313,14 @@ class Store:
         return ok
 
     def _send_to_peer(self, peer: str, object_id: str, meta: dict) -> None:
+        dek = unwrap_key(self.node_private, meta["key_wraps"][self.node_id])
+        peer_meta = dict(meta)
+        peer_id = self.peer_nodes.get(peer, peer)
+        peer_meta["key_wraps"] = {
+            self.node_id: meta["key_wraps"][self.node_id],
+            peer_id: wrap_key(self.ensure_peer_key(peer), dek),
+        }
+
         def put(path: str, data: bytes) -> None:
             req = urllib.request.Request(
                 f"{peer}{path}", data=data, method="PUT",
@@ -230,7 +332,7 @@ class Store:
                     raise ValueError(f"status {resp.status}")
 
         put(f"/v1/internal/objects/{object_id}/meta.json",
-            (self.object_dir(object_id) / "meta.json").read_bytes())
+            json.dumps(peer_meta, indent=2, sort_keys=True).encode())
         for record in meta["chunks_detail"]:
             chunk = (self.object_dir(object_id) / "chunks" / f"{record['index']:06d}.bin").read_bytes()
             if sha256_bytes(chunk) != record["ciphertext_sha256"]:
@@ -302,6 +404,14 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/healthz":
             self._json(200, {"status": "ok", "node": self.store.node_id,
                             "peers": self.store.peers}, head=head)
+            return
+        if path == "/v1/internal/peer-key":
+            if not hmac.compare_digest(self.headers.get("Authorization", ""),
+                                       f"Bearer {os.environ.get('AIFT_PEER_TOKEN', '')}"):
+                self._error(401, "peer authentication required")
+                return
+            self._json(200, {"node": self.store.node_id,
+                             "public_key": self.store.node_public}, head=head)
             return
         if path == "/v1/quota":
             spec = self._auth()
@@ -488,10 +598,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             upload_id = sha256_bytes(os.urandom(16))
             upload_key = os.urandom(32)
-            nonce, wrapped = seal(self.store.master, upload_key)
             record = {"tenant": spec["tenant"], "size": size,
                       "expected_sha256": payload.get("sha256"), "created": now(),
-                      "key_nonce": nonce, "key_wrapped": wrapped, "chunks": {}}
+                      "key_wrapped": wrap_key(self.store.node_public, upload_key), "chunks": {}}
             self.store.uploads[upload_id] = record
             atomic_write(self.store.root / "uploads" / f"{upload_id}.json",
                          json.dumps(record).encode())
@@ -525,7 +634,7 @@ class Handler(BaseHTTPRequestHandler):
                 if len(chunks) != expected_count:
                     self._error(409, "incomplete upload")
                     return
-                upload_key = unseal(self.store.master, upload["key_nonce"], upload["key_wrapped"])
+                upload_key = unwrap_key(self.store.node_private, upload["key_wrapped"])
                 parts = []
                 for index in range(expected_count):
                     record = chunks.get(str(index))
@@ -587,7 +696,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._error(413, "invalid chunk size")
                 return
             data = self.rfile.read(length)
-            upload_key = unseal(self.store.master, upload["key_nonce"], upload["key_wrapped"])
+            upload_key = unwrap_key(self.store.node_private, upload["key_wrapped"])
             nonce = os.urandom(12)
             ct = AESGCM(upload_key).encrypt(nonce, data, f"upload:{upload_id}:{index}".encode())
             atomic_write(self.store.root / "uploads" / upload_id / f"{index:06d}.bin", ct)
@@ -644,6 +753,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._error(422, "chunk digest mismatch")
                 return
             atomic_write(directory / "chunks" / f"{index:06d}.bin", data)
+            if self.store.kubo is not None:
+                cid = self.store.kubo.add_bytes(data)
+                self.store.kubo.pin_add(cid)
+                record["cid"] = cid
+                atomic_write(directory / "meta.json",
+                             json.dumps(meta, indent=2, sort_keys=True).encode())
             self._json(200, {"ok": True})
             return
         self._error(404, "not found")
@@ -707,7 +822,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--peers", default="")
     p.add_argument("--quota-bytes", type=int, default=10 * 1024 * 1024 * 1024)
     p.add_argument("--tenants", required=True, type=Path)
-    p.add_argument("--master-secret-file", required=True, type=Path)
+    p.add_argument("--node-key-file", required=True, type=Path)
+    p.add_argument("--kubo-api", default=None)
     return p
 
 
@@ -720,12 +836,8 @@ def main() -> int:
             sys.stderr.write(json.dumps({"event": "unsafe_perms", "mode": oct(mode)}) + "\n")
             return 2
         tokens = {hashlib.sha256(token.encode()).hexdigest(): spec for token, spec in raw.items()}
-        secret = args.master_secret_file.read_bytes().strip()
-        if len(secret) < 32:
-            sys.stderr.write("master secret must be at least 32 bytes\n")
-            return 2
         store = Store(args.root, args.node_id, [p for p in args.peers.split(",") if p],
-                      args.quota_bytes, tokens, secret)
+                      args.quota_bytes, tokens, args.node_key_file, args.kubo_api)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         sys.stderr.write(json.dumps({"event": "startup_failed", "error": str(exc)}) + "\n")
         return 2

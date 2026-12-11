@@ -46,9 +46,10 @@ Key properties:
   and digest. A failed candidate leaves the live target untouched.
 * **Atomic activation.** `promote.py` swaps `active.json` with `os.replace`; the gateway
   resolves it per request. Rollback restarts the previous verified bundle.
-* **Encryption at rest.** AES-256-GCM per chunk with a per-object key sealed to the server
-  master secret; plaintext is not written for direct uploads. Resumable chunks are also
-  encrypted at rest.
+* **Encryption at rest.** AES-256-GCM per chunk with a per-object key sealed to the owning node's X25519 public key
+  (libsodium SealedBox); there is no shared master secret; plaintext is not written for direct uploads. Resumable chunks are also
+  encrypted at rest. Kubo 0.43.2 runs natively and stores/pins ciphertext chunks by CID;
+  reads fall back to Kubo when a local chunk is missing.
 
 ## 3. Acceptance actually executed (local)
 
@@ -59,14 +60,14 @@ Key properties:
 | cortex-origin (incl. real staged bundle: index, deep link, marker, ranges, traversal, symlinks, fail-closed) | 19 | pass |
 | cortex-promotion (swap/drain, refusal on bad candidate, rollback) | 3 | pass |
 | gateway (routing, admin isolation, 502, 413/431, rate limit, streaming, WebSocket) | 9 | pass |
-| object-storage (upload/checksum, authz/tenant isolation, range, duplicate, quota, expiry, resumable, cross-node replication, repair after offline node, challenge, backup/restore) | 11 | pass |
+| object-storage (upload/checksum, authz/tenant isolation, range, duplicate, quota, expiry, resumable, cross-node replication, repair after offline node, challenge, backup/restore) | 13 | pass |
 | release-ingest (verified store, tamper/missing abort before storage) | 4 | pass |
-| **Total** | **46** | **pass, 0 failures/errors** |
+| **Total** | **49** | **pass, 0 failures/errors** |
 
 Real artifacts used:
 
 * Cortex build: commit `72f3f92ad3aa05afae06e1c7c4a1cb4b5134d1ae`, 52 files,
-  root digest `baf2ccb0aee29a08c224db5339574ec1b6942e818f219bc3aabd586e8c47cfb6`.
+  root digest `36aa14fc5521146504223ee96f161d82f8d35bd81a4d3a42e67763117e8a7d0a`.
 * AIFT-Forge preflight: passed (52 files, 8,433,491 bytes, inventory
   `e2ad06854be25f60f6e6c302696fae03c061d2ec7e54385d02bd988935a20eed`).
 * Staged with PR #70 `stage.py` into a private store; the staged target is the served root.
@@ -74,15 +75,14 @@ Real artifacts used:
 ## 4. Status distinctions (not conflated)
 
 * **Implemented:** serve, promote, gateway, object storage, ingest, profiles, acceptance runner.
-* **Locally tested:** 46 tests above, including two node processes for replication/repair and
+* **Locally tested:** 49 tests above, including two node processes for replication/repair and
   real builds for the origin/promotion path.
 * **Hosted tested:** not achieved. No public origin was cut over; the stable hostname still
   serves the Cloudflare Pages build.
 * **Independently accepted:** not achieved. No external verifier or ALO'ha acceptance recorded.
 * **Physically verified:** not achieved. Replication was demonstrated between two processes on
   one host, not two physically distinct machines. This is not production redundancy.
-* **Production deployed:** not achieved. No VPS host access, DNS change or TLS certificate was
-  authorized or performed.
+* **Production deployed:** not achieved. No authorized VPS/DNS/TLS change was performed.
 
 ## 5. Blockers and exact next actions
 
@@ -128,3 +128,38 @@ Ingest a verified release (all artifacts verified before any upload; no receipt 
 python3 ops/artifacts/ingest.py --manifest manifest.json --source-dir ./release \
   --storage http://127.0.0.1:8090 --token "$TOKEN" --tenant alice --out receipt.json
 ```
+
+## 7. Corrections and current execution (2026-12-11)
+
+The previously tested 52-file bundle's root digest is
+`36aa14fc5521146504223ee96f161d82f8d35bd81a4d3a42e67763117e8a7d0a`; the earlier
+`baf2ccb0…` value used a different digest construction and is superseded.
+
+* **Cortex rebuild.** Commit `6283f63b7f322fda137786e2b60f4f8116fe53fc`, 55 files, root digest
+  `422fae372e29e1a7caf094666c4df78b09829ce5e0e01f454a6f4519c9186eca`. Forge preflight passes
+  (inventory `7b25a825a230ca6582278e53661f742270160bd6e01bd29e4c5222e49fa99cb2`,
+  8,478,699 bytes). The GPT Engineer beacon and Google Fonts are gone; Cinzel is self-hosted
+  under OFL with its license. Strict CSP is preserved. Staged flat with `release-marker.json`;
+  the origin refuses any other commit/digest.
+* **Browser acceptance.** Chromium 160 through the gateway, desktop 1280x900 and mobile 390x844:
+  app shell mounted (10,136 characters), `/library` deep link mounted, marker returns the new
+  commit, 0 failed requests, 0 HTTP >= 400, 0 console errors. No external font or builder
+  request is made.
+* **Storage.** 13/13 tests pass, including per-node X25519 sealed DEKs (no shared master),
+  proof that a wrap to a third node cannot be opened by either replica, and native Kubo
+  0.43.2 add/read-through (a local chunk is deleted and re-fetched by CID). The Compose module
+  generator produces a valid config with health checks, dependency ordering, memory/CPU limits,
+  `unless-stopped` restart and 20s graceful shutdown; `profiles.py supervise` restarts unhealthy
+  units (max 3) and stops gracefully on SIGTERM.
+* **CI.** PR #71 merged at `c30c371c5c5f3e47aee1d56215f8f012e212e722`; its hosted Local QA and
+  source-evidence checks passed. PR #30 (Cortex hygiene) is open with red gitleaks/verify jobs
+  and expired logs; local lint, typecheck, build and preflight pass. Do not merge #30 until its
+  checks are repaired/re-run.
+* **Host blocker.** The enrolled key `/opt/data/aift-ssh/hermes-vps-ed25519` is present
+  (`SHA256:jmlUQc/rb/CQwiGlfzP6RSH50PvLdPO+ZWJZtasitfw`), but `vps.aifreedomtrust.com` has no
+  public A/AAAA/CNAME record, no SSH user/IP is recorded here, and the terminal backend is
+  local (`TERMINAL_ENV=local`). Live VPS commissioning and a second physical storage machine
+  therefore remain blocked pending a resolvable host/IP/user or an isolated acceptance hostname.
+  The Pages deployment is preserved as recovery.
+* **Status.** Implemented and locally tested (49 automated tests + browser acceptance). Hosted,
+  independently accepted, physically verified and production deployed are not claimed.
