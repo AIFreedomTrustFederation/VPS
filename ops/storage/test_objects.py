@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import http.client
 import json
@@ -11,6 +12,8 @@ import time
 import unittest
 from pathlib import Path
 
+import objects as objects_lib
+
 OBJECTS = Path(__file__).resolve().parent / "objects.py"
 PEER_TOKEN = "peer-shared-secret"
 
@@ -23,17 +26,20 @@ def free_port() -> int:
 
 class Node:
     def __init__(self, root: Path, port: int, node_id: str, peers: str = "",
-                 master: bytes = b"m" * 32, tenants: dict | None = None):
+                 master: bytes = b"m" * 32, tenants: dict | None = None,
+                 extra_args: list[str] | None = None):
         self.root = root
         self.port = port
         self.node_id = node_id
         self.peers = peers
         self.proc = None
         self.master = master
+        self.extra_args = extra_args or []
         root.mkdir(parents=True, exist_ok=True)
-        secret = root / ".master"
-        secret.write_bytes(master)
-        secret.chmod(0o600)
+        key = root / ".node-key"
+        if not key.exists():
+            key.write_text(json.dumps({"private_key": base64.b64encode(os.urandom(32)).decode()}))
+        key.chmod(0o600)
         tenants = tenants or {
             "t-alice": {"tenant": "alice", "write": True},
             "t-bob": {"tenant": "bob", "write": True},
@@ -50,7 +56,7 @@ class Node:
         self.proc = subprocess.Popen(
             [sys.executable, str(OBJECTS), "--root", str(self.root), "--node-id", self.node_id,
              "--port", str(self.port), "--peers", self.peers, "--tenants", str(self.tenants_file),
-             "--master-secret-file", str(self.root / ".master")],
+             "--node-key-file", str(self.root / ".node-key"), *self.extra_args],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
         )
         line = self.proc.stdout.readline()
@@ -265,6 +271,75 @@ class StorageTest(unittest.TestCase):
         status, _, body = restored.req("GET", f"/v1/objects/{object_id}", self.alice)
         self.assertEqual(status, 200)
         self.assertEqual(body, self.payload)
+
+
+    def test_per_node_key_wraps(self):
+        status, _, created = self.node_a.req("POST", "/v1/objects", self.alice, self.payload[:5000])
+        self.assertEqual(status, 201)
+        object_id = json.loads(created)["object_id"]
+        status, _, body = self.node_b.req("GET", f"/v1/objects/{object_id}/metadata", self.alice)
+        self.assertEqual(status, 200)
+        meta = json.loads(body)
+        self.assertEqual(set(meta["key_wraps"]), {"node-a", "node-b"})
+        b_key = json.loads((self.node_b.root / ".node-key").read_text())["private_key"]
+        a_key = json.loads((self.node_a.root / ".node-key").read_text())["private_key"]
+        dek = objects_lib.unwrap_key(b_key, meta["key_wraps"]["node-b"])
+        with self.assertRaises(Exception):
+            objects_lib.unwrap_key(a_key, meta["key_wraps"]["node-b"])
+        third_pub = base64.b64encode(os.urandom(32)).decode()
+        third = objects_lib.wrap_key(third_pub, dek)
+        with self.assertRaises(Exception):
+            objects_lib.unwrap_key(a_key, third)
+        with self.assertRaises(Exception):
+            objects_lib.unwrap_key(b_key, third)
+
+    @unittest.skipUnless(os.environ.get("AIFT_KUBO_BIN"), "AIFT_KUBO_BIN not set")
+    def test_kubo_backend_and_read_through(self):
+        binary = os.environ["AIFT_KUBO_BIN"]
+        kroot = Path(self.tmp.name) / "kubo"
+        kroot.mkdir()
+        env = os.environ.copy()
+        env["IPFS_PATH"] = str(kroot)
+        subprocess.run([binary, "init", "--empty-repo"], check=True, env=env,
+                       capture_output=True)
+        port = free_port()
+        subprocess.run([binary, "config", "--json", "Addresses.API",
+                        f'"/ip4/127.0.0.1/tcp/{port}"'],
+                       check=True, env=env, capture_output=True)
+        subprocess.run([binary, "config", "--json", "Addresses.Gateway", "[]"],
+                       check=True, env=env, capture_output=True)
+        daemon = subprocess.Popen([binary, "daemon", "--offline"], env=env,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(daemon.terminate)
+        import urllib.request
+        ready = False
+        for _ in range(80):
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/v0/version", method="POST")
+                urllib.request.urlopen(req, timeout=1).read()
+                ready = True
+                break
+            except Exception:
+                time.sleep(0.1)
+        self.assertTrue(ready, "kubo did not start")
+        node = Node(Path(self.tmp.name) / "kubo-node", free_port(), "node-kubo",
+                    extra_args=["--kubo-api", f"http://127.0.0.1:{port}"])
+        node.start()
+        self.addCleanup(node.stop)
+        status, _, created = node.req("POST", "/v1/objects", self.alice, self.payload[:20000])
+        self.assertEqual(status, 201)
+        object_id = json.loads(created)["object_id"]
+        status, _, body = node.req("GET", f"/v1/objects/{object_id}/challenge", self.alice)
+        meta = json.loads(body)
+        self.assertTrue(meta["chunks"])
+        for record in meta["chunks"]:
+            self.assertIn("cid", record)
+        chunk = node.root / "objects" / object_id / "chunks" / "000000.bin"
+        chunk.unlink()
+        status, _, body = node.req("GET", f"/v1/objects/{object_id}", self.alice)
+        self.assertEqual(status, 200)
+        self.assertEqual(body, self.payload[:20000])
 
 
 if __name__ == "__main__":

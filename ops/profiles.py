@@ -20,7 +20,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 PROFILES = ROOT / "profiles.json"
-RUNTIME = ROOT / "runtime"
+RUNTIME = Path(os.environ.get("AIFT_RUNTIME_DIR", str(ROOT / "runtime")))
 UNIT_COMMANDS = {
     "cortex-serve": [sys.executable, str(ROOT / "cortex" / "serve.py")],
     "gateway": [sys.executable, str(ROOT / "gateway" / "gateway.py")],
@@ -65,7 +65,9 @@ def start_unit(name: str, port: int, extra: list[str]) -> subprocess.Popen | Non
         cmd += ["--root", os.environ.get("AIFT_STORAGE_ROOT", str(RUNTIME / "storage")),
                 "--node-id", os.environ.get("AIFT_STORAGE_NODE", "node-local"),
                 "--tenants", os.environ.get("AIFT_TENANTS_FILE", str(RUNTIME / "tenants.json")),
-                "--master-secret-file", os.environ.get("AIFT_MASTER_SECRET", str(RUNTIME / ".master"))]
+                "--node-key-file", os.environ.get("AIFT_STORAGE_KEY", str(RUNTIME / ".node-key"))]
+        if os.environ.get("AIFT_KUBO_API"):
+            cmd += ["--kubo-api", os.environ["AIFT_KUBO_API"]]
     log = (runtime_dir / "log").open("ab")
     proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
     (runtime_dir / "pid").write_text(str(proc.pid))
@@ -103,11 +105,43 @@ def status(profile: str) -> dict:
             "declared_but_not_implemented": sorted(set(config.get("modules", [])) - set(UNIT_COMMANDS))}
 
 
+def supervise(profile: str, seconds: int) -> int:
+    """Restart unhealthy units and stop all of them gracefully on SIGTERM."""
+    config = load_profiles()["profiles"][profile]
+    units = [u for u in config.get("auto_start", []) if u in UNIT_COMMANDS]
+    state = {"stopping": False}
+
+    def _stop(signum, frame):
+        state["stopping"] = True
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+    restarts = {u: 0 for u in units}
+    deadline = time.time() + seconds
+    while not state["stopping"] and time.time() < deadline:
+        for unit in units:
+            port = unit_ports(unit).get(unit, 0)
+            if health(unit, port):
+                continue
+            if restarts[unit] >= 3:
+                continue
+            stop_unit(unit)
+            if start_unit(unit, port, []) is not None:
+                restarts[unit] += 1
+        time.sleep(2)
+    for unit in units:
+        stop_unit(unit)
+    print(json.dumps({"event": "SUPERVISED", "profile": profile, "restarts": restarts,
+                     "stopping": state["stopping"]}, indent=2))
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Federation native service profiles")
-    parser.add_argument("action", choices=["validate", "start", "status", "stop"])
+    parser.add_argument("action", choices=["validate", "start", "status", "stop", "supervise"])
     parser.add_argument("--profile", default="production")
     parser.add_argument("--port", type=int)
+    parser.add_argument("--seconds", type=int, default=60)
     args = parser.parse_args()
     config = load_profiles()
     if args.action == "validate":
@@ -125,6 +159,8 @@ def main() -> int:
         stop_unit(args.profile)
         print(json.dumps({"event": "stopped", "profile": args.profile}))
         return 0
+    if args.action == "supervise":
+        return supervise(args.profile, args.seconds)
     # start: map profile to units, start implemented units on their ports.
     units = config["profiles"][args.profile]["auto_start"]
     started = []
