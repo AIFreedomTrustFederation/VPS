@@ -66,7 +66,7 @@ Key properties:
 Real artifacts used:
 
 * Cortex build: commit `72f3f92ad3aa05afae06e1c7c4a1cb4b5134d1ae`, 52 files,
-  root digest `baf2ccb0aee29a08c224db5339574ec1b6942e818f219bc3aabd586e8c47cfb6`.
+  root digest `36aa14fc5521146504223ee96f161d82f8d35bd81a4d3a42e67763117e8a7d0a`.
 * AIFT-Forge preflight: passed (52 files, 8,433,491 bytes, inventory
   `e2ad06854be25f60f6e6c302696fae03c061d2ec7e54385d02bd988935a20eed`).
 * Staged with PR #70 `stage.py` into a private store; the staged target is the served root.
@@ -103,6 +103,21 @@ Real artifacts used:
 6. **Android/Termux bootstrap and inference/mail/validator/archive modules** are declared in
    profiles but not implemented here; they must be integrated from their existing repositories.
 7. **Studio AI's eight modified files** are not reconstructed and are not claimed recovered.
+
+## 5b. Browser acceptance (local Chromium, gateway + verified origin)
+
+Playwright Chromium 160 headless, desktop 1280x900 and mobile 390x844, through the gateway:
+
+- App shell mounted: `#root` rendered 10,136 characters of text in both viewports.
+- Deep link `/library` mounted through the SPA fallback (root mounted, no 404).
+- `/release-marker.json` returned commit `72f3f92…d1ae` and the correct repository.
+- Zero HTTP responses >= 400; no failed asset loads.
+- CSP blocked two third-party resources from the accepted build:
+  `https://cdn.gpteng.co/gptengineer.js` (builder beacon) and
+  `https://fonts.googleapis.com/css2?family=Cinzel...` (external font).
+  The application still rendered; the font fell back. The correct remediation is to
+  remove the builder script from the build and self-host the font, then re-run
+  Forge preflight, re-stage, and re-promote. CSP was intentionally not relaxed.
 
 ## 6. Reproduce
 
