@@ -25,6 +25,7 @@ UNIT_COMMANDS = {
     "cortex-serve": [sys.executable, str(ROOT / "cortex" / "serve.py")],
     "gateway": [sys.executable, str(ROOT / "gateway" / "gateway.py")],
     "object-storage": [sys.executable, str(ROOT / "storage" / "objects.py")],
+    "aift-os-worker": [sys.executable, str(ROOT / "sovereign-runner" / "worker.py")],
 }
 
 
@@ -39,6 +40,7 @@ def unit_ports(unit: str) -> dict[str, int]:
         "cortex-serve": int(os.environ.get("AIFT_CORTEX_PORT", "8081")),
         "gateway": int(os.environ.get("AIFT_GATEWAY_PORT", "8080")),
         "object-storage": int(os.environ.get("AIFT_STORAGE_PORT", "8090")),
+        "aift-os-worker": 0,
     }
 
 
@@ -56,7 +58,9 @@ def start_unit(name: str, port: int, extra: list[str]) -> subprocess.Popen | Non
     runtime_dir.mkdir(parents=True, exist_ok=True)
     if health(name, port):
         return None
-    cmd = UNIT_COMMANDS[name] + extra + ["--port", str(port)]
+    cmd = UNIT_COMMANDS[name] + extra
+    if port:
+        cmd += ["--port", str(port)]
     if name == "cortex-serve":
         cmd += ["--root", os.environ.get("AIFT_SERVE_ROOT", "/tmp/aift-store"),
                 "--expected-commit", os.environ.get("AIFT_CORTEX_COMMIT", "0" * 40),
@@ -97,10 +101,18 @@ def stop_unit(name: str) -> None:
 def status(profile: str) -> dict:
     config = load_profiles()["profiles"][profile]
     result = {}
-    for unit in config.get("auto_start", []):
+    auto_start = set(config.get("auto_start", []))
+    for unit in config.get("modules", []):
         port = unit_ports(unit).get(unit, 0)
-        result[unit] = {"port": port, "healthy": health(unit, port) if port else False,
-                        "implemented": unit in UNIT_COMMANDS}
+        if unit in UNIT_COMMANDS:
+            result[unit] = {
+                "port": port,
+                "healthy": health(unit, port) if port else False,
+                "implemented": True,
+                "auto_start": unit in auto_start,
+            }
+        else:
+            result[unit] = {"implemented": False, "auto_start": unit in auto_start}
     return {"profile": profile, "units": result,
             "declared_but_not_implemented": sorted(set(config.get("modules", [])) - set(UNIT_COMMANDS))}
 

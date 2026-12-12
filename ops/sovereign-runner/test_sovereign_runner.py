@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""Tests for the trusted main-only release broker and ephemeral worker.
+
+These are local, deterministic tests: a real temporary git bare repo, real
+bundle directories and a real publish command.  They exercise rejection paths
+and the success path; they do not replace production commissioning or browser
+acceptance.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+BROKER = HERE / "main-release-broker.py"
+WORKER = HERE / "worker.py"
+DIGEST = HERE / "cortex-bundle-digest.sh"
+
+
+def run(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True, **kwargs)
+
+
+class BrokerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="aift-broker-test-"))
+        self.store = self.tmp / "store"
+        self.store.mkdir()
+        self.out = self.tmp / "receipt.json"
+        self.marker = self.tmp / "published"
+        self.bad_marker = self.tmp / "bad-published"
+
+        # A real bare repository with a main branch and one commit.
+        self.work = self.tmp / "work"
+        self.work.mkdir()
+        self._git("init", "-q", "-b", "main", self.work)
+        (self.work / "hello.txt").write_text("hello\n", encoding="utf-8")
+        self._git("add", "hello.txt", cwd=self.work)
+        self._git("-c", "user.name=Test", "-c", "user.email=test@example.com",
+                  "commit", "-q", "-m", "initial", cwd=self.work)
+        self.bare = self.tmp / "remote.git"
+        self._git("init", "-q", "--bare", self.bare)
+        self._git("remote", "add", "origin", str(self.bare), cwd=self.work)
+        self._git("push", "-q", "origin", "main", cwd=self.work)
+        self.commit = self._git("rev-parse", "HEAD", cwd=self.work).stdout.strip()
+
+        # A bundle with one regular file.
+        self.bundle = self.store / f"{self.commit}-1-1"
+        (self.bundle / "dist").mkdir(parents=True)
+        (self.bundle / "dist" / "index.html").write_text("<p>ok</p>\n", encoding="utf-8")
+        (self.bundle / "commit.txt").write_text(self.commit + "\n", encoding="utf-8")
+        self.digest = run(["bash", str(DIGEST), str(self.bundle)]).stdout.strip()
+        self.assertRegex(self.digest, r"^[0-9a-f]{64}$")
+
+        self.publish = (
+            f"python3 -c 'import sys, pathlib; pathlib.Path(sys.argv[1]).write_text(\"ok\")' "
+            f"'{self.marker}'"
+        )
+        self.bad_publish = "exit 7"
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _git(self, *args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
+        return run(["git", *args], cwd=cwd, check=False)
+
+    def _request(self, **overrides) -> dict:
+        request = {
+            "repository": "AIFreedomTrustFederation/c-848263",
+            "ref": "refs/heads/main",
+            "sha": self.commit,
+            "bundle_id": f"{self.commit}-1-1",
+            "bundle_sha256": self.digest,
+        }
+        request.update(overrides)
+        return request
+
+    def _write_request(self, request: dict) -> Path:
+        path = self.tmp / "request.json"
+        path.write_text(json.dumps(request), encoding="utf-8")
+        return path
+
+    def _run(self, request_path: Path, publish: str | None = None, **extra) -> subprocess.CompletedProcess:
+        return run([
+            sys.executable, str(BROKER),
+            "--request", str(request_path),
+            "--store", str(self.store),
+            "--digest-script", str(DIGEST),
+            "--publish-command", publish or self.publish,
+            "--repo-url", str(self.bare),
+            "--out", str(self.out),
+            *extra,
+        ])
+
+    def test_valid_main_release_publishes_and_receipts(self) -> None:
+        request_path = self._write_request(self._request())
+        result = self._run(request_path)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        receipt = json.loads(self.out.read_text())
+        self.assertEqual(receipt["schema"], "aift.main-release-receipt.v1")
+        self.assertEqual(receipt["commit"], self.commit)
+        self.assertEqual(receipt["main_tip"], self.commit)
+        self.assertEqual(receipt["bundle_sha256"], self.digest)
+        self.assertTrue(self.marker.is_file())
+        # The immutable store entry must still be the original.
+        self.assertEqual(run(["bash", str(DIGEST), str(self.bundle)]).stdout.strip(), self.digest)
+
+    def test_feature_branch_is_rejected_before_publish(self) -> None:
+        request_path = self._write_request(self._request(ref="refs/heads/feature"))
+        result = self._run(request_path)
+        self.assertEqual(result.returncode, 4)
+        self.assertIn("refs/heads/main", result.stdout)
+        self.assertFalse(self.out.exists())
+        self.assertFalse(self.marker.exists())
+
+    def test_stale_commit_is_rejected(self) -> None:
+        # Move main forward without changing the request.
+        (self.work / "next.txt").write_text("next\n", encoding="utf-8")
+        self._git("add", "next.txt", cwd=self.work)
+        self._git("-c", "user.name=Test", "-c", "user.email=test@example.com",
+                  "commit", "-q", "-m", "next", cwd=self.work)
+        self._git("push", "-q", "origin", "main", cwd=self.work)
+        request_path = self._write_request(self._request())
+        result = self._run(request_path)
+        self.assertEqual(result.returncode, 4)
+        self.assertIn("not the current main tip", result.stdout)
+        self.assertFalse(self.out.exists())
+        self.assertFalse(self.marker.exists())
+
+    def test_digest_mismatch_is_rejected_before_publish(self) -> None:
+        request_path = self._write_request(self._request(bundle_sha256="0" * 64))
+        result = self._run(request_path)
+        self.assertEqual(result.returncode, 4)
+        self.assertIn("bundle digest", result.stdout)
+        self.assertFalse(self.out.exists())
+        self.assertFalse(self.marker.exists())
+
+    def test_tampered_bundle_is_rejected_before_publish(self) -> None:
+        (self.bundle / "dist" / "index.html").write_text("<p>tampered</p>\n", encoding="utf-8")
+        request_path = self._write_request(self._request())
+        result = self._run(request_path)
+        self.assertEqual(result.returncode, 4)
+        self.assertIn("bundle digest", result.stdout)
+        self.assertFalse(self.out.exists())
+        self.assertFalse(self.marker.exists())
+
+    def test_failed_publish_leaves_no_receipt(self) -> None:
+        request_path = self._write_request(self._request())
+        result = self._run(request_path, publish=self.bad_publish)
+        self.assertEqual(result.returncode, 4)
+        self.assertIn("publish command failed", result.stdout)
+        self.assertFalse(self.out.exists())
+        self.assertFalse(self.bad_marker.exists())
+
+    def test_webhook_accepts_valid_signature(self) -> None:
+        payload = json.dumps(self._request()).encode()
+        secret = "test-webhook-secret"
+        signature = "sha256=" + hmac.new(secret.encode(), payload, hashlib.sha256).hexdigest()
+        result = run([
+            sys.executable, str(BROKER),
+            "--store", str(self.store),
+            "--digest-script", str(DIGEST),
+            "--publish-command", self.publish,
+            "--repo-url", str(self.bare),
+            "--out", str(self.out),
+            "--webhook-secret", secret,
+            "--signature", signature,
+            "--payload", payload.decode(),
+        ])
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertTrue(self.out.exists())
+        self.assertTrue(self.marker.is_file())
+
+    def test_webhook_rejects_bad_signature(self) -> None:
+        payload = json.dumps(self._request()).encode()
+        secret = "test-webhook-secret"
+        signature = "sha256=" + hmac.new(b"wrong", payload, hashlib.sha256).hexdigest()
+        result = run([
+            sys.executable, str(BROKER),
+            "--store", str(self.store),
+            "--digest-script", str(DIGEST),
+            "--publish-command", self.publish,
+            "--repo-url", str(self.bare),
+            "--out", str(self.out),
+            "--webhook-secret", secret,
+            "--signature", signature,
+            "--payload", payload.decode(),
+        ])
+        self.assertEqual(result.returncode, 4)
+        self.assertFalse(self.out.exists())
+        self.assertFalse(self.marker.exists())
+
+
+class WorkerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="aift-worker-test-"))
+        self.workspace_root = self.tmp / "workspaces"
+        self.artifact_out = self.tmp / "artifacts"
+        self.receipt = self.tmp / "receipt.json"
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _run(self, job: dict, isolation: str = "off") -> subprocess.CompletedProcess:
+        job_path = self.tmp / "job.json"
+        job_path.write_text(json.dumps(job), encoding="utf-8")
+        return run([
+            sys.executable, str(WORKER),
+            "--job", str(job_path),
+            "--workspace-root", str(self.workspace_root),
+            "--artifact-out", str(self.artifact_out),
+            "--receipt", str(self.receipt),
+            "--isolation", isolation,
+        ])
+
+    def test_successful_job_copies_artifacts_and_receipt_hides_command(self) -> None:
+        job = {
+            "job_id": "build-1",
+            "command": "printf 'artifact\\n' > out.txt; printf 'TOP-SECRET\\n' > stdout.txt",
+            "artifact_paths": ["out.txt"],
+            "timeout": 10,
+        }
+        result = self._run(job)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        receipt = json.loads(self.receipt.read_text())
+        self.assertEqual(receipt["schema"], "aift.worker-receipt.v1")
+        self.assertEqual(receipt["event"], "SUCCEEDED")
+        self.assertEqual(receipt["exit_code"], 0)
+        self.assertEqual(receipt["artifacts"][0]["path"], "out.txt")
+        self.assertEqual((self.artifact_out / "out.txt").read_text(), "artifact\n")
+        self.assertNotIn("TOP-SECRET", self.receipt.read_text())
+        self.assertTrue((self.tmp / "workspaces" / "build-1.log").is_file())
+        self.assertEqual((self.tmp / "workspaces" / "build-1.log").stat().st_mode & 0o777, 0o600)
+        # The workspace is removed unless kept.
+        self.assertFalse((self.workspace_root / "build-1").exists())
+
+    def test_failed_job_writes_failed_receipt_and_no_success(self) -> None:
+        job = {
+            "job_id": "build-fail",
+            "command": "printf 'x\\n' > out.txt; exit 3",
+            "artifact_paths": ["out.txt"],
+        }
+        result = self._run(job)
+        self.assertEqual(result.returncode, 1)
+        receipt = json.loads(self.receipt.read_text())
+        self.assertEqual(receipt["event"], "FAILED")
+        self.assertEqual(receipt["exit_code"], 3)
+        self.assertFalse(self.receipt.read_text().find("TOP-SECRET") >= 0)
+
+    def test_timeout_is_reported(self) -> None:
+        job = {
+            "job_id": "build-slow",
+            "command": "sleep 5",
+            "timeout": 1,
+            "artifact_paths": ["out.txt"],
+        }
+        result = self._run(job)
+        self.assertEqual(result.returncode, 1)
+        receipt = json.loads(self.receipt.read_text())
+        self.assertEqual(receipt["event"], "TIMEOUT")
+
+    def test_invalid_job_id_and_command_are_rejected(self) -> None:
+        for job in ({"job_id": "../evil", "command": "true"},
+                    {"job_id": "ok", "command": ""}):
+            result = self._run(job)
+            self.assertEqual(result.returncode, 4)
+            self.assertFalse(self.receipt.exists())
+
+    def test_symlink_artifact_is_rejected(self) -> None:
+        job = {
+            "job_id": "build-link",
+            "command": "printf 'target\\n' > target.txt; ln -s target.txt link.txt",
+            "artifact_paths": ["link.txt"],
+        }
+        result = self._run(job)
+        self.assertEqual(result.returncode, 4)
+        self.assertFalse(self.receipt.exists())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

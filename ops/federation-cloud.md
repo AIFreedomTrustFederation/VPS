@@ -171,3 +171,46 @@ The previously tested 52-file bundle's root digest is
   including per-node key isolation, private metadata permissions, and native Kubo 0.43.2
   read-through; plus browser acceptance). Hosted, independently accepted, physically verified
   and production deployed are not claimed.
+
+## 8. Ephemeral worker and trusted main-only release broker (2026-12-12)
+
+The VPS repo now implements the privileged execution side that c-848263 PR #33
+cannot use safely on a persistent release runner:
+
+- `ops/sovereign-runner/worker.py` — ephemeral build worker. Each job gets a
+  fresh 0700 workspace, rlimits (CPU/memory/pids), optional `systemd-run`
+  (`MemoryMax`, `CPUQuota`, `TasksMax`, `PrivateNetwork`, `ProtectSystem=strict`,
+  `PrivateTmp`, `ReadWritePaths`) and `unshare -n`; it drops broker secrets,
+  writes a 0600 log, copies only regular-file artifacts, and writes a receipt
+  with hashes/sizes but never the command line, environment or log contents.
+  `isolation=on` fails closed without systemd-run/unshare; `auto` uses them when
+  available; `off` is explicit local-fixture mode only.
+- `ops/sovereign-runner/main-release-broker.py` — trusted main-only executor.
+  It requires `refs/heads/main`, compares the commit with the remote main tip,
+  validates the bundle id and SHA-256 with the pinned
+  `cortex-bundle-digest.sh`, rejects symlinked/tampered/over-size bundles,
+  stages a fresh private copy, re-digests it, runs the trusted publish command
+  with a scrubbed environment, and writes a receipt. A failed publish, feature
+  branch, stale commit, digest mismatch or tampered bundle leaves no receipt.
+  GitHub-style HMAC webhook verification is included; secrets never appear in
+  the receipt or logs.
+- `ops/sovereign-runner/cortex-bundle-digest.sh` — vendored pinned digest script
+  from c-848263 PR #33.
+- `ops/profiles.py` / `ops/profiles.json` — `aift-os-worker` is now an implemented
+  ephemeral unit in the `compute` profile, not auto-started; `status` shows it
+  as implemented/not auto-started. `profiles.py` no longer passes `--port` to
+  unitless units.
+
+Local evidence: `python3 -m unittest ops.sovereign-runner.test_sovereign_runner` —
+13/13 pass, covering valid main publish, feature branch, stale commit, digest
+mismatch, tampered bundle, failed publish, webhook valid/invalid signature, and
+worker success/failure/timeout/invalid job/symlink artifact. The c-848263 PR #33
+local suite remains 9/9; its installer still skips `aift-cortex-release` because
+release isolation remains an open blocker until the broker is proven on the VPS.
+
+The broker is not a substitute for branch protection, review, environment
+protection or production acceptance. It also does not commission the VPS: the
+host blocker in section 7 still stands (no resolvable `vps.aifreedomtrust.com`,
+no recorded SSH user/IP, local terminal backend). Real isolation, worker
+enrollment, host restart, interrupted build and production acceptance require
+authorized VPS access; no paid service is activated.
