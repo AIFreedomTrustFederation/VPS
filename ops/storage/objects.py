@@ -23,6 +23,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -56,17 +57,17 @@ def sha256_bytes(data: bytes) -> str:
 
 def atomic_write(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + f".tmp{os.getpid()}")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
-        os.chmod(tmp, 0o600)
         with os.fdopen(fd, "wb") as stream:
             fd = -1
+            os.fchmod(stream.fileno(), 0o600)
             stream.write(data)
+        os.replace(tmp, path)
     finally:
         if fd != -1:
             os.close(fd)
-    os.replace(tmp, path)
+        Path(tmp).unlink(missing_ok=True)
 
 
 def b64e(data: bytes) -> str:
