@@ -71,6 +71,17 @@
           "run": "python3 -B -m unittest discover -s tests -p 'test_vps_qa_dual_controls.py' -v"
         },
         {
+          "name": "Install isolated object-storage test dependencies",
+          "run": "sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-cryptography python3-nacl"
+        },
+        {
+          "name": "Verify real loopback object storage and private metadata",
+          "env": {
+            "PYTHONDONTWRITEBYTECODE": "1"
+          },
+          "run": "/usr/bin/python3 -B ops/storage/test_objects.py -v"
+        },
+        {
           "name": "Verify checkout and execution SHA",
           "run": "set -euo pipefail\ntest -n \"${GITHUB_SHA:-}\"\nactual=\"$(git rev-parse HEAD)\"\ntest \"$actual\" = \"$GITHUB_SHA\"\nstatus=\"$(git status --porcelain --untracked-files=normal)\"\ntest -z \"$status\""
         }
