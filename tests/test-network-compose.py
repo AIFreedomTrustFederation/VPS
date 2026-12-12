@@ -14,7 +14,7 @@ class NetworkComposeTests(unittest.TestCase):
         self.assertTrue(self.doc["networks"]["private"]["internal"])
         self.assertEqual(set(self.doc["services"]), {"node-a", "node-b"})
         for service in self.doc["services"].values():
-            self.assertTrue(service["image"].startswith("ipfs/kubo@${AIFT_KUBO_IMAGE_DIGEST:?"))
+            self.assertEqual(service["image"], "ipfs/kubo@${AIFT_KUBO_IMAGE_DIGEST:-sha256:31b965f24ee47e3cb3832a5e3973f5102dd643932a9621a8c2fd7dbe5a0a799b}")
             self.assertEqual(service["networks"], ["private"])
             self.assertNotIn("ports", service)
             self.assertNotIn("network_mode", service)
