@@ -107,7 +107,8 @@ function routeFiles(dir) {
 test('proxy gates all /api routes and dangerous routes are opt-in with minimal env', () => {
   const proxy = readFileSync(join(dashboard, 'proxy.ts'), 'utf8');
   assert.match(proxy, /export function proxy\(/);
-  assert.match(proxy, /matcher:\s*\['\/api\/:path\*'\]/);
+  assert.match(proxy, /matcher:\s*\['\/:path\*'\]/);
+  assert.match(proxy, /cloudPreviewRouteAllowed\(request\.method, pathname\)/);
   assert.match(proxy, /authorizeApiRequest\(/);
 
   const dangerous = [
