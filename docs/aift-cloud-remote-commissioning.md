@@ -86,3 +86,14 @@ operator origin; the shared token remains a single-operator credential.
 Browser logout clears the cookie, not a server-side per-session revocation.
 This test does not establish public DNS, a public certificate, actual remote
 host isolation, signed APK acceptance or multi-tenant identity.
+
+## Android release boundary
+
+PR builds produce a debug APK and checksum as an Actions artifact, with Android
+package identity and cryptographic signature verification. A debug signature is
+not a permanent Federation signing identity. Automatic publication of the
+moving latest debug release is removed. Explicit main-only manual dispatch can
+create a uniquely tagged debug draft; it cannot replace the existing latest
+release. A production release requires independently verified permanent signing
+key custody, a protected signing workflow, update/rollback compatibility,
+artifact provenance and physical-device acceptance.
