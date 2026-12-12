@@ -14,7 +14,7 @@ jobs:
   isolated-deploy:
     if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 60
     env:
       AIFT_ACCEPTANCE: '1'
       WORK_DIR: /tmp/aift-disposable-deploy-${{ github.run_id }}-${{ github.run_attempt }}
@@ -44,11 +44,11 @@ jobs:
       - name: Execute actual pinned SSH and Docker deployment scenarios
         run: |
           set -euo pipefail
-          scripts/acceptance/dashboard-deploy-acceptance.sh hostkey first forward rollback historical
+          scripts/acceptance/dashboard-deploy-acceptance.sh hostkey first forward rollback historical unhealthy concurrency interrupt
           python3 - "$WORK_DIR/results.tsv" <<'PY'
           import pathlib, sys
           rows = [line.split("\t") for line in pathlib.Path(sys.argv[1]).read_text().splitlines()]
-          expected = {"hostkey": 5, "first": 9, "forward": 6, "rollback": 5, "historical": 3}
+          expected = {"hostkey": 5, "first": 9, "forward": 6, "rollback": 5, "historical": 3, "unhealthy": 7, "concurrency": 5, "interrupt": 14}
           for name, count in expected.items():
               assert sum(r[0] == name and r[1] == "PASS" for r in rows) == count, name
           assert len(rows) == sum(expected.values()) and all(r[1] == "PASS" for r in rows)
