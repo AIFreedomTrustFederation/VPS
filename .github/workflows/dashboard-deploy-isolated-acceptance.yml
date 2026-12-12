@@ -17,7 +17,7 @@ jobs:
     timeout-minutes: 25
     env:
       AIFT_ACCEPTANCE: '1'
-      WORK_DIR: ${{ runner.temp }}/aift-disposable-deploy
+      WORK_DIR: /tmp/aift-disposable-deploy-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -25,6 +25,7 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Verify disposable host and exact source
+        id: preflight
         env:
           EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           RUNNER_KIND: ${{ runner.environment }}
@@ -60,7 +61,7 @@ jobs:
             cat "$WORK_DIR/results.tsv"
           fi
       - name: Remove disposable containers
-        if: always()
+        if: always() && steps.preflight.outcome == 'success'
         run: |
           if test -d "$WORK_DIR"; then
             scripts/acceptance/dashboard-deploy-acceptance.sh cleanup
