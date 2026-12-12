@@ -19,7 +19,7 @@ concurrency:
 jobs:
   release-apk:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: Require explicit main-only debug draft authorization
         env:
@@ -53,7 +53,7 @@ jobs:
 
       - name: Build debug APK
         working-directory: android/aift-cloud-runtime
-        run: gradle assembleDebug
+        run: bash ../../scripts/aift-gradle-build-retry.sh
 
       - name: Prepare release APK
         run: |

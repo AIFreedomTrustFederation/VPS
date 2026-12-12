@@ -97,3 +97,7 @@ create a uniquely tagged debug draft; it cannot replace the existing latest
 release. A production release requires independently verified permanent signing
 key custody, a protected signing workflow, update/rollback compatibility,
 artifact provenance and physical-device acceptance.
+
+## V78.1 dependency-fetch recovery
+
+The original Android job failed during Maven Central classpath resolution with HTTP 429, before Java compilation. The shared Gradle wrapper limits workers to two and retries at most twice, with 30/60-second backoff, only on the observed classpath rate-limit signature. Other HTTP status codes and ordinary build failures stop immediately. Existing Gradle caching and trusted repository configuration remain unchanged. Regression tests use isolated command fixtures; a real successful APK build and signature check are still required. The checksum file is portable relative to the APK directory.

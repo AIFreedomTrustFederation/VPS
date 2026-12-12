@@ -6,12 +6,16 @@ on:
     paths:
       - 'android/aift-cloud-runtime/**'
       - 'scripts/aift-android-runtime-bootstrap.sh'
+      - 'scripts/aift-gradle-build-retry.sh'
+      - 'tests/test-gradle-build-retry.sh'
       - '.github/workflows/aift-android-runtime-apk.yml'
   push:
     branches: [main]
     paths:
       - 'android/aift-cloud-runtime/**'
       - 'scripts/aift-android-runtime-bootstrap.sh'
+      - 'scripts/aift-gradle-build-retry.sh'
+      - 'tests/test-gradle-build-retry.sh'
       - '.github/workflows/aift-android-runtime-apk.yml'
 
 permissions:
@@ -24,7 +28,7 @@ concurrency:
 jobs:
   build-apk:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -50,9 +54,11 @@ jobs:
         with:
           gradle-version: '8.10.2'
 
+      - name: Verify bounded rate-limit retry policy
+        run: bash tests/test-gradle-build-retry.sh
       - name: Build debug APK
         working-directory: android/aift-cloud-runtime
-        run: gradle assembleDebug
+        run: bash ../../scripts/aift-gradle-build-retry.sh
 
       - name: Verify debug APK identity and signature
         run: |
@@ -63,7 +69,7 @@ jobs:
           test -x "$tools/apksigner"
           "$tools/apksigner" verify --verbose --print-certs "$apk"
           "$tools/aapt" dump badging "$apk" | grep -F "package: name='org.aift.cloud'"
-          sha256sum "$apk" | tee "$apk.sha256"
+          (cd "$(dirname "$apk")" && sha256sum app-debug.apk | tee app-debug.apk.sha256)
       - name: Upload debug APK
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
