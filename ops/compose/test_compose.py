@@ -17,9 +17,9 @@ class ComposeModuleTest(unittest.TestCase):
         env = os.environ.copy()
         env.update({
             "AIFT_PEER_TOKEN": "test-peer-token",
-            "AIFT_CORTEX_COMMIT": "72f3f92ad3aa05afae06e1c7c4a1cb4b5134d1ae",
-            "AIFT_CORTEX_DIGEST": "36aa14fc5521146504223ee96f161d82f8d35bd81a4d3a42e67763117e8a7d0a",
-            "AIFT_KUBO_IMAGE": "ipfs/kubo:0.43.2",
+            "AIFT_CORTEX_COMMIT": "6283f63b7f322fda137786e2b60f4f8116fe53fc",
+            "AIFT_CORTEX_DIGEST": "422fae372e29e1a7caf094666c4df78b09829ce5e0e01f454a6f4519c9186eca",
+            "AIFT_KUBO_IMAGE": "ipfs/kubo@sha256:31b965f24ee47e3cb3832a5e3973f5102dd643932a9621a8c2fd7dbe5a0a799b",
         })
         configured = subprocess.run(
             ["docker", "compose", "-f", str(out), "config", "--quiet"],

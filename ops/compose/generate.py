@@ -60,7 +60,7 @@ def build() -> dict:
             "kubo": service(
                 "kubo",
                 ["daemon", "--offline"],
-                image="${AIFT_KUBO_IMAGE:-ipfs/kubo:0.43.2}",
+                image="${AIFT_KUBO_IMAGE:-ipfs/kubo@sha256:31b965f24ee47e3cb3832a5e3973f5102dd643932a9621a8c2fd7dbe5a0a799b}",
                 volumes=["kubo-data:/data/ipfs"],
                 profiles=["storage", "production"],
                 healthcheck=["CMD", "ipfs", "id"],
