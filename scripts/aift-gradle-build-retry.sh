@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Retry only a demonstrated Maven Central rate limit during Gradle classpath resolution.
+# Retry only a demonstrated Maven Central or its Google mirror rate limit during Gradle classpath resolution.
 set -Eeuo pipefail
 log="$(mktemp)"
 trap 'rm -f "$log"' EXIT
@@ -14,7 +14,7 @@ for attempt in 1 2 3; do
   if [ "$rc" -eq 0 ]; then exit 0; fi
   if [ "$attempt" -eq 3 ] ||
      ! grep -Fq "Could not resolve all artifacts for configuration ':classpath'." "$log" ||
-     ! grep -Eq "https://repo\.maven\.apache\.org/.*Received status code 429 from server:" "$log" ||
+     ! grep -Eq "https://(repo\.maven\.apache\.org|maven-central\.storage-download\.googleapis\.com)/.*Received status code 429 from server:" "$log" ||
      grep -E 'Received status code [0-9]+' "$log" | grep -Ev 'Received status code 429 from server:' >/dev/null; then
     exit "$rc"
   fi

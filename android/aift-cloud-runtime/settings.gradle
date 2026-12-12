@@ -1,8 +1,12 @@
 pluginManagement {
     repositories {
         google()
-        mavenCentral()
-        gradlePluginPortal()
+        // CI uses Google's documented HTTPS Maven Central mirror to reduce shared-egress load.
+        if (System.getenv('CI') == 'true') {
+            maven { url = uri('https://maven-central.storage-download.googleapis.com/maven2/') }
+        } else {
+            mavenCentral()
+        }
     }
 }
 
@@ -10,7 +14,12 @@ dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
         google()
-        mavenCentral()
+        // CI uses Google's documented HTTPS Maven Central mirror to reduce shared-egress load.
+        if (System.getenv('CI') == 'true') {
+            maven { url = uri('https://maven-central.storage-download.googleapis.com/maven2/') }
+        } else {
+            mavenCentral()
+        }
     }
 }
 
