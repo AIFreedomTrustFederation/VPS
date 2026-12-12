@@ -27,7 +27,7 @@ def main():
         cfg=tmp/'nginx.conf'
         cfg.write_text(f'worker_processes 1; pid {tmp}/nginx.pid; error_log {tmp}/error.log; events {{ worker_connections 64; }} http {{ access_log off; client_body_temp_path {tmp}/body; proxy_temp_path {tmp}/proxy; server {{ listen 127.0.0.1:{gateway} ssl; server_name localhost; ssl_certificate {tmp}/cert.pem; ssl_certificate_key {tmp}/key.pem; include {tmp}/preview.conf; }} }}')
         subprocess.run([nginx,'-t','-c',str(cfg),'-p',str(tmp)],check=True)
-        env=dict(os.environ, NODE_ENV='production', AIFT_CLOUD_OPERATOR_PREVIEW='true', AIFT_DASHBOARD_TOKEN=TOKEN, AIFT_ENABLE_LOCAL_EXEC_ROUTES='', NEXT_TELEMETRY_DISABLED='1')
+        env=dict(os.environ, NODE_ENV='production', AIFT_CLOUD_OPERATOR_PREVIEW='true', AIFT_DASHBOARD_TOKEN=TOKEN, AIFT_CLOUD_SESSION_DB=str(tmp/'sessions'/'sessions.sqlite'), AIFT_ENABLE_LOCAL_EXEC_ROUTES='', NEXT_TELEMETRY_DISABLED='1')
         server=None; proxy=None
         with (tmp/'next.log').open('w') as log:
             try:
@@ -73,11 +73,11 @@ def main():
                 assert code==200
                 cookie=h['set-cookie']; lower=cookie.lower()
                 assert all(x in lower for x in ['httponly','secure','samesite=strict'])
-                assert TOKEN not in cookie
+                assert TOKEN not in cookie and cookie.startswith('__Host-aift_cloud_session=')
                 session=cookie.split(';',1)[0]
                 code,_,body=request('GET','/cloud',True,headers={'Cookie':session})
                 assert code==200 and b'Authenticated remote operator preview' in body and TOKEN.encode() not in body
-                assert request('GET','/cloud',True,headers={'Cookie':'aift_dashboard_session=forged'})[0] in (307,308)
+                assert request('GET','/cloud',True,headers={'Cookie':'__Host-aift_cloud_session=forged'})[0] in (307,308)
                 print('PASS real sign-in, secure cookie, authenticated rendering and forged session rejection')
                 for method,path in [('GET','/api/health'),('GET','/api/local-action-logs'),('GET','/api/webai/conversations'),('POST','/api/workspaces/run-build'),('POST','/api/nodes/heartbeat'),('GET','/shell'),('GET','/sw.js')]:
                     assert request(method,path,True,headers={'Cookie':session})[0]==404,(method,path)
@@ -103,11 +103,28 @@ def main():
                     res.read(65536)
                 finally: conn.close()
                 print('PASS actual origin denies seven local-mode routes despite valid credentials')
+                # Restart the real application process; the private SQLite store is retained.
+                stop(server)
+                server=subprocess.Popen(['node','node_modules/next/dist/bin/next','start','--hostname','127.0.0.1','--port',str(upstream)],cwd=APP,env=env,stdout=log,stderr=subprocess.STDOUT)
+                for _ in range(60):
+                    if server.poll() is not None: raise AssertionError('Next.js exited during restart')
+                    try:
+                        if request('GET','/api/cloud-status')[0]==200: break
+                    except (OSError,http.client.HTTPException): pass
+                    time.sleep(.5)
+                else: raise AssertionError('restart readiness failed')
+                assert request('GET','/cloud',True,headers={'Cookie':session})[0]==200
+                code,h,_=request('POST','/api/session',True,payload,base)
+                assert code==200
+                other=h['set-cookie'].split(';',1)[0]
+                assert other!=session
                 assert request('DELETE','/api/session',True,headers={'Cookie':session,'Origin':'https://evil.invalid'})[0]==403
                 code,h,_=request('DELETE','/api/session',True,headers={'Cookie':session,'Origin':ORIGIN})
                 assert code==200 and 'max-age=0' in h['set-cookie'].lower()
                 assert request('GET','/cloud',True)[0] in (307,308)
-                print('PASS logout clears browser cookie; no server-side individual revocation claim')
+                assert request('GET','/cloud',True,headers={'Cookie':session})[0] in (307,308)
+                assert request('GET','/cloud',True,headers={'Cookie':other})[0]==200
+                print('PASS durable session restart, logout replay denial and independent session isolation')
                 print('Actual Next.js + nginx HTTPS operator acceptance passed')
             finally:
                 stop(proxy); stop(server)

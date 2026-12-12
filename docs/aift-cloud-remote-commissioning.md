@@ -116,3 +116,28 @@ credentials or real host firewall acceptance. The existing runtime acceptance
 now exercises direct-origin denials with synthetic valid credentials. It does
 not prove physical isolation, per-session revocation, multi-tenant IAM or
 production availability.
+
+
+## Persistent preview sessions (V82)
+
+The private preview now exchanges the existing operator credential for a random
+host-only Secure/HttpOnly/SameSite=Strict cookie. SQLite stores only a keyed
+digest and expiry, in a private directory under the existing secrets volume.
+Login rotates the presented preview session; logout deletes its row before
+clearing the cookie. Replays fail, other sessions remain independent, expiry is
+server-enforced, and operator token rotation invalidates old cookies. Store
+errors fail closed. The 256-session bound and expired-row cleanup prevent
+unbounded creation. The old local-mode session cookie is not a cloud credential.
+The operator must maintain the private directory and volume; do not restore a
+session database from backup (revoke all by discarding the store and rotating
+the operator credential before restoration). No live credential was provisioned.
+
+This is durable session management for the existing single-operator preview,
+not Federation account authentication. The current canonical website account
+provider at 75f11bc4fcdd77ef8df42542b253eb190028fd70 issues audience aift-mcp and
+booksmith:read/write/export scopes only. Do not accept those tokens for cloud
+access. The next cross-repository contract must provide a separately scoped
+cloud audience, verified stable account subject, short-lived grant exchange,
+revocation/deletion checks, explicit role membership and tenant isolation.
+Reuse the Federation account authority; do not copy its passwords or issue
+competing accounts. No workloads or multi-user production authorization.

@@ -1,6 +1,6 @@
 import { cookies } from 'next/headers';
 import { redirect } from 'next/navigation';
-import { SESSION_COOKIE, validSessionValue } from '@/lib/api-auth-policy';
+import { CLOUD_SESSION_COOKIE, validCloudSession } from '@/lib/cloud-session-store';
 import { cloudStatus } from '@/lib/cloud-status';
 
 export const dynamic = 'force-dynamic';
@@ -11,7 +11,7 @@ export default async function CloudPage() {
   }
   const jar = await cookies();
   const token = process.env.AIFT_DASHBOARD_TOKEN || '';
-  if (!validSessionValue(jar.get(SESSION_COOKIE)?.value || '', token)) {
+  if (!validCloudSession(process.env.AIFT_CLOUD_SESSION_DB || '', token, jar.get(CLOUD_SESSION_COOKIE)?.value || '')) {
     redirect('/login?next=/cloud');
   }
   return <main className="page">

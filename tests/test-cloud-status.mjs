@@ -1,7 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, chmodSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { issueCloudSession, validCloudSession, revokeCloudSession, CLOUD_SESSION_MAX_AGE_SECONDS } from '../apps/aift-dashboard/lib/cloud-session-store.ts';
 import { cloudStatus, cloudPreviewRouteAllowed } from '../apps/aift-dashboard/lib/cloud-status.ts';
-const good = { AIFT_CLOUD_OPERATOR_PREVIEW:'true', AIFT_DASHBOARD_TOKEN:'synthetic-fixture' };
+const good = { AIFT_CLOUD_OPERATOR_PREVIEW:'true', AIFT_DASHBOARD_TOKEN:'synthetic-fixture', AIFT_CLOUD_SESSION_DB:'/private/sessions.sqlite' };
 test('default disabled; exact opt-in only', () => {
   for (const flag of [undefined,'','True',' true','1','true\n']) {
     assert.equal(cloudStatus({...good,AIFT_CLOUD_OPERATOR_PREVIEW:flag}).status,503);
@@ -31,4 +35,40 @@ test('operator preview origin only serves explicit safe routes and session metho
       assert.equal(cloudPreviewRouteAllowed(method,path),false,method+' '+path);
     }
   }
+});
+
+test('durable cloud session rotation, expiry, individual revocation and fail-closed storage', () => {
+  const root = mkdtempSync(join(tmpdir(), 'aift-preview-'));
+  const db = join(root,'private','sessions.sqlite');
+  const key = 'test-only-preview-credential';
+  const now = 1800000000;
+  try {
+    const first = issueCloudSession(db,key,'',now);
+    const second = issueCloudSession(db,key,'',now);
+    assert.notEqual(first,second);
+    assert.equal(validCloudSession(db,key,first,now),true);
+    assert.equal(validCloudSession(db,key,second,now),true);
+    assert.equal(validCloudSession(db,'rotated',first,now),false);
+    assert.equal(validCloudSession(db,key,first,now+CLOUD_SESSION_MAX_AGE_SECONDS),false);
+    assert.equal(validCloudSession(db,key,'f'.repeat(64),now),false);
+    const third = issueCloudSession(db,key,first,now);
+    assert.equal(validCloudSession(db,key,first,now),false);
+    assert.equal(validCloudSession(db,key,third,now),true);
+    revokeCloudSession(db,key,second);
+    assert.equal(validCloudSession(db,key,second,now),false);
+    assert.equal(validCloudSession(db,key,third,now),true);
+    revokeCloudSession(db,key,second); // idempotent
+    const raw = readFileSync(db);
+    for (const secret of [first,second,third,key]) assert.equal(raw.includes(secret),false);
+    chmodSync(db,0o644);
+    assert.equal(validCloudSession(db,key,third,now),false);
+    assert.throws(() => issueCloudSession(db,key,'',now));
+    assert.throws(() => revokeCloudSession(db,key,third));
+    chmodSync(db,0o600);
+    assert.equal(validCloudSession(db,key,third,now),true);
+    const unsafe = join(root,'unsafe');
+    mkdirSync(unsafe,{mode:0o755});
+    assert.throws(() => issueCloudSession(join(unsafe,'sessions.sqlite'),key,'',now));
+    assert.equal(cloudStatus({...good,AIFT_CLOUD_SESSION_DB:undefined}).status,503);
+  } finally { rmSync(root,{recursive:true,force:true}); }
 });

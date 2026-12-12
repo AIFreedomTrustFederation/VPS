@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { config } from '@/lib/config';
 import { cloudStatus } from '@/lib/cloud-status';
+import { CLOUD_SESSION_COOKIE, CLOUD_SESSION_MAX_AGE_SECONDS, issueCloudSession, revokeCloudSession } from '@/lib/cloud-session-store';
 import { safeEqual, sessionValueForToken, SESSION_COOKIE, SESSION_MAX_AGE_SECONDS } from '@/lib/api-auth-policy';
 
 function isHttps(request: NextRequest) {
@@ -37,15 +38,24 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ ok: false, error: 'That token is not correct.' }, { status: 401 });
   }
 
+  const preview = process.env.AIFT_CLOUD_OPERATOR_PREVIEW === 'true';
+  let value: string;
+  try {
+    value = preview
+      ? issueCloudSession(process.env.AIFT_CLOUD_SESSION_DB || '', config.dashboardToken, request.cookies.get(CLOUD_SESSION_COOKIE)?.value || '')
+      : sessionValueForToken(config.dashboardToken);
+  } catch {
+    return NextResponse.json({ ok: false, error: 'Cloud session unavailable.' }, { status: 503 });
+  }
   const response = NextResponse.json({ ok: true });
   response.cookies.set({
-    name: SESSION_COOKIE,
-    value: sessionValueForToken(config.dashboardToken),
+    name: preview ? CLOUD_SESSION_COOKIE : SESSION_COOKIE,
+    value,
     httpOnly: true,
     sameSite: 'strict',
     secure: isHttps(request),
     path: '/',
-    maxAge: SESSION_MAX_AGE_SECONDS,
+    maxAge: preview ? CLOUD_SESSION_MAX_AGE_SECONDS : SESSION_MAX_AGE_SECONDS,
   });
   return response;
 }
@@ -54,7 +64,15 @@ export async function POST(request: NextRequest) {
 export async function DELETE(request: NextRequest) {
   const denied = cloudSessionGuard(request);
   if (denied) return denied;
+  const preview = process.env.AIFT_CLOUD_OPERATOR_PREVIEW === 'true';
+  if (preview) {
+    try {
+      revokeCloudSession(process.env.AIFT_CLOUD_SESSION_DB || '', config.dashboardToken, request.cookies.get(CLOUD_SESSION_COOKIE)?.value || '');
+    } catch {
+      return NextResponse.json({ ok: false, error: 'Cloud session revocation unavailable.' }, { status: 503 });
+    }
+  }
   const response = NextResponse.json({ ok: true });
-  response.cookies.set({ name: SESSION_COOKIE, value: '', httpOnly: true, sameSite: 'strict', secure: isHttps(request), path: '/', maxAge: 0 });
+  response.cookies.set({ name: preview ? CLOUD_SESSION_COOKIE : SESSION_COOKIE, value: '', httpOnly: true, sameSite: 'strict', secure: isHttps(request), path: '/', maxAge: 0 });
   return response;
 }
