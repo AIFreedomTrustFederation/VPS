@@ -40,7 +40,7 @@ public class AiftCloudActivity extends Activity {
         open = new Button(this); open.setText("Open secure sign-in"); open.setEnabled(false); layout.addView(open);
         retry.setOnClickListener(v -> check());
         open.setOnClickListener(v -> {
-            try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(ORIGIN + "/login"))); }
+            try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(ORIGIN + "/login?next=/cloud"))); }
             catch (android.content.ActivityNotFoundException e) { status.setText("No browser available."); }
         });
         setContentView(layout);

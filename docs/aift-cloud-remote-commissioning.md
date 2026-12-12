@@ -52,3 +52,24 @@ this source increment. Existing deployment workflow may require a provisioned
 host and Docker; native #71 components need their own commissioning. Preserve
 the current route and fallback until verified authorization. Do not confuse
 green PR builds or a status marker with production service availability.
+
+## Restricted operator gateway (V77.1)
+
+`ops/cloud/operator-preview.conf` is an nginx include for a dedicated, separately
+authorized TLS virtual host. It exposes only the minimal status marker publicly,
+requires gateway authentication for login, session and the dedicated cloud page,
+and denies all other API/admin/workload routes. The cloud page also requires a
+valid dashboard session. There are two distinct credentials: a private gateway
+credential and the dashboard operator token. Use a strong password hash (for
+example `htpasswd -B`) in /etc/nginx/aift-cloud.htpasswd, readable only by the
+required gateway account; never commit it. Rate-limit the public marker and
+login at the edge, verify the actual TLS configuration and direct-origin
+isolation, and require operator approval before installing the include or
+switching the live host. The snippet is not a complete TLS virtual host and
+must not be included in an HTTP listener. Existing local health checks remain
+unmodified; detailed health is intentionally inaccessible through this gateway.
+The initial authenticated page does not authorize jobs or imply live capacity.
+The loopback test uses real nginx with an isolated synthetic upstream and
+does not prove production TLS, host access, actual dashboard rendering, or
+multi-tenant identity. Commission only after the exact host and rollback plan
+are independently verified.

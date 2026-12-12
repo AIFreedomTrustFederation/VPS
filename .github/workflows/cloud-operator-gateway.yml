@@ -1,0 +1,21 @@
+name: Cloud operator gateway acceptance
+on:
+  pull_request:
+    paths: ['ops/cloud/**', 'apps/aift-dashboard/app/cloud/**', '.github/workflows/cloud-operator-gateway.yml']
+  push:
+    branches: [main]
+    paths: ['ops/cloud/**', 'apps/aift-dashboard/app/cloud/**', '.github/workflows/cloud-operator-gateway.yml']
+permissions:
+  contents: read
+jobs:
+  gateway-boundary:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install nginx for isolated boundary test
+        run: sudo apt-get update && sudo apt-get install -y nginx
+      - name: Exercise actual reverse proxy
+        run: python3 -B ops/cloud/test_operator_preview.py
