@@ -101,3 +101,18 @@ artifact provenance and physical-device acceptance.
 ## V78.1 dependency-fetch recovery
 
 The original Android job failed during Maven Central classpath resolution with HTTP 429, before Java compilation. The shared Gradle wrapper limits workers to two and retries at most twice, with 30/60-second backoff, only on the observed classpath rate-limit signature. Other HTTP status codes and ordinary build failures stop immediately. Existing Gradle caching and trusted repository configuration remain unchanged. Regression tests use isolated command fixtures; a real successful APK build and signature check are still required. The checksum file is portable relative to the APK directory.
+
+
+## Preview origin defense in depth
+
+When the exact operator-preview flag is enabled, the application proxy also
+denies normal dashboard pages and workload/admin APIs, regardless of dashboard
+bearer or session credentials. Only the preview/login, session exchange,
+minimal marker, static assets and existing loopback deployment health route
+remain admitted. The latter remains denied at nginx. The broader local-mode
+policy is unchanged when preview is disabled. This is a second route boundary,
+not a substitute for the private gateway, loopback binding, strong gateway
+credentials or real host firewall acceptance. The existing runtime acceptance
+now exercises direct-origin denials with synthetic valid credentials. It does
+not prove physical isolation, per-session revocation, multi-tenant IAM or
+production availability.

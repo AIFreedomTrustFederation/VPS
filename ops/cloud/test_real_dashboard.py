@@ -82,6 +82,27 @@ def main():
                 for method,path in [('GET','/api/health'),('GET','/api/local-action-logs'),('GET','/api/webai/conversations'),('POST','/api/workspaces/run-build'),('POST','/api/nodes/heartbeat'),('GET','/shell'),('GET','/sw.js')]:
                     assert request(method,path,True,headers={'Cookie':session})[0]==404,(method,path)
                 print('PASS private administration and workload paths denied even with session')
+                # Exercise the actual application origin, not the nginx allowlist.
+                # A valid dashboard token/session must not restore local-mode APIs.
+                for method,path in [('GET','/'),('GET','/apps'),('GET','/shell'),
+                                    ('GET','/api/local-action-logs'),('GET','/api/webai/conversations'),
+                                    ('POST','/api/workspaces/run-build'),('POST','/api/nodes/heartbeat')]:
+                    conn=http.client.HTTPConnection('127.0.0.1',upstream,timeout=5)
+                    try:
+                        conn.request(method,path,headers={'Authorization':'Bearer '+TOKEN,'Cookie':session})
+                        res=conn.getresponse()
+                        assert res.status==404,(method,path,res.status)
+                        assert res.getheader('Cache-Control')=='no-store'
+                        res.read(65536)
+                    finally: conn.close()
+                conn=http.client.HTTPConnection('127.0.0.1',upstream,timeout=5)
+                try:
+                    conn.request('GET','/api/cloud-status')
+                    res=conn.getresponse()
+                    assert res.status==200
+                    res.read(65536)
+                finally: conn.close()
+                print('PASS actual origin denies seven local-mode routes despite valid credentials')
                 assert request('DELETE','/api/session',True,headers={'Cookie':session,'Origin':'https://evil.invalid'})[0]==403
                 code,h,_=request('DELETE','/api/session',True,headers={'Cookie':session,'Origin':ORIGIN})
                 assert code==200 and 'max-age=0' in h['set-cookie'].lower()
