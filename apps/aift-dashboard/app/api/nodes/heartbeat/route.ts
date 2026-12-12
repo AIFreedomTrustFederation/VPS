@@ -1,7 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { safeEqual } from '@/lib/api-auth-policy';
 
 function getBearerToken(request: NextRequest) {
-  return (request.headers.get('authorization') || '').replace(/^Bearer\s+/i, '').trim();
+  const match = /^Bearer[ \t]+([^\s,]+)$/i.exec((request.headers.get('authorization') || '').trim());
+  return match?.[1] ?? '';
 }
 
 export async function POST(request: NextRequest) {
@@ -12,7 +14,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ ok: false, error: 'AIFT_NODE_TOKEN is not configured.' }, { status: 503 });
   }
 
-  if (token !== expected) {
+  if (!token || !safeEqual(token, expected)) {
     return NextResponse.json({ ok: false, error: 'Unauthorized node heartbeat.' }, { status: 401 });
   }
 

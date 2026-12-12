@@ -1,0 +1,65 @@
+# AIFT Termux LOOPBACK mode: dynamic config (domains.conf), TAB indented.
+# Same account/webhook shape as ops/mail/mox/domains.conf.template, so the relay
+# path being tested is the production path. Placeholders filled at start:
+#   {{WEBHOOK_TOKEN}}   secrets/mox-webhook-token   (Mox -> relay)
+#   {{INCOMING_TOKEN}}  secrets/mox-incoming-token  (Mox -> local test sink)
+#   {{RELAY_PORT}} {{SINK_PORT}}
+# NOTE: loopback sends as no-reply@localhost (see the no-reply account below).
+# The DKIM key is the throwaway one `mox localserve` generates; it is not published.
+Domains:
+	localhost:
+		LocalpartCatchallSeparator: +
+		DKIM:
+			Selectors:
+				localserve:
+					Expiration: 72h
+					PrivateKeyFile: dkim.localserve.privatekey.pkcs8.pem
+			Sign:
+				- localserve
+	mail.aifreedomtrust.com:
+		LocalpartCatchallSeparator: +
+		DKIM:
+			Selectors:
+				localserve:
+					Expiration: 72h
+					PrivateKeyFile: dkim.localserve.privatekey.pkcs8.pem
+			Sign:
+				- localserve
+Accounts:
+	# The local mailbox. localserve routes every recipient it does not know here.
+	mox:
+		Domain: localhost
+		Destinations:
+			mox@localhost: nil
+		RejectsMailbox: Rejects
+		NoFirstTimeSenderDelay: true
+		NoCustomPassword: true
+		# Lets the loopback test read what arrived. Retried by Mox if the sink is down.
+		IncomingWebhook:
+			URL: http://127.0.0.1:{{SINK_PORT}}/incoming
+			Authorization: Bearer {{INCOMING_TOKEN}}
+	# The sending account the relay logs in to (webapi basic auth).
+	# The relay sends From: no-reply@mail.aifreedomtrust.com (the production sender),
+	# but the webapi login address, which becomes the SMTP MAIL FROM, is
+	# no-reply@localhost. Reason: in localserve mode Mox exempts only the domain
+	# "localhost" from the DNS check of the MAIL FROM domain's MX records, so this
+	# is what lets loopback mode work with no internet at all.
+	no-reply:
+		Domain: localhost
+		Destinations:
+			no-reply@localhost: nil
+			no-reply@mail.aifreedomtrust.com: nil
+		FromIDLoginAddresses:
+			- no-reply@localhost
+		KeepRetiredMessagePeriod: 72h0m0s
+		KeepRetiredWebhookPeriod: 72h0m0s
+		NoCustomPassword: true
+		OutgoingWebhook:
+			URL: http://127.0.0.1:{{RELAY_PORT}}/internal/mox-webhook
+			Authorization: Bearer {{WEBHOOK_TOKEN}}
+			Events:
+				- delivered
+				- suppressed
+				- delayed
+				- failed
+				- canceled

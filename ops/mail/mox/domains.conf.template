@@ -1,0 +1,72 @@
+# AIFT target settings for domains.conf (dynamic config). NOT a complete file.
+# Merge into the file `mox quickstart` generates. TAB indentation is required.
+# Placeholders (filled on the host, never committed):
+#   {{WEBHOOK_TOKEN}}      contents of /opt/aift/secrets/mail/mox-webhook-token
+#   {{ED25519_SELECTOR}}   e.g. 2026e, generated with `mox dkim gened25519`
+#   {{RSA_SELECTOR}}       the RSA selector quickstart created, e.g. 2026a
+#   {{MTASTS_POLICY_ID}}   e.g. 20261208T000000 (bump on every policy change)
+# DKIM private keys are generated ON THE HOST by quickstart / `mox dkim`; they
+# are never committed and never leave the host.
+Domains:
+	mail.aifreedomtrust.com:
+		ClientSettingsDomain: mail.aifreedomtrust.com
+		# Needed for FromID (unique MAIL FROM per message) so DSNs match messages.
+		LocalpartCatchallSeparator: +
+		DKIM:
+			Selectors:
+				# Keep the RSA selector(s) quickstart created; add the Ed25519 one:
+				{{ED25519_SELECTOR}}:
+					Expiration: 72h
+					PrivateKeyFile: dkim/{{ED25519_SELECTOR}}._domainkey.mail.aifreedomtrust.com.ed25519.privatekey.pkcs8.pem
+			# Dual-sign: RSA is the one that must pass at every receiver.
+			Sign:
+				- {{RSA_SELECTOR}}
+				- {{ED25519_SELECTOR}}
+		# Keep quickstart's DMARC (dmarcreports@) and TLSRPT (tlsreports@) blocks.
+		# Quickstart defaults to Mode: enforce. Start in testing (plan section 4).
+		MTASTS:
+			PolicyID: {{MTASTS_POLICY_ID}}
+			Mode: testing
+			MaxAge: 24h0m0s
+			MX:
+				- mail.aifreedomtrust.com
+# Quickstart names the account after the localpart: "no-reply". Keep its
+# Domain/Destinations as generated and add the settings below.
+Accounts:
+	no-reply:
+		# webapi logins with this address get a unique MAIL FROM per message.
+		FromIDLoginAddresses:
+			- no-reply@mail.aifreedomtrust.com
+		# Needed to match incoming DSNs and maintain the suppression list. Keep it
+		# short: retired messages can still hold the body until cleanup.
+		KeepRetiredMessagePeriod: 72h0m0s
+		KeepRetiredWebhookPeriod: 72h0m0s
+		OutgoingWebhook:
+			URL: http://127.0.0.1:8787/internal/mox-webhook
+			Authorization: Bearer {{WEBHOOK_TOKEN}}
+			Events:
+				- delivered
+				- suppressed
+				- delayed
+				- failed
+				- canceled
+		# Hard ceiling independent of the relay's warm-up budget.
+		MaxOutgoingMessagesPerDay: 300
+		MaxFirstTimeRecipientsPerDay: 300
+		NoCustomPassword: true
+# Public relay endpoint: TLS terminated by Mox with its own ACME certificate on a
+# DNS-only name, so no third party (incl. Cloudflare) sees message bodies.
+# Only POST /v1/send is forwarded; /internal/* and /healthz are NOT reachable.
+WebHandlers:
+	-
+		LogName: aiftrelay
+		Domain: relay.mail.aifreedomtrust.com
+		PathRegexp: ^/v1/send$
+		WebForward:
+			# StripPath false: the full request path (/v1/send) is appended to URL.
+			URL: http://127.0.0.1:8787
+			StripPath: false
+			ResponseHeaders:
+				X-Content-Type-Options: nosniff
+				Cache-Control: no-store
+				Strict-Transport-Security: max-age=31536000

@@ -1,0 +1,94 @@
+# AIFT Federation mail: Mox (MTA) + single-purpose signed relay.
+# NO secrets in this file. Secrets live under ${AIFT_MAIL_SECRETS_DIR} (0600) and
+# Mox's own config/DKIM keys are generated on the host at install time.
+# Requires operator-verified image digests. See docs/federation-mail-runbook.md.
+#
+# Networking: both services use host networking, deliberately.
+#  - Mox needs the host's real public IP for SMTP (port 25), spam checks and
+#    PTR/HELO alignment, as upstream Mox documents.
+#  - Host networking means NO Docker-published ports, so the host firewall (ufw)
+#    stays authoritative; Docker-published ports would bypass ufw.
+#  - Public listeners (Mox only): 25/tcp SMTP, 443/tcp HTTPS (MTA-STS policy and
+#    relay.mail.<domain> via Mox's reverse proxy), 80/tcp ACME/redirect.
+#  - The relay binds 127.0.0.1:8787 only; Mox's webapi binds 127.0.0.1:1080 only.
+name: aift-mail
+services:
+  mox:
+    image: "r.xmox.nl/mox@${AIFT_MOX_IMAGE_DIGEST:?Set an operator-verified sha256 digest}"
+    restart: unless-stopped
+    network_mode: host
+    working_dir: /mox
+    environment:
+      MOX_DOCKER: "yes"
+    volumes:
+      - "${AIFT_MAIL_ROOT:?Set the mail root, e.g. /opt/aift/mail}/mox/config:/mox/config"
+      - "${AIFT_MAIL_ROOT:?Set the mail root, e.g. /opt/aift/mail}/mox/data:/mox/data"
+      - "${AIFT_MAIL_ROOT:?Set the mail root, e.g. /opt/aift/mail}/mox/web:/mox/web:ro"
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=64m
+    read_only: true
+    cap_drop:
+      - ALL
+    # Mox starts as root to bind 25/80/443, then switches to the unprivileged uid
+    # chosen at quickstart. UNVERIFIED minimal set; see runbook "first start".
+    cap_add:
+      - NET_BIND_SERVICE
+      - SETUID
+      - SETGID
+      - CHOWN
+      - FOWNER
+      - DAC_OVERRIDE
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
+    mem_limit: "${AIFT_MOX_MEMORY_LIMIT:-768m}"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O-", "http://127.0.0.1:8010/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    # Docker health proves only that Mox answers /health; not deliverability.
+
+  relay:
+    build:
+      context: ./relay
+      args:
+        NODE_IMAGE: "node@${AIFT_NODE_IMAGE_DIGEST:?Set an operator-verified sha256 digest for node:22-alpine}"
+    image: aift-mail-relay:local
+    restart: unless-stopped
+    network_mode: host
+    init: true
+    user: "10001:10001"
+    environment:
+      MAIL_RELAY_LISTEN_HOST: "127.0.0.1"
+      MAIL_RELAY_PORT: "8787"
+      MAIL_FROM: "${AIFT_MAIL_FROM:?Set the exact From, identical to the gateway EMAIL_FROM}"
+      MAIL_PUBLIC_BASE_URL: "${AIFT_MAIL_PUBLIC_BASE_URL:?Set the gateway EMAIL_PUBLIC_BASE_URL}"
+      MAIL_WARMUP_START: "${AIFT_MAIL_WARMUP_START:-}"
+      MAIL_DAILY_CAP_MAX: "${AIFT_MAIL_DAILY_CAP_MAX:-1000}"
+      MAIL_RELAY_DISABLED: "${AIFT_MAIL_RELAY_DISABLED:-0}"
+      MAIL_RELAY_STATE_DIR: /var/lib/aift-mail-relay
+      MAIL_RELAY_KILL_FILE: /var/lib/aift-mail-relay/KILL
+      MOX_WEBAPI_URL: "http://127.0.0.1:1080/webapi/v0/"
+      MOX_WEBAPI_LOGIN: "${AIFT_MOX_WEBAPI_LOGIN:?Set the Mox FromID login address}"
+      # Secret FILE paths only; values are never placed in the environment.
+      MAIL_RELAY_HMAC_SECRET_FILE: /run/aift-mail/relay-hmac-secret
+      MAIL_RELAY_HMAC_SECRET_NEXT_FILE: "${AIFT_MAIL_HMAC_NEXT_FILE:-}"
+      MAIL_RELAY_HASH_KEY_FILE: /run/aift-mail/relay-hash-key
+      MOX_WEBHOOK_TOKEN_FILE: /run/aift-mail/mox-webhook-token
+      MOX_WEBAPI_PASSWORD_FILE: /run/aift-mail/mox-webapi-password
+    volumes:
+      - "${AIFT_MAIL_ROOT:?Set the mail root, e.g. /opt/aift/mail}/relay-state:/var/lib/aift-mail-relay"
+      - "${AIFT_MAIL_SECRETS_DIR:?Set the secrets dir, e.g. /opt/aift/secrets/mail}:/run/aift-mail:ro"
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=16m
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: "${AIFT_MAIL_RELAY_MEMORY_LIMIT:-128m}"
+    depends_on:
+      - mox

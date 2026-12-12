@@ -1,0 +1,14 @@
+{
+  "name": "aift-mail-relay",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Single-purpose signed relay from the Federation gateway to a local Mox webapi. No dependencies.",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node src/main.mjs",
+    "test": "node --test test/*.test.mjs"
+  }
+}
