@@ -73,3 +73,16 @@ The loopback test uses real nginx with an isolated synthetic upstream and
 does not prove production TLS, host access, actual dashboard rendering, or
 multi-tenant identity. Commission only after the exact host and rollback plan
 are independently verified.
+
+## V77.2 full runtime acceptance
+
+The new `real-dashboard` CI job builds the locked Next.js application and
+starts it behind real nginx with an ephemeral TLS certificate trusted only by
+the test client. The test checks both authentication boundaries, actual session
+creation, cookie flags, cross-origin rejection, forged-session rejection,
+protected rendering and private endpoint denial. The fixture uses no production
+credentials or networks. Cloud-mode sign-in/out now require the exact HTTPS
+operator origin; the shared token remains a single-operator credential.
+Browser logout clears the cookie, not a server-side per-session revocation.
+This test does not establish public DNS, a public certificate, actual remote
+host isolation, signed APK acceptance or multi-tenant identity.

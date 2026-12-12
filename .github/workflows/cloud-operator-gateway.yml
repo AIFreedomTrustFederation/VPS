@@ -1,10 +1,10 @@
 name: Cloud operator gateway acceptance
 on:
   pull_request:
-    paths: ['ops/cloud/**', 'apps/aift-dashboard/app/cloud/**', '.github/workflows/cloud-operator-gateway.yml']
+    paths: ['ops/cloud/**', 'apps/aift-dashboard/**', '.github/workflows/cloud-operator-gateway.yml']
   push:
     branches: [main]
-    paths: ['ops/cloud/**', 'apps/aift-dashboard/app/cloud/**', '.github/workflows/cloud-operator-gateway.yml']
+    paths: ['ops/cloud/**', 'apps/aift-dashboard/**', '.github/workflows/cloud-operator-gateway.yml']
 permissions:
   contents: read
 jobs:
@@ -19,3 +19,36 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y nginx
       - name: Exercise actual reverse proxy
         run: python3 -B ops/cloud/test_operator_preview.py
+
+  real-dashboard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+      AIFT_REGISTRY_PATH: /tmp/aift-cloud-test/registry/apps.yml
+      AIFT_NODES_PATH: /tmp/aift-cloud-test/registry/nodes.yml
+      AIFT_TEMPLATES_PATH: /tmp/aift-cloud-test/registry/templates.yml
+      AIFT_BUILDS_PATH: /tmp/aift-cloud-test/registry/builds.yml
+      AIFT_DEPLOYMENTS_PATH: /tmp/aift-cloud-test/registry/deployments.yml
+      AIFT_LOG_PATH: /tmp/aift-cloud-test/logs
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - name: Prepare isolated fixture registries
+        run: |
+          mkdir -p /tmp/aift-cloud-test/registry /tmp/aift-cloud-test/logs
+          cp registry-examples/{nodes,templates,builds,deployments}.yml /tmp/aift-cloud-test/registry/
+          printf 'apps: {}\n' > /tmp/aift-cloud-test/registry/apps.yml
+      - name: Build actual dashboard
+        working-directory: apps/aift-dashboard
+        run: |
+          npm ci --workspaces=false --ignore-scripts --no-audit --no-fund
+          npm run build
+      - name: Install TLS gateway test dependencies
+        run: sudo apt-get update && sudo apt-get install -y nginx openssl
+      - name: Verify actual built app over TLS
+        run: python3 -B ops/cloud/test_real_dashboard.py
