@@ -292,6 +292,21 @@ class StorageTest(unittest.TestCase):
         with self.assertRaises(Exception):
             objects_lib.unwrap_key(b_key, third)
 
+    def test_atomic_write_does_not_follow_predictable_temp_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "meta.json"
+            victim = root / "unrelated"
+            victim.write_bytes(b"preserve")
+            legacy = target.with_suffix(target.suffix + f".tmp{os.getpid()}")
+            legacy.symlink_to(victim)
+            objects_lib.atomic_write(target, b"new")
+            self.assertEqual(victim.read_bytes(), b"preserve")
+            self.assertEqual(target.read_bytes(), b"new")
+            self.assertOwnerOnly(target)
+            self.assertTrue(legacy.is_symlink())
+            self.assertEqual(set(root.iterdir()), {target, victim, legacy})
+
     def test_private_metadata_permissions(self):
         status, _, created = self.node_a.req("POST", "/v1/objects", self.alice, self.payload[:5000])
         self.assertEqual(status, 201)
