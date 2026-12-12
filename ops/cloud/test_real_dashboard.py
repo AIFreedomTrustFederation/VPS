@@ -61,6 +61,11 @@ def main():
                 code,h,_=request('GET','/cloud',True)
                 assert code in (307,308) and h['location'].endswith('/login?next=/cloud'),(code,h.get('location'))
                 assert request('GET','/login?next=/cloud',True)[0]==200
+                # Federation relying party is off without explicit configuration; the edge gate remains.
+                assert request('GET','/cloud/federation')[0]==401
+                assert request('GET','/cloud/federation',True)[0]==503
+                assert request('GET','/cloud/federation/callback',True)[0]==503
+                assert request('GET','/cloud/federation/extra',True)[0]==404
                 print('PASS two independent authentication boundaries')
                 payload=json.dumps({'token':TOKEN})
                 base={'Content-Type':'application/json','Origin':ORIGIN}

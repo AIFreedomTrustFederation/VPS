@@ -27,6 +27,11 @@ test('operator preview origin only serves explicit safe routes and session metho
     assert.equal(cloudPreviewRouteAllowed('HEAD',path),true,path);
     assert.equal(cloudPreviewRouteAllowed('POST',path),false,path);
   }
+  for(const verb of ['GET','HEAD','POST'])assert.equal(cloudPreviewRouteAllowed(verb,'/cloud/federation'),true);
+  for(const verb of ['GET','HEAD'])assert.equal(cloudPreviewRouteAllowed(verb,'/cloud/federation/callback'),true);
+  for(const verb of ['POST','DELETE','PUT'])assert.equal(cloudPreviewRouteAllowed(verb,'/cloud/federation/callback'),false);
+  assert.equal(cloudPreviewRouteAllowed('DELETE','/cloud/federation'),false);
+  assert.equal(cloudPreviewRouteAllowed('GET','/cloud/federation/other'),false);
   assert.equal(cloudPreviewRouteAllowed('POST','/api/session'),true);
   assert.equal(cloudPreviewRouteAllowed('DELETE','/api/session'),true);
   assert.equal(cloudPreviewRouteAllowed('GET','/api/session'),false);

@@ -18,6 +18,8 @@ export function cloudStatus(env: Record<string, string | undefined>) {
 export function cloudPreviewRouteAllowed(method: string, pathname: string): boolean {
   const verb = method.toUpperCase();
   const read = verb === 'GET' || verb === 'HEAD';
+  if (pathname === '/cloud/federation') return read || verb === 'POST';
+  if (pathname === '/cloud/federation/callback') return read;
   if (pathname === '/api/session') return verb === 'POST' || verb === 'DELETE';
   if (!read) return false;
   if (['/api/cloud-status', '/api/health', '/cloud', '/login', '/manifest.webmanifest'].includes(pathname)) return true;
