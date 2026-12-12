@@ -9,7 +9,7 @@ physical or production acceptance.
 | Existing capability | Location | Reuse |
 |---|---|---|
 | Verified release staging (exact commit, SHA-256 inventory, unauthorized rejection, isolated candidate) | VPS `ops/cortex/stage.py` (PR #70, merged) | Consumed as the only path that turns an accepted bundle into a staged release |
-| Private artifact quarantine (draft releases, manifest, replay reservation, secret scan, no execution) | c-848263 `scripts/federation_artifact_intake.py` (PR #29, merged) | Intake/quarantine boundary; not a build or deploy path |
+| Private artifact quarantine (draft releases, manifest, replay reservation, secret scan, no execution) | c-848263 `scripts/federation_artifact_intake.py` (PR #29 merged at `e4beda1b`; hosted fixture/gitleaks/verify failing; see integration ledger) | Intake/quarantine boundary; not a build or deploy path |
 | Public-artifact preflight | AIFT-Forge `scripts/public-artifact-preflight.mjs` | Run on the real Cortex build before staging |
 | Kubo/libp2p lab and node enrollment | VPS `ops/network` | Reused as the content-addressed/peer layer; not started here (see blockers) |
 | Blue/green patterns for the dashboard | VPS `scripts/aift-bluegreen-sync.sh`, `aift-bluegreen-validate.sh` | Reused as the model for atomic promotion, health gate and drain |
