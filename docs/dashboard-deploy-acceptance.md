@@ -40,3 +40,7 @@ generated under `$WORK_DIR/keys`; never commit them.
 Evidence: `$WORK_DIR/results.tsv` (one PASS/FAIL line per check), `$WORK_DIR/logs/<scenario>.log`,
 `$WORK_DIR/runs/<run>/` (workflow log, deploy output, job summary, record, exit code) and
 `$WORK_DIR/server-state/dashboard-deploys/` (the server's `deployments.jsonl` and `last-healthy-sha`).
+
+## Disposable hosted acceptance (V80)
+
+The dedicated `dashboard-deploy-isolated-acceptance.yml` workflow runs the first five scenarios only, on a fresh GitHub-hosted Ubuntu runner with full Git history, read-only checkout and no production credentials. It refuses a non-disposable host or existing service/state path. The runner exercises real SSH and Docker on one host, not an independently commissioned VPS. It prints only the narrow results table and does not upload raw logs, working copies, or generated SSH keys. The remaining unhealthy, concurrency and interrupt scenarios remain separately opt-in on a disposable machine. The hosted job is separate from the required local QA and does not change production deployment authorization.

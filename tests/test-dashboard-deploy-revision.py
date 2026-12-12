@@ -1331,9 +1331,25 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertNotIn("aifreedomtrust.com", text)
 
     def test_harness_is_not_in_required_ci(self):
-        # CI may lint the harness but never runs it (it needs Docker and alters the machine).
+        # Only a dedicated disposable GitHub-hosted job may opt in. No production
+        # workflow or normal repository QA may run the machine-altering harness.
+        isolated = "dashboard-deploy-isolated-acceptance.yml"
         for wf in (ROOT / ".github/workflows").glob("*.yml"):
             text = read(wf)
+            if wf.name == isolated:
+                self.assertIn("runs-on: ubuntu-24.04", text)
+                self.assertIn('test "$RUNNER_KIND" = github-hosted', text)
+                self.assertIn("AIFT_ACCEPTANCE: '1'", text)
+                self.assertIn("persist-credentials: false", text)
+                self.assertIn("contents: read", text)
+                self.assertIn("head.repo.full_name == github.repository", text)
+                self.assertNotIn("secrets.", text)
+                self.assertNotIn("pull_request_target", text)
+                self.assertNotIn("self-hosted", text)
+                self.assertNotIn("environment: production", text)
+                self.assertNotIn("upload-artifact", text)
+                self.assertIn("hostkey first forward rollback historical", text)
+                continue
             self.assertNotIn("AIFT_ACCEPTANCE", text, wf.name)
             for line in text.splitlines():
                 if "dashboard-deploy-acceptance.sh" in line:
