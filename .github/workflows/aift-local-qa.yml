@@ -91,9 +91,12 @@
         },
         {
           "name": "Verify checkout and execution SHA",
-          "run": "set -euo pipefail\ntest -n \"${GITHUB_SHA:-}\"\nactual=\"$(git rev-parse HEAD)\"\ntest \"$actual\" = \"$GITHUB_SHA\"\nstatus=\"$(git status --porcelain --untracked-files=normal)\"\ntest -z \"$status\""
+          "run": "set -euo pipefail\ntest -n \"${GITHUB_SHA:-}\"\nactual=\"$(git rev-parse HEAD)\"\nif [ \"$actual\" != \"$GITHUB_SHA\" ]; then\n  printf \"%s\\n\" \"Checkout SHA mismatch\" >&2\n  exit 1\nfi\nstatus=\"$(git status --porcelain --untracked-files=normal)\"\nif [ -n \"$status\" ]; then\n  printf \"%s\\n\" \"Checkout is dirty after QA (file names only):\" \"$status\" >&2\nfi\ntest -z \"$status\""
         }
-      ]
+      ],
+      "env": {
+        "PYTHONDONTWRITEBYTECODE": "1"
+      }
     }
   }
 }
