@@ -73,6 +73,53 @@ class CortexTransferTests(unittest.TestCase):
         with self.assertRaisesRegex(transfer.Rejected, "already quarantined"):
             transfer.restore_bundle(self.quarantine, self.subject, manifest, self.reader)
 
+    def test_intermediate_symlink_quarantine_is_rejected(self):
+        receipt = transfer.export_bundle(self.source, self.subject, self.writer)
+        alias = self.case / "alias"
+        alias.symlink_to(self.case, target_is_directory=True)
+        with self.assertRaises((OSError, transfer.Rejected)):
+            transfer.restore_bundle(alias / "quarantine", self.subject,
+                                    receipt["manifest_sha256"], self.reader)
+        self.assertEqual(list(self.quarantine.iterdir()), [])
+
+    def test_ancestor_replacement_cannot_redirect_restore(self):
+        receipt = transfer.export_bundle(self.source, self.subject, self.writer)
+        ancestor = self.case / "parent"
+        ancestor.mkdir(mode=0o700)
+        root = ancestor / "quarantine"
+        root.mkdir(mode=0o700)
+        moved = self.case / "original-parent"
+        replacement = self.case / "replacement"
+        replacement.mkdir(mode=0o700)
+        (replacement / "quarantine").mkdir(mode=0o700)
+        reader = self.reader
+        class SwappingReader:
+            count = 0
+            def get(inner, digest, limit):
+                inner.count += 1
+                data = reader.get(digest, limit)
+                if inner.count == 2:
+                    ancestor.rename(moved)
+                    ancestor.symlink_to(replacement, target_is_directory=True)
+                return data
+        with self.assertRaises((OSError, transfer.Rejected)):
+            transfer.restore_bundle(root, self.subject, receipt["manifest_sha256"],
+                                    SwappingReader())
+        self.assertEqual(list((replacement / "quarantine").iterdir()), [])
+        self.assertFalse((moved / "quarantine" / self.subject["bundle_id"]).exists())
+        self.assertFalse(any(p.name.startswith(".incoming-")
+                             for p in (moved / "quarantine").iterdir()))
+
+    def test_atomic_no_replace_does_not_replace_empty_directory(self):
+        with transfer.pinned_private_root(self.quarantine) as fd:
+            os.mkdir("source", dir_fd=fd)
+            os.mkdir("target", dir_fd=fd)
+            before = os.stat("target", dir_fd=fd).st_ino
+            with self.assertRaisesRegex(transfer.Rejected, "already quarantined"):
+                transfer.rename_no_replace(fd, "source", "target")
+            self.assertEqual(os.stat("target", dir_fd=fd).st_ino, before)
+            self.assertTrue((self.quarantine / "source").is_dir())
+
     def test_mutation_and_symlink_are_rejected_before_upload(self):
         (self.source / "dist/index.html").write_text("tampered")
         with self.assertRaisesRegex(transfer.Rejected, "bundle digest mismatch"):
