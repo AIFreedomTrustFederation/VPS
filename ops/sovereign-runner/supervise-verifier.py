@@ -13,10 +13,10 @@ import json
 import os
 import pwd
 import re
+import selectors
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -148,6 +148,33 @@ def stop(unit):
         raise Rejected("unit termination unconfirmed; operator reconciliation required") from exc
 
 
+def bounded_capture(command, timeout):
+    """Bound the captured byte count and wall clock, including a stuck output pipe."""
+    deadline = time.monotonic() + timeout
+    proc = subprocess.Popen(command, env=CLEAN_ENV, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    data = bytearray()
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(proc.stdout, selectors.EVENT_READ)
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0 or not selector.select(left):
+                    raise Rejected("supervisor output deadline exceeded")
+                chunk = os.read(proc.stdout.fileno(), min(8192, MAX_REPORT + 1 - len(data)))
+                if not chunk:
+                    break
+                data.extend(chunk)
+                require(len(data) <= MAX_REPORT, "captured verifier report exceeds limit")
+        rc = proc.wait(timeout=max(0.01, deadline - time.monotonic()))
+        return rc, bytes(data)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+        proc.stdout.close()
+
+
 def execute(args):
     require(os.geteuid() == 0, "supervisor requires authorized root operator")
     require(args.commissioned_boundary, "operator must acknowledge commissioned test boundary")
@@ -166,26 +193,19 @@ def execute(args):
     subject = read_subject(args.subject)
     unit = "aift-cortex-verifier-" + uuid.uuid4().hex
     started = int(time.time())
-    with tempfile.TemporaryFile() as output:
-        try:
-            result = subprocess.run(unit_command(args, account, unit), env=CLEAN_ENV,
-                                    stdin=subprocess.DEVNULL, stdout=output,
-                                    stderr=subprocess.DEVNULL, timeout=DEADLINE + 45,
-                                    check=False)
-        except (OSError, subprocess.TimeoutExpired, KeyboardInterrupt):
-            stop(unit)
-            raise Rejected("supervised execution interrupted")
-        require(result.returncode == 0, "supervised verifier exited nonzero")
-        output.seek(0)
-        raw = output.read(MAX_REPORT + 1)
-    require(len(raw) <= MAX_REPORT, "captured verifier report exceeds limit")
+    try:
+        rc, raw = bounded_capture(unit_command(args, account, unit), DEADLINE + 45)
+    except (OSError, subprocess.TimeoutExpired, KeyboardInterrupt, Rejected):
+        stop(unit)
+        raise Rejected("supervised execution interrupted or output rejected")
+    require(rc == 0, "supervised verifier exited nonzero")
     finished = int(time.time())
     report = validate_report(json.loads(raw), subject, started, finished)
     # A same-UID build may still forge its verifier parent's stdout. This
     # record deliberately makes no independent-attestation or signing claim.
     return {"schema": "aift.cortex.supervised-check-observation.v1",
             "unit": unit, "subject": subject, "started_at": started,
-            "finished_at": finished, "exit_code": result.returncode,
+            "finished_at": finished, "exit_code": rc,
             "report_sha256": hashlib.sha256(canonical(report)).hexdigest(),
             "report": report, "signature_issued": False,
             "release_authorized": False,
