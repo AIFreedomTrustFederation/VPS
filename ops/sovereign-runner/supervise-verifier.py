@@ -104,9 +104,15 @@ def validate_report(report, subject, started, finished):
 
 
 def unit_command(args, account, unit):
+    # The service manager parses ReadWritePaths as a list; fail closed rather
+    # than accidentally granting writes to a different path. Requires v254+.
+    cache = str(args.npm_cache)
+    require(not any(c.isspace() or c in '"\\:%' for c in cache),
+            "unsupported character in verifier cache path")
     # No shell, no caller-selected executable, no secret environment.
     return [
-        "/usr/bin/systemd-run", "--quiet", "--pipe", "--wait", "--collect", "--unit", unit,
+        "/usr/bin/systemd-run", "--quiet", "--pipe", "--wait", "--collect",
+        "--expand-environment=no", "--unit", unit,
         "--property", f"User={account.pw_uid}",
         "--property", f"Group={account.pw_gid}",
         "--property", "NoNewPrivileges=yes",
