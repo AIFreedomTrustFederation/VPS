@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
-# AIFT Sovereign Mail S0.6 — private FIAM acceptance mailbox commissioning.
+# AIFT Sovereign Mail S0.7 — private FIAM acceptance mailbox commissioning.
 # Idempotent. Only advances states on actual checks and matching receipts.
 # Canonical acceptance is ops/mail/scripts/aift-mail-s05-acceptance.sh
-# (set AIFT_QA_REF to the exact candidate SHA).
+# (AIFT_QA_REF must be the exact candidate SHA).
 #
 # States:
-#   PREPARED                 config + account password set
-#   ISOLATED_PROTOCOL_ACCEPTED  matching S0.5 receipt for exact SHA (LOCAL_ISOLATED_PROTOCOL_ONLY)
-#   LOCALLY_ACCEPTED         authenticated IMAP on the intended (possibly non-isolated) mailbox
-#   HOSTED_ACCEPTED          authorized remote execution reached and tested the mailbox
-#   PRODUCTION_COMMISSIONED  all production requirements + independent verification
+#   PREPARED                      config + account password set
+#   ISOLATED_PROTOCOL_ACCEPTED    matching S0.5 receipt (LOCAL_ISOLATED_PROTOCOL_ONLY)
+#   LOCALLY_ACCEPTED              authenticated IMAP on the intended mailbox
+#   HOSTED_ACCEPTED               authorized remote execution reached and tested the mailbox
+#   PRODUCTION_COMMISSIONED       all production requirements + independent verification
 #
 # Never prints credentials. Never uploads loopback unless AIFT_ALLOW_LOOPBACK_UPLOAD=1.
-# Never replaces production secrets while FIAM_INBOX_COMMISSIONED=verified.
+# Never mutates secrets when the commissioning flag cannot be reliably determined.
 # Explicitly targets AIFreedomTrustFederation/www.aifreedomtrust.com.
 # Fails closed. Public SMTP remains gated.
 #
@@ -118,36 +118,62 @@ fi
 STATE="PREPARED"
 say "STATE: $STATE (config and password set)"
 
-# --- bind to executed S0.5 receipt for isolated protocol acceptance ----------
+# --- bind to executed S0.5 receipt (exports before the validator) ------------
 EVIDENCE_DIR="${AIFT_MAIL_EVIDENCE_DIR:-$HOME/.aift-mail-evidence}"
+export CANDIDATE
+export EVIDENCE_DIR
 if [[ -d "$EVIDENCE_DIR" ]]; then
-  # Accept only a receipt whose candidateCommit matches and result is PASS and scope is isolated.
-  if python3 - <<PY; then
-import json, os, sys, pathlib
+  if python3 - <<'PY'; then
+import json, os, sys, pathlib, datetime
 ref = os.environ["CANDIDATE"]
 d = pathlib.Path(os.environ["EVIDENCE_DIR"])
+max_age_hours = int(os.environ.get("AIFT_RECEIPT_MAX_AGE_HOURS", "168"))
+now = datetime.datetime.now(datetime.timezone.utc)
 for p in sorted(d.glob("s05-*.json"), reverse=True):
     try:
         r = json.loads(p.read_text())
     except Exception:
         continue
-    if (r.get("candidateCommit") == ref and r.get("result") == "PASS"
-        and r.get("scope") == "LOCAL_ISOLATED_PROTOCOL_ONLY"
-        and r.get("cleanup") == "PASS" and r.get("passedChecks", 0) >= 40):
-        print(p.name)
-        sys.exit(0)
+    if r.get("candidateCommit") != ref:
+        continue
+    if r.get("result") != "PASS" or r.get("cleanup") != "PASS":
+        continue
+    if r.get("scope") != "LOCAL_ISOLATED_PROTOCOL_ONLY":
+        continue
+    if r.get("passedChecks", 0) < 40:
+        continue
+    # Provenance: candidate requested must match commit; hashes must be present.
+    if r.get("candidateRequested") != ref:
+        continue
+    if not r.get("candidateDomainTemplateSha256") or not r.get("harnessSha256"):
+        continue
+    if not r.get("moxBinarySha256") or not r.get("uidValidity"):
+        continue
+    # Freshness: finishedAt within max age.
+    finished = r.get("finishedAt")
+    if not finished:
+        continue
+    try:
+        ft = datetime.datetime.fromisoformat(finished.replace("Z", "+00:00"))
+        age = (now - ft).total_seconds() / 3600
+        if age > max_age_hours:
+            continue
+    except Exception:
+        continue
+    print(p.name)
+    sys.exit(0)
 sys.exit(1)
 PY
     STATE="ISOLATED_PROTOCOL_ACCEPTED"
-    say "STATE: $STATE (matching S0.5 receipt found for $CANDIDATE)"
+    say "STATE: $STATE (matching fresh S0.5 receipt with hashes for $CANDIDATE)"
   else
-    say "No matching isolated-protocol receipt for $CANDIDATE; remaining at PREPARED"
+    say "No matching fresh isolated-protocol receipt for $CANDIDATE; remaining at PREPARED"
   fi
 else
   say "Evidence directory absent; isolated-protocol acceptance not claimed"
 fi
 
-# --- trusted IMAP verification on the intended mailbox (no CERT_NONE) --------
+# --- trusted IMAP verification (reuses UIDPLUS + UIDVALIDITY pattern) --------
 verify_local_imap() {
   python3 - <<'PY' || return 1
 import imaplib, ssl, os, sys
@@ -166,7 +192,11 @@ try:
     if status != "OK" or not caps or b"UIDPLUS" not in b" ".join(caps).upper().split():
         sys.exit(2)
     m.select("INBOX")
-    print("IMAP auth + trusted TLS + UIDPLUS + select OK", file=sys.stderr)
+    # Reuse the same UIDVALIDITY response check used by the S0.5 harness.
+    kind, vals = m.response("UIDVALIDITY")
+    if kind != "UIDVALIDITY" or not vals or not vals[0] or not vals[0].isdigit() or int(vals[0]) <= 0:
+        sys.exit(3)
+    print("IMAP auth + trusted TLS + UIDPLUS + UIDVALIDITY OK", file=sys.stderr)
     m.logout()
 except Exception as e:
     print(type(e).__name__, file=sys.stderr)
@@ -177,23 +207,24 @@ PY
 export AIFT_FIAM_ACCOUNT="$FIAM_ACCOUNT"
 export AIFT_FIAM_PASSWORD_FILE="$SECRETS_DIR/fiam-imap-password"
 export AIFT_IMAP_PORT="$IMAP_PORT"
-export CANDIDATE
-export EVIDENCE_DIR
 if verify_local_imap; then
   STATE="LOCALLY_ACCEPTED"
-  say "STATE: $STATE (authenticated IMAP acceptance with trusted TLS passed)"
+  say "STATE: $STATE (authenticated IMAP acceptance with trusted TLS and UIDVALIDITY passed)"
 else
   say "Local IMAP acceptance on intended mailbox failed; current state remains $STATE"
   say "Provide AIFT_IMAP_CA_FILE for the authorized local certificate. Verification is never disabled."
 fi
 
-# --- upload only after LOCALLY_ACCEPTED, protect existing verified flag ------
+# --- upload only after LOCALLY_ACCEPTED; fail closed if flag cannot be read --
 if [[ "$UPLOAD" -eq 1 ]]; then
   if [[ "$STATE" != "LOCALLY_ACCEPTED" ]]; then
     die "refusing --upload: not LOCALLY_ACCEPTED"
   fi
   command -v gh >/dev/null 2>&1 || die "gh required"
-  existing=$(gh variable get FIAM_INBOX_COMMISSIONED --env "$ENV_NAME" --repo "$REPO" 2>/dev/null || true)
+  # Must successfully read the flag; unknown status rejects mutation.
+  if ! existing=$(gh variable get FIAM_INBOX_COMMISSIONED --env "$ENV_NAME" --repo "$REPO" 2>/dev/null); then
+    die "refusing secret mutation: commissioning flag cannot be reliably determined"
+  fi
   if [[ "$existing" == "verified" ]]; then
     die "refusing to replace secrets while FIAM_INBOX_COMMISSIONED=verified"
   fi
@@ -207,9 +238,17 @@ if [[ "$UPLOAD" -eq 1 ]]; then
   gh secret set FIAM_INBOX_IMAP_USER --env "$ENV_NAME" --repo "$REPO" --body "$FIAM_ACCOUNT" || die "USER secret failed"
   gh secret set FIAM_INBOX_IMAP_PASSWORD --env "$ENV_NAME" --repo "$REPO" <"$SECRETS_DIR/fiam-imap-password" || die "PASSWORD secret failed"
   gh secret set FIAM_ACCEPTANCE_ADDRESSES --env "$ENV_NAME" --repo "$REPO" --body "$ADDRESSES" || die "ADDRESSES secret failed"
+  # Also set the port secret if the environment supports it.
+  gh secret set FIAM_INBOX_IMAP_PORT --env "$ENV_NAME" --repo "$REPO" --body "$IMAP_PORT" || say "PORT secret set skipped or failed (non-fatal)"
   say "Secrets uploaded to $REPO $ENV_NAME. Verified flag left unset."
+fi
+
+# Nonzero if the caller required full local acceptance and it was not reached.
+if [[ "${AIFT_REQUIRE_LOCAL_ACCEPTANCE:-}" == "1" && "$STATE" != "LOCALLY_ACCEPTED" ]]; then
+  die "required local acceptance not reached (state=$STATE)"
 fi
 
 say "Final STATE: $STATE"
 say "No credentials printed. Production commissioning remains gated on independent verification."
 say "Canonical acceptance: bash ops/mail/scripts/aift-mail-s05-acceptance.sh (AIFT_QA_REF=$CANDIDATE)"
+say "Previous 46/46 receipt remains valid only for its original candidate; it is not acceptance of later harness changes."
