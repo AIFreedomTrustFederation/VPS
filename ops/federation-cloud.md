@@ -415,3 +415,30 @@ multi-host storage acceptance. Separate trusted check orchestration,
 signed producer/verifier evidence, authenticated control-channel binding,
 private intake migration, protected broker publication, and physical
 commissioning remain outstanding. No automatic signing or publication.
+
+### 8.6 Existing promotion and rollback hardening (candidate)
+
+The existing `ops/cortex/promote.py` now requires the exact accepted origin
+digest at promotion, rejects reuse of the active origin port, writes state
+using an owner-private temporary file and fsync/atomic replacement, records
+the previous release's digest, and compares the previous bundle to that digest
+before rollback. Legacy state without a previous digest requires authorized
+operator reconciliation; do not silently accept recomputed tampered bytes.
+Three new negative regressions cover mutated rollback bytes, missing digest
+and active-port collision. Canonical QA executes the existing local promotion
+suite including its real loopback origin tests.
+
+This is a local publication primitive hardening increment, not the final
+broker integration. The trusted broker still needs an authorized immutable
+handoff to the existing staging and promotion code, protected publication
+policy, an authenticated independent verifier, serialized promotion ownership,
+safe process identity and recovery, real gateway routing, browser checks,
+physical host commissioning and production approval. Do not activate a
+production origin from the candidate.
+
+QA checkpoint e22d4963: 46 worker/broker tests and 5 transfer tests passed in
+run 49059711710, but the final checkout-integrity gate failed. The log does not
+identify the exact dirty file or mismatch. A local minimal reproduction
+demonstrated that Python -B is not inherited by child interpreters; the job
+now exports PYTHONDONTWRITEBYTECODE=1 and reports the reason for SHA or
+dirty-tree rejection without weakening either gate. New-head QA is required.
