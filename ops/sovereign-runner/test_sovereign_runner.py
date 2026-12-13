@@ -355,9 +355,12 @@ class BrokerTests(unittest.TestCase):
             self.assertFalse(self.marker.exists())
 
     def test_bundle_must_bind_requested_commit(self) -> None:
-        request = self._request(bundle_id="0" * 40 + "-1-1")
+        wrong_id = "0" * 40 + "-1-1"
+        shutil.copytree(self.bundle, self.store / wrong_id)
+        request = self._request(bundle_id=wrong_id)
         result = self._run(self._write_request(request))
         self.assertEqual(result.returncode, 4, result.stdout)
+        self.assertIn("bundle id must bind the exact commit", result.stdout)
         self.assertFalse(self.marker.exists())
 
     def test_replay_is_rejected_across_processes(self) -> None:
@@ -401,8 +404,12 @@ class BrokerTests(unittest.TestCase):
                       "--authorization-key-file", str(self.key_file),
                       "--state", str(self.state), "--enable-publish",
                       "--store", str(self.store), "--digest-script", str(DIGEST),
-                      "--publish-command", self.publish, "--repo-url", str(self.bare)])
+                      "--stage-store", str(self.tmp / "stage"),
+                      "--aift-os-root", str(self.tmp / "inert-os"),
+                      "--app-key-file", str(self.tmp / "inert-key"),
+                      "--repo-url", str(self.bare)])
         self.assertEqual(result.returncode, 4, result.stdout)
+        self.assertIn("without remote overrides", result.stdout)
         self.assertFalse(self.marker.exists())
 
     def test_fixture_refuses_publish_credential_file(self) -> None:
@@ -508,7 +515,10 @@ class ProvenanceTests(unittest.TestCase):
             self.verify()
         self.request["bundle_sha256"] = "b" * 64
         self.envelopes["producer"]["signature"] = base64.b64encode(b"x" * 64).decode()
-        with self.assertRaises(self.broker.BrokerError):
+        self.verifier["producer_envelope_sha256"] = self.broker._envelope_digest(self.envelopes["producer"])
+        self.envelopes["verifier"] = self.sign(self.verifier, 1)
+        self.request["verification_receipt_sha256"] = self.broker._envelope_digest(self.envelopes["verifier"])
+        with self.assertRaisesRegex(self.broker.BrokerError, "provenance signature or enrolled host mismatch"):
             self.verify()
 
     def test_self_verification_and_overlapping_registries_are_rejected(self):
@@ -671,6 +681,21 @@ class VerifierSupervisorTests(unittest.TestCase):
         self.assertNotIn("--enable-publish", cmd)
         self.assertNotIn("--app-key-file", cmd)
         self.assertNotIn("--authorization-key-file", cmd)
+        self.assertIn("--expand-environment=no", cmd)
+
+    def test_supervisor_rejects_ambiguous_cache_and_preserves_dollar_path(self):
+        from types import SimpleNamespace
+        args = SimpleNamespace(**{name: Path("/opt/fixture") / name for name in
+                               ("python", "subject", "source_mirror", "forge_mirror",
+                                "bundle", "npm_cache", "browser_cache", "gitleaks")})
+        account = SimpleNamespace(pw_uid=1001, pw_gid=1001)
+        args.bundle = Path("/opt/releases/$" + "{INVOCATION_ID}")
+        command = self.supervisor.unit_command(args, account, "fixture-unit")
+        self.assertIn("--expand-environment=no", command)
+        self.assertIn(str(args.bundle), command)
+        args.npm_cache = Path("/opt/fixture/cache with spaces")
+        with self.assertRaisesRegex(self.supervisor.Rejected, "unsupported character"):
+            self.supervisor.unit_command(args, account, "fixture-unit")
 
     def test_uncommissioned_supervisor_rejects_before_execution(self):
         from types import SimpleNamespace
@@ -771,7 +796,7 @@ class WorkerTests(unittest.TestCase):
         outside = self.tmp / "outside"
         outside.mkdir()
         marker = outside / "marker"
-        for n, cwd in enumerate(("../outside", str(outside))):
+        for n, cwd in enumerate(("../../outside", str(outside))):
             result = self._run({"job_id": f"escape-{n}", "command": "touch marker", "cwd": cwd})
             self.assertEqual(result.returncode, 4, result.stdout)
             self.assertFalse(marker.exists())
