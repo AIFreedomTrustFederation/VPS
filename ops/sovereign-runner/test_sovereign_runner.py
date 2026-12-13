@@ -17,6 +17,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+import fcntl
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -39,6 +41,16 @@ class BrokerTests(unittest.TestCase):
         self.out = self.tmp / "receipt.json"
         self.marker = self.tmp / "published"
         self.bad_marker = self.tmp / "bad-published"
+        self.state = self.tmp / "state"
+        self.state.mkdir(mode=0o700)
+        self.key = b"synthetic-verifier-key-for-tests-only"
+        self.key_file = self.tmp / "verifier.key"
+        self.key_file.write_bytes(self.key)
+        self.key_file.chmod(0o600)
+        self.webhook_key = "synthetic-webhook-key-for-tests-only"
+        self.webhook_file = self.tmp / "webhook.key"
+        self.webhook_file.write_text(self.webhook_key)
+        self.webhook_file.chmod(0o600)
 
         # A real bare repository with a main branch and one commit.
         self.work = self.tmp / "work"
@@ -82,7 +94,12 @@ class BrokerTests(unittest.TestCase):
             "bundle_id": f"{self.commit}-1-1",
             "bundle_sha256": self.digest,
         }
+        request.update({"expires_at": int(time.time()) + 300,
+                        "verification_receipt_sha256": "a" * 64})
         request.update(overrides)
+        raw = json.dumps(request, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+        request["authorization"] = hmac.new(self.key, b"aift.cortex.release-authorization.v1\x00" + raw,
+                                            hashlib.sha256).hexdigest()
         return request
 
     def _write_request(self, request: dict) -> Path:
@@ -94,6 +111,9 @@ class BrokerTests(unittest.TestCase):
         return run([
             sys.executable, str(BROKER),
             "--request", str(request_path),
+            "--authorization-key-file", str(self.key_file),
+            "--state", str(self.state),
+            "--enable-publish",
             "--store", str(self.store),
             "--digest-script", str(DIGEST),
             "--publish-command", publish or self.publish,
@@ -164,16 +184,19 @@ class BrokerTests(unittest.TestCase):
 
     def test_webhook_accepts_valid_signature(self) -> None:
         payload = json.dumps(self._request()).encode()
-        secret = "test-webhook-secret"
+        secret = self.webhook_key
         signature = "sha256=" + hmac.new(secret.encode(), payload, hashlib.sha256).hexdigest()
         result = run([
             sys.executable, str(BROKER),
+            "--authorization-key-file", str(self.key_file),
+            "--state", str(self.state),
+            "--enable-publish",
             "--store", str(self.store),
             "--digest-script", str(DIGEST),
             "--publish-command", self.publish,
             "--repo-url", str(self.bare),
             "--out", str(self.out),
-            "--webhook-secret", secret,
+            "--webhook-secret-file", str(self.webhook_file),
             "--signature", signature,
             "--payload", payload.decode(),
         ])
@@ -183,22 +206,84 @@ class BrokerTests(unittest.TestCase):
 
     def test_webhook_rejects_bad_signature(self) -> None:
         payload = json.dumps(self._request()).encode()
-        secret = "test-webhook-secret"
+        secret = self.webhook_key
         signature = "sha256=" + hmac.new(b"wrong", payload, hashlib.sha256).hexdigest()
         result = run([
             sys.executable, str(BROKER),
+            "--authorization-key-file", str(self.key_file),
+            "--state", str(self.state),
+            "--enable-publish",
             "--store", str(self.store),
             "--digest-script", str(DIGEST),
             "--publish-command", self.publish,
             "--repo-url", str(self.bare),
             "--out", str(self.out),
-            "--webhook-secret", secret,
+            "--webhook-secret-file", str(self.webhook_file),
             "--signature", signature,
             "--payload", payload.decode(),
         ])
         self.assertEqual(result.returncode, 4)
         self.assertFalse(self.out.exists())
         self.assertFalse(self.marker.exists())
+
+
+    def test_unsigned_and_forged_release_authorizations_are_rejected(self) -> None:
+        request = self._request()
+        for change in ("missing", "tampered"):
+            candidate = dict(request)
+            if change == "missing":
+                del candidate["authorization"]
+            else:
+                candidate["verification_receipt_sha256"] = "b" * 64
+            result = self._run(self._write_request(candidate))
+            self.assertEqual(result.returncode, 4, result.stdout)
+            self.assertFalse(self.marker.exists())
+
+    def test_expired_authorization_and_wrong_repository_are_rejected(self) -> None:
+        for request in (self._request(expires_at=int(time.time()) - 1),
+                        self._request(repository="untrusted/other")):
+            result = self._run(self._write_request(request))
+            self.assertEqual(result.returncode, 4, result.stdout)
+            self.assertFalse(self.marker.exists())
+
+    def test_bundle_must_bind_requested_commit(self) -> None:
+        request = self._request(bundle_id="0" * 40 + "-1-1")
+        result = self._run(self._write_request(request))
+        self.assertEqual(result.returncode, 4, result.stdout)
+        self.assertFalse(self.marker.exists())
+
+    def test_replay_is_rejected_across_processes(self) -> None:
+        path = self._write_request(self._request())
+        first = self._run(path)
+        self.assertEqual(first.returncode, 0, first.stdout)
+        self.marker.unlink()
+        self.out.unlink()
+        second = self._run(path)
+        self.assertEqual(second.returncode, 4, second.stdout)
+        self.assertIn("already reserved", second.stdout)
+        self.assertFalse(self.marker.exists())
+
+    def test_failed_attempt_cannot_be_automatically_replayed(self) -> None:
+        path = self._write_request(self._request())
+        self.assertEqual(self._run(path, publish=self.bad_publish).returncode, 4)
+        self.assertEqual(self._run(path).returncode, 4)
+        self.assertFalse(self.marker.exists())
+
+    def test_concurrent_release_is_rejected(self) -> None:
+        with (self.state / ".publish.lock").open("w") as lock:
+            os.chmod(lock.name, 0o600)
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            result = self._run(self._write_request(self._request()))
+            self.assertEqual(result.returncode, 4, result.stdout)
+            self.assertIn("another release", result.stdout)
+            self.assertFalse(self.marker.exists())
+
+    def test_publish_environment_does_not_inherit_host_secret(self) -> None:
+        with mock.patch.dict(os.environ, {"AIFT_PRIVATE_FIXTURE": "synthetic"}):
+            result = self._run(self._write_request(self._request()),
+                               publish="test -z \"$AIFT_PRIVATE_FIXTURE\" && " + self.publish)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertTrue(self.marker.exists())
 
 
 class WorkerTests(unittest.TestCase):
