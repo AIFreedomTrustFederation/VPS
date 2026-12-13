@@ -817,6 +817,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(info["executor"], "systemd-run")
         command = run_mock.call_args.args[0]
         self.assertIn("aift-worker-unit-test", command)
+        self.assertIn("--expand-environment=no", command)
         self.assertIn("User=1001", command)
         self.assertIn("NoNewPrivileges=yes", command)
         self.assertIn("RuntimeMaxSec=10s", command)
@@ -824,6 +825,78 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("ProtectHome=yes", command)
         self.assertIn("-i", command)
 
+
+    def test_second_signal_during_systemd_stop_is_unconfirmed(self):
+        spec = importlib.util.spec_from_file_location("worker_stop", WORKER)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with mock.patch.object(module.subprocess, "run",
+                               side_effect=module.WorkerInterrupted("second signal")):
+            with self.assertRaises(module.CleanupUnconfirmed):
+                module._stop_systemd_unit("fixture", {})
+
+    def test_nonzero_systemd_client_requires_confirmed_stop(self):
+        spec = importlib.util.spec_from_file_location("worker_nonzero", WORKER)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        workspace = self.tmp / "unit-error"
+        workspace.mkdir()
+        log = self.tmp / "unit-error.log"
+        log.touch()
+        with mock.patch.object(module, "_systemd_available", return_value=True), \
+             mock.patch.object(module, "_unshare_available", return_value=True), \
+             mock.patch.object(module.os, "geteuid", return_value=1001), \
+             mock.patch.object(module.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 7)), \
+             mock.patch.object(module, "_stop_systemd_unit",
+                               side_effect=module.CleanupUnconfirmed("unconfirmed")) as stop:
+            with self.assertRaises(module.CleanupUnconfirmed):
+                module._run_job("unit-error", "false", workspace, None, None,
+                                10, "on", "100%", "1G", 32, log)
+            stop.assert_called_once()
+        with mock.patch.object(module, "_systemd_available", return_value=True), \
+             mock.patch.object(module, "_unshare_available", return_value=True), \
+             mock.patch.object(module.os, "geteuid", return_value=1001), \
+             mock.patch.object(module.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 7)), \
+             mock.patch.object(module, "_stop_systemd_unit") as stop:
+            code, _ = module._run_job("unit-error", "false", workspace, None, None,
+                                      10, "on", "100%", "1G", 32, log)
+            self.assertEqual(code, 7)
+            stop.assert_called_once()
+
+    def test_artifact_conflict_does_not_publish_partial_output(self):
+        self.artifact_out.mkdir(exist_ok=True)
+        (self.artifact_out / "z.txt").write_text("original")
+        result = self._run({"job_id": "artifact-conflict",
+                            "command": "printf a > a.txt; printf z > z.txt",
+                            "artifact_paths": ["a.txt", "z.txt"]})
+        self.assertEqual(result.returncode, 4, result.stdout)
+        self.assertFalse((self.artifact_out / "a.txt").exists())
+        self.assertEqual((self.artifact_out / "z.txt").read_text(), "original")
+        self.assertFalse(self.receipt.exists())
+
+    def test_artifact_link_failure_rolls_back_only_created_files(self):
+        spec = importlib.util.spec_from_file_location("worker_artifact", WORKER)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        source = self.tmp / "artifact-source"
+        source.mkdir()
+        target = self.tmp / "artifact-target"
+        target.mkdir()
+        (source / "a").write_text("a")
+        (source / "z").write_text("z")
+        real_link = os.link
+        def conflict(src, dst, **kwargs):
+            if Path(dst).name == "z":
+                Path(dst).write_text("competing")
+                raise FileExistsError("fixture collision")
+            return real_link(src, dst, **kwargs)
+        with mock.patch.object(module.os, "link", side_effect=conflict):
+            with self.assertRaises(FileExistsError):
+                module._copy_artifacts(source, target, ["a", "z"])
+        self.assertFalse((target / "a").exists())
+        self.assertEqual((target / "z").read_text(), "competing")
 
     def test_timeout_terminates_background_process_group(self) -> None:
         marker = self.tmp / "late-write"
