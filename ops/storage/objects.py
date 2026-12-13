@@ -325,21 +325,30 @@ class Store:
             return True
 
     def replicate(self, object_id: str) -> list[str]:
-        meta = self.meta(object_id)
-        if meta is None:
-            return []
-        if meta.get("replicated_to") == self.peers:
-            return list(self.peers)
+        with self.lock:
+            meta = self.meta(object_id)
+            if meta is None:
+                return []
+            if meta.get("replicated_to") == self.peers:
+                return list(self.peers)
+            original = json.dumps(meta, sort_keys=True)
+            peers = list(self.peers)
         ok = []
-        for peer in self.peers:
+        for peer in peers:
             try:
                 self._send_to_peer(peer, object_id, meta)
                 ok.append(peer)
             except Exception as exc:
                 meta.setdefault("replication_errors", {})[peer] = str(exc)[:300]
         meta["replicated_to"] = ok
-        atomic_write(self.object_dir(object_id) / "meta.json",
-                     json.dumps(meta, indent=2, sort_keys=True).encode())
+        # Network I/O cannot hold the local store lock: peers may be
+        # replicating to each other. Revalidate before committing metadata.
+        with self.lock:
+            current = self.meta(object_id)
+            if current is None or json.dumps(current, sort_keys=True) != original:
+                return []
+            atomic_write(self.object_dir(object_id) / "meta.json",
+                         json.dumps(meta, indent=2, sort_keys=True).encode())
         return ok
 
     def _send_to_peer(self, peer: str, object_id: str, meta: dict) -> None:
@@ -527,7 +536,8 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError:
                     self._error(416, "unsatisfiable range")
                     return
-                if start > end or start >= meta["size"]:
+                end = min(end, meta["size"] - 1)
+                if start < 0 or start > end or start >= meta["size"]:
                     self.send_response(416)
                     self.send_header("Content-Range", f"bytes */{meta['size']}")
                     self.send_header("Content-Length", "0")
