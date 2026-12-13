@@ -8,6 +8,10 @@ No runner token, publication, signing, archive extraction or route changes.
 from __future__ import annotations
 
 import argparse
+import ctypes
+import errno
+import secrets
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -109,6 +113,82 @@ def private_root(root):
     return root
 
 
+@contextmanager
+def pinned_private_root(root):
+    """Linux descriptor-relative traversal, rejecting symlinks at every level."""
+    require(root.is_absolute() and ".." not in root.parts, "absolute safe directory required")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open("/", flags)
+    try:
+        for part in root.parts[1:]:
+            next_fd = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        info = os.fstat(fd)
+        require(info.st_uid == os.geteuid() and not info.st_mode & 0o077,
+                "directory must be owner-private")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def require_same_root(root, fd):
+    with pinned_private_root(root) as current:
+        original, observed = os.fstat(fd), os.fstat(current)
+        require((original.st_dev, original.st_ino) == (observed.st_dev, observed.st_ino),
+                "quarantine root changed during restore")
+
+
+def exists_at(fd, name):
+    try:
+        os.stat(name, dir_fd=fd, follow_symlinks=False)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def write_at(root_fd, name, data):
+    """Create only regular, exclusive outputs relative to the private stage."""
+    parts = safe_name(name).split("/")
+    fd = os.dup(root_fd)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        for part in parts[:-1]:
+            try:
+                os.mkdir(part, 0o700, dir_fd=fd)
+            except FileExistsError:
+                pass
+            next_fd = os.open(part, flags, dir_fd=fd)
+            os.fsync(fd)
+            os.close(fd)
+            fd = next_fd
+        out = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                      0o600, dir_fd=fd)
+        with os.fdopen(out, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def rename_no_replace(fd, source, target):
+    """Linux renameat2: atomic no-replace, even if a noncooperating writer races."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        rename = libc.renameat2
+    except AttributeError as exc:
+        raise Rejected("atomic no-replace rename unavailable") from exc
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(fd, os.fsencode(source), fd, os.fsencode(target), 1) != 0:
+        error = ctypes.get_errno()
+        if error == errno.EEXIST:
+            raise Rejected("bundle already quarantined")
+        raise OSError(error, os.strerror(error))
+
+
 def inventory_ok(items):
     require(isinstance(items, list) and 0 < len(items) <= MAX_FILES, "invalid inventory count")
     paths = {}
@@ -139,11 +219,15 @@ def inventory_ok(items):
     return items
 
 
-def bundle_digest(root):
-    result = subprocess.run(["/bin/bash", str(DIGEST), str(root)],
+def bundle_digest(root, pinned_fd=None):
+    # The child inherits the directory descriptor. '/.' makes the procfs
+    # descriptor path a directory rather than a symlink for the digest script.
+    path = str(root) if pinned_fd is None else f"/proc/self/fd/{pinned_fd}/."
+    result = subprocess.run(["/bin/bash", str(DIGEST), path],
                             env={"PATH": "/usr/bin:/bin", "LANG": "C",
                                  "CORTEX_BUNDLE_MAX_BYTES": str(MAX_TOTAL)},
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            pass_fds=() if pinned_fd is None else (pinned_fd,),
                             timeout=120, check=False)
     require(result.returncode == 0, "bundle digest verification failed")
     digest = result.stdout.decode().strip()
@@ -151,12 +235,12 @@ def bundle_digest(root):
     return digest
 
 
-def verify_bundle(root, subject):
+def verify_bundle(root, subject, pinned_fd=None):
     require(read_regular(root / "commit.txt", 128) == (subject["sha"] + "\n").encode(),
             "commit marker mismatch")
     require(decode(read_regular(root / "dist/release-marker.json", 4096)) ==
             {"commit": subject["sha"], "repository": REPO}, "release marker mismatch")
-    require(bundle_digest(root) == subject["bundle_sha256"], "bundle digest mismatch")
+    require(bundle_digest(root, pinned_fd) == subject["bundle_sha256"], "bundle digest mismatch")
 
 
 def snapshot(source, target, subject):
@@ -251,46 +335,52 @@ def export_bundle(source, subject, objects):
 
 def restore_bundle(root, subject, manifest_id, objects):
     subject_ok(subject)
-    private_root(root)
-    raw = objects.get(manifest_id, MAX_MANIFEST)
-    manifest = decode(raw)
-    require(isinstance(manifest, dict) and set(manifest) == {"schema", "subject", "files"}
-            and manifest["schema"] == SCHEMA and manifest["subject"] == subject,
-            "manifest subject mismatch")
-    items = inventory_ok(manifest["files"])
-    target = root / subject["bundle_id"]
-    fd = os.open(root / ".transfer.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    try:
-        info = os.fstat(fd)
-        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
-                and not info.st_mode & 0o077, "unsafe quarantine lock")
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        require(not os.path.lexists(target), "bundle already quarantined")
-        staging = Path(tempfile.mkdtemp(prefix=".incoming-", dir=root))
+    with pinned_private_root(root) as root_fd:
+        raw = objects.get(manifest_id, MAX_MANIFEST)
+        manifest = decode(raw)
+        require(isinstance(manifest, dict) and set(manifest) == {"schema", "subject", "files"}
+                and manifest["schema"] == SCHEMA and manifest["subject"] == subject,
+                "manifest subject mismatch")
+        items = inventory_ok(manifest["files"])
+        target = subject["bundle_id"]
+        fd = os.open(".transfer.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     0o600, dir_fd=root_fd)
         try:
-            for item in items:
-                data = objects.get(item["sha256"], item["size"]) if item["size"] else b""
-                require(len(data) == item["size"] and sha(data) == item["sha256"],
-                        "restored object identity mismatch")
-                dst = staging / item["name"]
-                dst.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                with dst.open("xb") as stream:
-                    stream.write(data)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-            verify_bundle(staging, subject)
-            require(not os.path.lexists(target), "bundle already quarantined")
-            staging.rename(target)
-            dfd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            info = os.fstat(fd)
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                    and not info.st_mode & 0o077, "unsafe quarantine lock")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            require_same_root(root, root_fd)
+            require(not exists_at(root_fd, target), "bundle already quarantined")
+            staging = ".incoming-" + secrets.token_hex(16)
+            os.mkdir(staging, 0o700, dir_fd=root_fd)
             try:
-                os.fsync(dfd)
+                stage_fd = os.open(staging, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                   dir_fd=root_fd)
+                try:
+                    for item in items:
+                        data = objects.get(item["sha256"], item["size"]) if item["size"] else b""
+                        require(len(data) == item["size"] and sha(data) == item["sha256"],
+                                "restored object identity mismatch")
+                        write_at(stage_fd, item["name"], data)
+                    verify_bundle(Path(f"/proc/self/fd/{stage_fd}"), subject, stage_fd)
+                    require_same_root(root, root_fd)
+                    # Check the stage directory's name still identifies the
+                    # pinned inode. The root must be inaccessible to workers.
+                    named = os.stat(staging, dir_fd=root_fd, follow_symlinks=False)
+                    pinned = os.fstat(stage_fd)
+                    require((named.st_dev, named.st_ino) == (pinned.st_dev, pinned.st_ino),
+                            "staging directory changed")
+                    os.fsync(stage_fd)
+                    rename_no_replace(root_fd, staging, target)
+                    os.fsync(root_fd)
+                finally:
+                    os.close(stage_fd)
             finally:
-                os.close(dfd)
+                if exists_at(root_fd, staging):
+                    shutil.rmtree(staging, dir_fd=root_fd)
         finally:
-            if staging.exists():
-                shutil.rmtree(staging)
-    finally:
-        os.close(fd)
+            os.close(fd)
     return {"schema": "aift.cortex.transport-receipt.v1", "subject": subject,
             "manifest_sha256": manifest_id, "files": len(items),
             "outcome": "QUARANTINED_NOT_ACCEPTED", "release_authorized": False}
