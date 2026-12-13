@@ -465,3 +465,30 @@ requires reconciliation; do not assume the active origin was unchanged
 after an uncertain transition. No production origin or signing authority
 is commissioned by this candidate. Exact-head hosted results and
 independent review are required before integration.
+
+### 8.8 Fixed broker-to-Cortex private staging (candidate)
+
+The broker now supports `--stage-store /absolute/private/staging` as a
+mutually exclusive alternative to the old fixture-only `--publish-command`.
+Live shell publication is prohibited. The fixed handoff invokes the existing
+`ops/cortex/stage.py` through an isolated Python interpreter, with the
+preflight digest derived from the already verified whole-bundle private
+copy. It retains the main-ref, authorization, provenance, reservation and
+inventory checks, requires a separate owner-private staging root and
+serializes staging with an exclusive lock. It copies only the approved dist
+inventory, never activates a route, and emits
+`aift.cortex.broker-stage-receipt.v1`, `STAGED_NOT_PUBLISHED`,
+`release_authorized: false`. The existing explicit broker enable flag is
+still required; it is not permission to publish. Stage and broker roots
+must be operator-controlled and separate from active origins. Failed
+reservations require reconciliation before any retry.
+
+Three added regression methods exercise real existing staging inventory
+validation through the fixture broker, rejection of a bad inventory despite
+a matching outer digest, and live shell prohibition before credentials are
+loaded. No automatic promotion, independent live signature, external App
+authentication, or public route activation is implied. Existing canonical
+Cortex production recovery remains unchanged. The previous 58f53a9d
+checkpoint passed both hosted workflows (49060133959 / 49060133941),
+including the final clean-checkout gate; this new candidate requires
+fresh exact-head QA and independent review.
