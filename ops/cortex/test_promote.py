@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -241,6 +242,40 @@ class PromoteTest(unittest.TestCase):
         self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
         self.assertEqual(state.read_text(), "invalid json")
         self.assertIsNone(self.proc_a.poll())
+
+
+    def test_pre_replace_sync_failure_stops_candidate_and_preserves_active(self):
+        path = self.runtime / "apps" / self.app / "active.json"
+        before = path.read_bytes()
+        candidate = start_origin(self.bundle_b, self.port_b, self.commit_b, self.digest_b, self.app)
+        self.addCleanup(lambda: promote.stop_process(candidate, 2))
+        wait_health(self.port_b, self.commit_b)
+        with mock.patch.object(promote.os, "fsync", side_effect=OSError("fixture file sync failure")):
+            self.assertFalse(promote.commit_candidate(path, {"commit": self.commit_b}, candidate))
+        self.assertIsNotNone(candidate.poll())
+        self.assertEqual(path.read_bytes(), before)
+        wait_health(self.port_a, self.commit_a)
+
+    def test_post_replace_sync_failure_keeps_both_origins_for_recovery(self):
+        path = self.runtime / "apps" / self.app / "active.json"
+        candidate = start_origin(self.bundle_b, self.port_b, self.commit_b, self.digest_b, self.app)
+        self.addCleanup(lambda: promote.stop_process(candidate, 2))
+        wait_health(self.port_b, self.commit_b)
+        new_state = {"commit": self.commit_b, "port": self.port_b, "pid": candidate.pid}
+        real_sync = os.fsync
+        calls = []
+        def sync(fd):
+            calls.append(fd)
+            if len(calls) == 2:
+                raise OSError("fixture directory sync failure")
+            return real_sync(fd)
+        with mock.patch.object(promote.os, "fsync", side_effect=sync):
+            self.assertFalse(promote.commit_candidate(path, new_state, candidate))
+        self.assertEqual(json.loads(path.read_text()), new_state)
+        self.assertIsNone(candidate.poll())
+        self.assertIsNone(self.proc_a.poll())
+        wait_health(self.port_a, self.commit_a)
+        wait_health(self.port_b, self.commit_b)
 
 
 def tempfile_dir() -> str:
