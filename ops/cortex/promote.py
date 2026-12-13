@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import tempfile
 import os
 import signal
 import subprocess
@@ -59,9 +61,21 @@ def read_state(path: Path) -> dict | None:
 
 def write_state_atomic(path: Path, state: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + f".tmp{os.getpid()}")
-    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    fd, name = tempfile.mkstemp(prefix=".active-", dir=path.parent)
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(state, indent=2, sort_keys=True) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+        dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def start_origin(root: Path, port: int, commit: str, digest: str, app: str, log: Path) -> subprocess.Popen:
@@ -122,7 +136,13 @@ def promote(args: argparse.Namespace) -> int:
 
     candidate_port = args.candidate_port or free_port()
     previous = None
-    if current and current.get("port") and current["port"] != candidate_port:
+    if current:
+        if current.get("port") == candidate_port:
+            log("promote_refused", reason="candidate_port_is_active")
+            return 3
+        if not current.get("port") or not isinstance(current.get("digest"), str) or not re.fullmatch(r"[a-f0-9]{64}", current["digest"]):
+            log("promote_refused", reason="missing_previous_integrity")
+            return 3
         previous = current
 
     log("candidate_starting", app=app, port=candidate_port, commit=release.commit,
@@ -155,6 +175,7 @@ def promote(args: argparse.Namespace) -> int:
         "previous_pid": old_pid,
         "previous_bundle": previous.get("bundle") if previous else None,
         "previous_commit": previous.get("commit") if previous else None,
+        "previous_digest": previous.get("digest") if previous else None,
         "promoted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "health": health,
     }
@@ -196,14 +217,22 @@ def rollback(args: argparse.Namespace) -> int:
     if not commit:
         log("rollback_refused", reason="missing_previous_commit")
         return 5
-    # The previous bundle's digest must be re-derived, not trusted from state.
+    # Recompute and compare against the digest recorded at prior promotion.
+    # Legacy state lacking that binding requires explicit operator recovery.
+    expected = current.get("previous_digest")
+    if not isinstance(expected, str) or not re.fullmatch(r"[a-f0-9]{64}", expected):
+        log("rollback_refused", reason="missing_previous_digest")
+        return 3
     try:
-        release = serve.Release(bundle, commit, REPO, None)
+        release = serve.Release(bundle, commit, REPO, expected)
     except (ValueError, OSError, json.JSONDecodeError) as exc:
         log("rollback_refused", reason="previous_unverified", error=str(exc))
         return 3
 
     candidate_port = args.candidate_port or free_port()
+    if candidate_port == current.get("port"):
+        log("rollback_refused", reason="candidate_port_is_active")
+        return 3
     log("rollback_candidate_starting", app=app, port=candidate_port, commit=commit)
     proc = start_origin(bundle, candidate_port, commit, release.digest, app,
                        runtime / "apps" / app / "rollback.log")
@@ -249,8 +278,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = build_parser().parse_args()
-    if not args.rollback and not args.expected_commit:
-        log("refused", reason="expected_commit_required")
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", args.app):
+        log("refused", reason="invalid_app")
+        return 2
+    if not args.rollback and (not re.fullmatch(r"[a-f0-9]{40}", args.expected_commit)
+                              or not re.fullmatch(r"[a-f0-9]{64}", args.expected_digest)):
+        log("refused", reason="expected_commit_and_digest_required")
         return 2
     if args.rollback:
         if args.bundle:
