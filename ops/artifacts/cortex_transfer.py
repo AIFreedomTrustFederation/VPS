@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+"""Private Cortex artifact transport over the existing Sovereign Cloud object API.
+
+Operator-side only. Input must be a frozen, privately managed bundle, not a
+live build directory. Transport integrity is not independent build provenance.
+No runner token, publication, signing, archive extraction or route changes.
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+import urllib.request
+from pathlib import Path
+from urllib.parse import urlsplit
+
+REPO = "AIFreedomTrustFederation/c-848263"
+SCHEMA = "aift.cortex.bundle-transport.v1"
+FIELDS = {"repository", "ref", "sha", "bundle_id", "bundle_sha256"}
+HEX = re.compile(r"[0-9a-f]{64}\Z")
+MAX_FILE = 64 * 1024 * 1024
+MAX_TOTAL = 256 * 1024 * 1024
+MAX_FILES = 10000
+MAX_MANIFEST = 8 * 1024 * 1024
+DIGEST = Path(__file__).resolve().parent.parent / "sovereign-runner/cortex-bundle-digest.sh"
+
+
+class Rejected(ValueError):
+    pass
+
+
+def require(ok, message):
+    if not ok:
+        raise Rejected(message)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False, allow_nan=False).encode()
+
+
+def decode(data):
+    def unique(pairs):
+        value = {}
+        for key, item in pairs:
+            require(key not in value, "duplicate JSON field")
+            value[key] = item
+        return value
+    return json.loads(data, object_pairs_hook=unique)
+
+
+def read_regular(path, limit, private=False):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_size <= limit,
+                "unsafe or oversized input file")
+        if private:
+            require(info.st_uid == os.geteuid() and not info.st_mode & 0o077,
+                    "credential must be owner-private")
+        data = stream.read(limit + 1)
+        require(len(data) == info.st_size and len(data) <= limit, "input size changed")
+    return data
+
+
+def subject_ok(subject):
+    require(isinstance(subject, dict) and set(subject) == FIELDS, "invalid subject fields")
+    require(subject["repository"] == REPO and subject["ref"] == "refs/heads/main",
+            "wrong repository or ref")
+    commit = subject["sha"]
+    require(isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit),
+            "invalid source commit")
+    bid, digest = subject["bundle_id"], subject["bundle_sha256"]
+    require(isinstance(bid, str) and len(bid) <= 100 and
+            re.fullmatch(commit + r"-[0-9]+-[0-9]+", bid), "invalid bundle identity")
+    require(isinstance(digest, str) and HEX.fullmatch(digest), "invalid bundle digest")
+    return subject
+
+
+def safe_name(name):
+    require(isinstance(name, str) and 0 < len(name.encode()) <= 400,
+            "invalid inventory name")
+    require(not any(ord(c) < 32 or ord(c) == 127 for c in name)
+            and "\\" not in name and ":" not in name
+            and all(p not in ("", ".", "..") for p in name.split("/")),
+            "unsafe inventory path")
+    require(name in {"commit.txt", "preflight.json"} or name.startswith("dist/"),
+            "unexpected bundle entry")
+    return name
+
+
+def private_root(root):
+    require(root.is_absolute() and root.is_dir() and not root.is_symlink(),
+            "private absolute directory required")
+    info = root.stat()
+    require(info.st_uid == os.geteuid() and not info.st_mode & 0o077,
+            "directory must be owner-private")
+    return root
+
+
+def inventory_ok(items):
+    require(isinstance(items, list) and 0 < len(items) <= MAX_FILES, "invalid inventory count")
+    paths = {}
+    total = 0
+    for item in items:
+        require(isinstance(item, dict) and set(item) == {"name", "size", "sha256"},
+                "invalid inventory entry")
+        name = safe_name(item["name"])
+        size, digest = item["size"], item["sha256"]
+        require(type(size) is int and 0 <= size <= MAX_FILE and
+                isinstance(digest, str) and HEX.fullmatch(digest), "invalid object size or hash")
+        if size == 0:
+            require(digest == sha(b""), "wrong empty-object digest")
+        require(name.casefold() not in paths, "duplicate inventory path")
+        paths[name.casefold()] = name
+        total += size
+    require(total <= MAX_TOTAL, "bundle quota exceeded")
+    require({"commit.txt", "preflight.json", "dist/index.html",
+             "dist/release-marker.json"} <= set(paths.values()), "incomplete bundle")
+    dirs = {}
+    for name in paths.values():
+        parts = name.split("/")
+        for i in range(1, len(parts)):
+            parent = "/".join(parts[:i])
+            folded = parent.casefold()
+            require(folded not in paths, "file/directory collision")
+            require(dirs.setdefault(folded, parent) == parent, "case-colliding directory")
+    return items
+
+
+def bundle_digest(root):
+    result = subprocess.run(["/bin/bash", str(DIGEST), str(root)],
+                            env={"PATH": "/usr/bin:/bin", "LANG": "C",
+                                 "CORTEX_BUNDLE_MAX_BYTES": str(MAX_TOTAL)},
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            timeout=120, check=False)
+    require(result.returncode == 0, "bundle digest verification failed")
+    digest = result.stdout.decode().strip()
+    require(HEX.fullmatch(digest), "invalid computed bundle digest")
+    return digest
+
+
+def verify_bundle(root, subject):
+    require(read_regular(root / "commit.txt", 128) == (subject["sha"] + "\n").encode(),
+            "commit marker mismatch")
+    require(decode(read_regular(root / "dist/release-marker.json", 4096)) ==
+            {"commit": subject["sha"], "repository": REPO}, "release marker mismatch")
+    require(bundle_digest(root) == subject["bundle_sha256"], "bundle digest mismatch")
+
+
+def snapshot(source, target, subject):
+    private_root(source)
+    require(not target.resolve().is_relative_to(source.resolve()), "overlapping snapshot roots")
+    items = []
+    total = 0
+    for folder, dirs, names in os.walk(source, followlinks=False):
+        for name in dirs:
+            entry = Path(folder) / name
+            require(stat.S_ISDIR(entry.lstat().st_mode), "unsafe directory in input")
+            relative = entry.relative_to(source).as_posix()
+            require(relative == "dist" or relative.startswith("dist/"), "unexpected directory")
+        for name in names:
+            src = Path(folder) / name
+            relative = safe_name(src.relative_to(source).as_posix())
+            data = read_regular(src, min(MAX_FILE, MAX_TOTAL - total))
+            total += len(data)
+            items.append({"name": relative, "size": len(data), "sha256": sha(data)})
+            require(len(items) <= MAX_FILES, "too many files")
+            dst = target / relative
+            dst.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with dst.open("xb") as stream:
+                stream.write(data)
+    items.sort(key=lambda item: item["name"])
+    inventory_ok(items)
+    verify_bundle(target, subject)
+    return items
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise Rejected("storage redirect rejected")
+
+
+class Objects:
+    """Existing private object service; no network access from build workloads."""
+    def __init__(self, base, token_file):
+        parsed = urlsplit(base)
+        require(parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "::1")
+                and parsed.port and not parsed.username and not parsed.password
+                and parsed.path in ("", "/") and not parsed.query and not parsed.fragment,
+                "storage must be a loopback HTTP origin (use approved local transport)")
+        self.base = base.rstrip("/")
+        token = read_regular(token_file, 4096, private=True).decode().strip()
+        require(bool(token) and not any(c.isspace() or ord(c) < 32 for c in token),
+                "invalid storage credential")
+        self.headers = {"Authorization": "Bearer " + token}
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+    def get(self, digest, limit):
+        require(isinstance(digest, str) and HEX.fullmatch(digest), "invalid object ID")
+        req = urllib.request.Request(self.base + "/v1/objects/" + digest, headers=self.headers)
+        with self.opener.open(req, timeout=120) as response:
+            require(response.status == 200, "storage read rejected")
+            data = response.read(limit + 1)
+        require(len(data) <= limit and sha(data) == digest, "storage object digest/size mismatch")
+        return data
+
+    def put(self, data):
+        digest = sha(data)
+        if not data:
+            return digest  # Empty files are represented by their exact empty digest.
+        req = urllib.request.Request(self.base + "/v1/objects", data=data, method="POST",
+                  headers={**self.headers, "Content-Type": "application/octet-stream"})
+        with self.opener.open(req, timeout=120) as response:
+            require(response.status == 201, "storage write rejected")
+            result = decode(response.read(65537))
+        require(result.get("object_id") == digest and result.get("sha256") == digest
+                and result.get("size") == len(data), "storage returned wrong object identity")
+        require(self.get(digest, len(data)) == data, "storage readback mismatch")
+        return digest
+
+
+def export_bundle(source, subject, objects):
+    subject_ok(subject)
+    with tempfile.TemporaryDirectory(prefix="cortex-transfer-") as temp:
+        target = Path(temp)
+        items = snapshot(source, target, subject)
+        for item in items:
+            data = read_regular(target / item["name"], MAX_FILE)
+            require(len(data) == item["size"] and sha(data) == item["sha256"],
+                    "snapshot changed")
+            require(objects.put(data) == item["sha256"], "object identity mismatch")
+        manifest = canonical({"schema": SCHEMA, "subject": subject, "files": items})
+        require(len(manifest) <= MAX_MANIFEST, "manifest too large")
+        manifest_id = objects.put(manifest)
+    return {"schema": "aift.cortex.transport-receipt.v1", "subject": subject,
+            "manifest_sha256": manifest_id, "files": len(items),
+            "outcome": "STORED_AND_READ_BACK", "release_authorized": False}
+
+
+def restore_bundle(root, subject, manifest_id, objects):
+    subject_ok(subject)
+    private_root(root)
+    raw = objects.get(manifest_id, MAX_MANIFEST)
+    manifest = decode(raw)
+    require(isinstance(manifest, dict) and set(manifest) == {"schema", "subject", "files"}
+            and manifest["schema"] == SCHEMA and manifest["subject"] == subject,
+            "manifest subject mismatch")
+    items = inventory_ok(manifest["files"])
+    target = root / subject["bundle_id"]
+    fd = os.open(root / ".transfer.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                and not info.st_mode & 0o077, "unsafe quarantine lock")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        require(not os.path.lexists(target), "bundle already quarantined")
+        staging = Path(tempfile.mkdtemp(prefix=".incoming-", dir=root))
+        try:
+            for item in items:
+                data = objects.get(item["sha256"], item["size"]) if item["size"] else b""
+                require(len(data) == item["size"] and sha(data) == item["sha256"],
+                        "restored object identity mismatch")
+                dst = staging / item["name"]
+                dst.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                with dst.open("xb") as stream:
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            verify_bundle(staging, subject)
+            require(not os.path.lexists(target), "bundle already quarantined")
+            staging.rename(target)
+            dfd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        finally:
+            if staging.exists():
+                shutil.rmtree(staging)
+    finally:
+        os.close(fd)
+    return {"schema": "aift.cortex.transport-receipt.v1", "subject": subject,
+            "manifest_sha256": manifest_id, "files": len(items),
+            "outcome": "QUARANTINED_NOT_ACCEPTED", "release_authorized": False}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("operation", choices=("export", "restore"))
+    parser.add_argument("--subject", type=Path, required=True)
+    parser.add_argument("--storage", required=True)
+    parser.add_argument("--token-file", type=Path, required=True)
+    parser.add_argument("--directory", type=Path, required=True)
+    parser.add_argument("--trusted-manifest-sha256")
+    args = parser.parse_args()
+    try:
+        subject = subject_ok(decode(read_regular(args.subject, 65536)))
+        objects = Objects(args.storage, args.token_file)
+        if args.operation == "export":
+            require(args.trusted_manifest_sha256 is None, "unexpected manifest argument")
+            receipt = export_bundle(args.directory, subject, objects)
+        else:
+            require(args.trusted_manifest_sha256 is not None,
+                    "independently supplied manifest SHA-256 required")
+            receipt = restore_bundle(args.directory, subject, args.trusted_manifest_sha256, objects)
+        print(json.dumps(receipt, sort_keys=True))
+        return 0
+    except Rejected as exc:
+        print(json.dumps({"outcome": "REJECTED", "reason": str(exc), "release_authorized": False}))
+        return 4
+    except Exception as exc:
+        print(json.dumps({"outcome": "REJECTED", "reason": type(exc).__name__,
+                          "release_authorized": False}))
+        return 4
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
