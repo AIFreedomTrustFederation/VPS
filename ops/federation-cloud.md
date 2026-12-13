@@ -368,3 +368,50 @@ verified isolation is required before automated countersigning. Do not sign
 an observed report merely because the service exited zero. The local tests
 exercise real bounded subprocess capture and report rejection plus mocked
 systemd command wiring; they do not establish live cgroup or host acceptance.
+
+### 8.5 Private artifact transport into quarantine (candidate)
+
+The operator-only `ops/artifacts/cortex_transfer.py` adapter reuses the
+existing authenticated encrypted Sovereign Cloud object service at
+`/v1/objects`. No new storage daemon, external artifact service, runner
+credential, or public gateway is introduced.
+
+On a commissioned trusted transfer host, freeze an owner-private bundle
+snapshot with no concurrent writers. Supply the separately authenticated
+exact subject JSON (repository/ref/sha/bundle_id/bundle_sha256) and an
+owner-private tenant token file. The adapter accepts only loopback HTTP
+origins, rejects redirects and disables proxy inheritance; use the existing
+approved secure transport to connect remote storage to loopback. Do not expose
+the storage endpoint directly on the public internet. Build workers must not
+receive the storage tokens or write into the privileged quarantine root.
+
+`export --subject SUBJECT --storage LOCAL_ORIGIN --token-file WRITER_TOKEN
+--directory PRIVATE_FROZEN_BUNDLE` verifies the exact source and release
+markers, whole-bundle digest, safe regular-file inventory and size limits,
+uploads nonempty files as content-addressed objects, reads each back and
+checks exact bytes, then stores and reads back the canonical manifest.
+An empty file is represented by its empty SHA-256 without uploading an empty
+object. The output is `STORED_AND_READ_BACK`, with a manifest digest and
+`release_authorized: false`.
+
+`restore --subject SUBJECT --storage LOCAL_ORIGIN --token-file READER_TOKEN
+--directory PRIVATE_QUARANTINE_ROOT --trusted-manifest-sha256 DIGEST` requires
+the manifest digest conveyed through an independently authenticated control
+channel. It verifies the manifest's exact subject, all bounded object hashes,
+rejects traversal, case collisions, special files and replacement, then
+checks the whole reconstructed bundle before publishing the directory into
+the private quarantine root under a local lock. It does not write into the
+broker's release store, run archived code or activate public routes.
+The output is `QUARANTINED_NOT_ACCEPTED`, not production acceptance.
+Partial storage uploads may remain after failure; operator quota and retention
+management is required. Content addressing detects changes but does not prove
+write-once retention or cross-host availability.
+
+Five additional tests exercise the existing real loopback encrypted storage
+process using synthetic tenant credentials: round trip, duplicate refusal,
+tampering, symlinks, tenant/read-only permissions, path traversal, subject
+binding and credential-file/origin restrictions. These tests are not live
+multi-host storage acceptance. Separate trusted check orchestration,
+signed producer/verifier evidence, authenticated control-channel binding,
+private intake migration, protected broker publication, and physical
+commissioning remain outstanding. No automatic signing or publication.
