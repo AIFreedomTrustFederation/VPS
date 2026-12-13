@@ -492,3 +492,36 @@ Cortex production recovery remains unchanged. The previous 58f53a9d
 checkpoint passed both hosted workflows (49060133959 / 49060133941),
 including the final clean-checkout gate; this new candidate requires
 fresh exact-head QA and independent review.
+
+### 8.9 Tenant-scoped Cortex storage identity (candidate)
+
+Cortex now requires the explicit tenant-v1 object API:
+`POST /v1/tenant-objects` and
+`GET /v1/tenant-objects/<plaintext-sha256>`. The authenticated tenant
+and plaintext digest are domain-separated into a distinct SHA-256 storage
+identifier. The manifest remains a plaintext-integrity reference; the
+client requires the tenant-v1 response marker and verifies all bytes on
+readback. Tenants storing identical bytes receive separate encrypted object
+records and can neither read nor overwrite the other's record through the
+scoped interface. Legacy object URLs, data and AES-GCM associated data are
+unchanged; legacy cross-tenant duplicate uploads now fail with 409 instead
+of returning another tenant's metadata. Quota admission is serialized with
+creation; idempotent duplicate uploads need no additional quota. Replication
+validates identity and rejects existing ownership/content conflicts before
+metadata replacement.
+
+This is an additive API, not an in-place migration or deletion of legacy
+objects. Earlier Cortex transfer manifests stored only through legacy
+endpoints must be re-exported from independently verified source into
+tenant-v1, then independently bound to the intended release. Do not silently
+fall back to legacy reads. Commission all authorized storage nodes and
+clients together; validate backup, replication and quotas on the physical
+infrastructure before enabling any deployment. The new endpoint is not a
+production authorization and does not prove immutable storage, distributed
+quota atomicity, or concurrent same-tenant multi-node write convergence.
+
+Prior checkpoint 1449a138: both hosted workflows passed
+49064486299 / 49064486257. Four new regression methods exercise identical
+bytes and ciphertext separation across tenants and peers, legacy collision
+refusal, exact-quota idempotence, and real two-tenant Cortex export/restore.
+Exact-head QA and independent review are required for this increment.
