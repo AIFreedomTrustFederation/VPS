@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # AIFT S0.5 — isolated Mox protocol acceptance; no production changes.
+# Requires AIFT_QA_REF set to the exact candidate SHA (no historical default).
 set -Eeuo pipefail
 set +x
 umask 077
 export AIFT_QA_SCRIPT_PATH="${BASH_SOURCE[0]}"
 export AIFT_QA_REPO="${AIFT_QA_REPO:-$HOME/VPS}"
-export AIFT_QA_REF="${AIFT_QA_REF:-0277b527adea6cc03cdf1489b2f0251b281007ba}"
+: "${AIFT_QA_REF:?AIFT_QA_REF must be set to the exact 40-hex candidate SHA}"
+export AIFT_QA_REF
 export AIFT_MOX_BIN="${AIFT_MOX_BIN:-$HOME/.aift-sacramento-node-001/mail/bin/mox}"
 command -v python3 >/dev/null || { echo 'FAIL: python3 is required'; exit 2; }
 exec python3 - <<'PY'
@@ -43,7 +45,6 @@ def run(args, *, input=None, timeout=45, cwd=None):
     global stage
     result=subprocess.run([str(x) for x in args],input=input,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=timeout,cwd=cwd)
     if result.returncode:
-        # Only fixture-generated data is in these logs. Redact secrets nonetheless.
         output=(result.stdout+result.stderr).decode(errors='replace')[-2400:]
         for s in confidential: output=output.replace(s,'<redacted>')
         print('Command diagnostic:', output, file=sys.stderr,flush=True)
@@ -101,7 +102,6 @@ def remove(box,uid):
 def cleanup():
     global proc,logfile
     if proc is not None:
-        # Stop only the process group created by this program. No pkill or live service scripts.
         try:
             if proc.poll() is None:
                 try: ctl('stop')
@@ -113,7 +113,6 @@ def cleanup():
             try: proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 os.killpg(proc.pid,signal.SIGKILL);proc.wait(timeout=5)
-            # A proot child may outlive its parent: check entire private process group.
             try: os.killpg(proc.pid,0)
             except ProcessLookupError: pass
             else:
@@ -141,7 +140,6 @@ try:
     stage='Read pinned Git candidate'
     exists=subprocess.run(['git','-C',str(repo),'cat-file','-e',ref+'^{commit}'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode==0
     if not exists:
-        # Fetch objects only; no checkout, merge, pull or reset.
         git('fetch','--no-tags','origin',f'refs/heads/{branch}')
     commit=git('rev-parse',ref+'^{commit}').decode().strip()
     check(commit==ref,'Pinned candidate commit verified')
@@ -163,7 +161,6 @@ try:
     check(True,'Native static and dynamic configuration valid')
     static=cfg/'mox.conf';text=static.read_text();ports={};held=[]
     try:
-        # Reserve every native listener until the whole configuration is written.
         for old in set(map(int,re.findall(r'(?m)^\t+Port:[ \t]*(\d+)[ \t]*$',text))):
             if old==0: continue
             s=socket.socket();s.bind(('127.0.0.1',0));held.append(s);ports[old]=s.getsockname()[1]
@@ -172,13 +169,10 @@ try:
             s=socket.socket();s.bind(('127.0.0.1',0));held.append(s);ports[name]=s.getsockname()[1]
         text=re.sub(r'(?m)^(\t+Port:[ \t]*)(\d+)[ \t]*$',lambda m:m.group(1)+str(ports.get(int(m.group(2)),int(m.group(2)))),text)
         static.write_text(text)
-        # Use exact candidate dynamic configuration; webhook targets are unused isolated ports,
-        # never the running Federation relay or sink. All credentials are throwaway.
         rendered=template.decode()
         for key,value in {'RELAY_PORT':str(ports['relay']),'SINK_PORT':str(ports['sink']),'WEBHOOK_TOKEN':secrets.token_hex(32),'INCOMING_TOKEN':secrets.token_hex(32)}.items():
             if key.endswith('TOKEN'): confidential.append(value)
             rendered=rendered.replace('{{'+key+'}}',value)
-        # Documentation comments may mention placeholders, but all actual values must resolve.
         check(not re.search(r'\{\{[^}]+\}\}',rendered),'Candidate dynamic placeholders resolved')
         (cfg/'domains.conf').write_text(rendered)
         stage='Validate native static plus candidate dynamic configuration'
@@ -251,7 +245,6 @@ try:
         for _,uid in fixtures[1:]: remove(box,uid)
         remove(other,uid_control)
         check(not uids(box) and not uids(other),'All test messages removed with targeted cleanup')
-    # Negative TLS test: the isolated certificate must not be trusted by the ordinary system trust store.
     stage='Untrusted certificate rejection'
     try:
         unexpected=imaplib.IMAP4_SSL('localhost',ports[1993],ssl_context=ssl.create_default_context(),timeout=12)
