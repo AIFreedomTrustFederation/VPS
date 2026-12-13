@@ -303,3 +303,39 @@ enrollment, live App token or broker host has been commissioned by this
 change. The regression suite uses freshly generated real Ed25519 signatures
 and synthetic registry/API fixtures; it does not establish actual trust
 registry deployment or independent execution. Production stays disabled.
+
+### 8.3 Executable independent check runner (unsigned)
+
+`ops/sovereign-runner/verify-cortex.py` runs the concrete Cortex release
+checks, not a user-supplied list of successful check names. Use only a
+dedicated non-root verifier account on an authorized disposable,
+network-restricted host with no broker, App, signing or publication keys
+available to the build. The command does not itself establish OS isolation.
+Provision authenticated complete local Cortex and Forge mirrors, Node 22,
+an offline npm cache, checksum-verified gitleaks 8.30.1, Playwright 1.63.0
+and its preinstalled Chromium cache. Cache locations and tool binaries must
+be operator controlled. The candidate directory is read-only to the runner.
+
+The runner clones and integrity-checks full Git mirrors, checks out exact
+Cortex SHA and existing Forge pin, scans all mirror refs, installs locked
+dependencies offline without lifecycle scripts, executes all existing Node
+regressions plus lint/typecheck/build, runs the pinned Forge preflight,
+recreates the full release bundle and compares its exact digest to the
+producer's bundle, then executes the existing real browser checks against
+loopback preview of the rebuilt bytes. It rechecks the candidate and
+preflight inventory after browser execution. Non-reproducible bytes or any
+failed check reject the candidate; no automatic downgrade is allowed.
+
+The CLI requires `--subject` (exact repository/ref/sha/bundle_id/
+bundle_sha256 JSON), `--source-mirror`, `--forge-mirror`, `--bundle`,
+`--npm-cache`, `--browser-cache`, `--gitleaks`, and explicit
+`--isolated-verifier`. Its successful output is
+`UNSIGNED_CHECKS_PASSED`, with `release_authorized: false`.
+It cannot sign or publish. A separately commissioned trusted supervisor
+must authenticate the actual execution, not merely consume a JSON file
+from an untrusted worker, before signing the section 8.2 envelope. That
+supervisor, key enrollment, actual independent full Cortex rebuild,
+browser runtime and protected release integration remain outstanding.
+Canonical QA exercises real local Git, digest and process primitives
+with synthetic fixtures; it does not execute the complete live Cortex
+verifier on a physical host.
