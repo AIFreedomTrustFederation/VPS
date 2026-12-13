@@ -523,6 +523,62 @@ class VerifierExecutionTests(unittest.TestCase):
             self.tmp, env, "fixture", capture=True), b"clean")
 
 
+class VerifierSupervisorTests(unittest.TestCase):
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("verifier_supervisor", HERE / "supervise-verifier.py")
+        self.supervisor = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.supervisor)
+        self.subject = {"repository": self.supervisor.REPO, "ref": "refs/heads/main",
+                        "sha": "a" * 40, "bundle_id": "a" * 40 + "-1-1",
+                        "bundle_sha256": "b" * 64}
+        self.report = {"schema": "aift.cortex.unsigned-verifier-report.v1",
+                       "subject": self.subject, "outcome": "UNSIGNED_CHECKS_PASSED",
+                       "checks": {k: True for k in self.supervisor.CHECKS},
+                       "dependency_lock_sha256": "c" * 64, "completed_at": 10,
+                       "forge_pin": self.supervisor.FORGE_PIN, "release_authorized": False}
+
+    def test_report_shape_does_not_authorize_release(self):
+        report = self.supervisor.validate_report(self.report, self.subject, 9, 11)
+        self.assertFalse(report["release_authorized"])
+        for changes in ({"release_authorized": True}, {"completed_at": 8},
+                        {"forge_pin": "0" * 40}, {"checks": {"tests": True}},
+                        {"subject": dict(self.subject, sha="0" * 40)}):
+            with self.assertRaises(self.supervisor.Rejected):
+                self.supervisor.validate_report(dict(self.report, **changes), self.subject, 9, 11)
+
+    def test_real_capture_is_bounded_and_times_out(self):
+        rc, raw = self.supervisor.bounded_capture(["/bin/sh", "-c", "printf verified"], 2)
+        self.assertEqual((rc, raw), (0, b"verified"))
+        with self.assertRaisesRegex(self.supervisor.Rejected, "exceeds limit"):
+            self.supervisor.bounded_capture(
+                [sys.executable, "-c", "print('x' * 70000)"], 2)
+        with self.assertRaisesRegex(self.supervisor.Rejected, "deadline"):
+            self.supervisor.bounded_capture(["/bin/sleep", "2"], 0.1)
+
+    def test_systemd_command_requires_nonroot_credential_free_boundary(self):
+        from types import SimpleNamespace
+        args = SimpleNamespace(**{name: Path("/opt/fixture") / name for name in
+                               ("python", "subject", "source_mirror", "forge_mirror",
+                                "bundle", "npm_cache", "browser_cache", "gitleaks")})
+        account = SimpleNamespace(pw_uid=1001, pw_gid=1001)
+        cmd = self.supervisor.unit_command(args, account, "fixture-unit")
+        for item in ("User=1001", "Group=1001", "PrivateNetwork=yes",
+                     "ProtectSystem=strict", "KillMode=control-group", "-I",
+                     "NoNewPrivileges=yes", "RuntimeMaxSec=7200s"):
+            self.assertIn(item, cmd)
+        self.assertNotIn("--enable-publish", cmd)
+        self.assertNotIn("--app-key-file", cmd)
+        self.assertNotIn("--authorization-key-file", cmd)
+
+    def test_uncommissioned_supervisor_rejects_before_execution(self):
+        from types import SimpleNamespace
+        with mock.patch.object(self.supervisor.os, "geteuid", return_value=0), \
+             mock.patch.object(self.supervisor, "bounded_capture") as capture:
+            with self.assertRaises(self.supervisor.Rejected):
+                self.supervisor.execute(SimpleNamespace(commissioned_boundary=False))
+        capture.assert_not_called()
+
+
 class WorkerTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="aift-worker-test-"))
