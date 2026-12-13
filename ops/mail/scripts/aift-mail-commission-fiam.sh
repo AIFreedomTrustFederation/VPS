@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# AIFT Sovereign Mail S0.7 — private FIAM acceptance mailbox commissioning.
+# AIFT Sovereign Mail S0.8 — private FIAM acceptance mailbox commissioning.
 # Idempotent. Only advances states on actual checks and matching receipts.
 # Canonical acceptance is ops/mail/scripts/aift-mail-s05-acceptance.sh
 # (AIFT_QA_REF must be the exact candidate SHA).
+# Coordinates exclusively through VPS PR #78.
 #
 # States:
 #   PREPARED                      config + account password set
@@ -129,12 +130,24 @@ ref = os.environ["CANDIDATE"]
 d = pathlib.Path(os.environ["EVIDENCE_DIR"])
 max_age_hours = int(os.environ.get("AIFT_RECEIPT_MAX_AGE_HOURS", "168"))
 now = datetime.datetime.now(datetime.timezone.utc)
+REQUIRED_CHECKS = {
+    "Exact candidate SHA provided",
+    "Pinned candidate commit verified",
+    "TLS certificate and hostname verification enabled",
+    "UIDPLUS advertised by actual server",
+    "SELECT succeeds and UIDVALIDITY is positive for both accounts",
+    "All six messages have distinct UIDs",
+    "Cross-account mailbox isolation verified",
+    "UID-specific expunge removed only target",
+    "Untrusted certificate rejected",
+    "Incorrect credentials rejected",
+}
 for p in sorted(d.glob("s05-*.json"), reverse=True):
     try:
         r = json.loads(p.read_text())
     except Exception:
         continue
-    if r.get("candidateCommit") != ref:
+    if r.get("candidateCommit") != ref or r.get("candidateRequested") != ref:
         continue
     if r.get("result") != "PASS" or r.get("cleanup") != "PASS":
         continue
@@ -142,19 +155,25 @@ for p in sorted(d.glob("s05-*.json"), reverse=True):
         continue
     if r.get("passedChecks", 0) < 40:
         continue
-    # Provenance: candidate requested must match commit; hashes must be present.
-    if r.get("candidateRequested") != ref:
+    # Hashes must be present and non-empty.
+    if not (r.get("candidateDomainTemplateSha256") and r.get("harnessSha256") and r.get("moxBinarySha256")):
         continue
-    if not r.get("candidateDomainTemplateSha256") or not r.get("harnessSha256"):
+    # UIDVALIDITY must be positive integer.
+    uv = r.get("uidValidity")
+    if not isinstance(uv, int) or uv <= 0:
         continue
-    if not r.get("moxBinarySha256") or not r.get("uidValidity"):
+    # Required check identities must be present and PASS.
+    checks = {c.get("name"): c.get("status") for c in r.get("checks", []) if isinstance(c, dict)}
+    if not all(checks.get(name) == "PASS" for name in REQUIRED_CHECKS):
         continue
-    # Freshness: finishedAt within max age.
+    # Freshness: finishedAt must be parseable, not in the future, and within max age.
     finished = r.get("finishedAt")
     if not finished:
         continue
     try:
         ft = datetime.datetime.fromisoformat(finished.replace("Z", "+00:00"))
+        if ft > now:
+            continue  # reject future dates
         age = (now - ft).total_seconds() / 3600
         if age > max_age_hours:
             continue
@@ -165,7 +184,7 @@ for p in sorted(d.glob("s05-*.json"), reverse=True):
 sys.exit(1)
 PY
     STATE="ISOLATED_PROTOCOL_ACCEPTED"
-    say "STATE: $STATE (matching fresh S0.5 receipt with hashes for $CANDIDATE)"
+    say "STATE: $STATE (matching fresh S0.5 receipt with hashes, required checks and positive UIDVALIDITY for $CANDIDATE)"
   else
     say "No matching fresh isolated-protocol receipt for $CANDIDATE; remaining at PREPARED"
   fi
@@ -191,8 +210,9 @@ try:
     status, caps = m.capability()
     if status != "OK" or not caps or b"UIDPLUS" not in b" ".join(caps).upper().split():
         sys.exit(2)
-    m.select("INBOX")
-    # Reuse the same UIDVALIDITY response check used by the S0.5 harness.
+    status, _ = m.select("INBOX")
+    if status != "OK":
+        sys.exit(4)
     kind, vals = m.response("UIDVALIDITY")
     if kind != "UIDVALIDITY" or not vals or not vals[0] or not vals[0].isdigit() or int(vals[0]) <= 0:
         sys.exit(3)
@@ -221,7 +241,6 @@ if [[ "$UPLOAD" -eq 1 ]]; then
     die "refusing --upload: not LOCALLY_ACCEPTED"
   fi
   command -v gh >/dev/null 2>&1 || die "gh required"
-  # Must successfully read the flag; unknown status rejects mutation.
   if ! existing=$(gh variable get FIAM_INBOX_COMMISSIONED --env "$ENV_NAME" --repo "$REPO" 2>/dev/null); then
     die "refusing secret mutation: commissioning flag cannot be reliably determined"
   fi
@@ -238,12 +257,11 @@ if [[ "$UPLOAD" -eq 1 ]]; then
   gh secret set FIAM_INBOX_IMAP_USER --env "$ENV_NAME" --repo "$REPO" --body "$FIAM_ACCOUNT" || die "USER secret failed"
   gh secret set FIAM_INBOX_IMAP_PASSWORD --env "$ENV_NAME" --repo "$REPO" <"$SECRETS_DIR/fiam-imap-password" || die "PASSWORD secret failed"
   gh secret set FIAM_ACCEPTANCE_ADDRESSES --env "$ENV_NAME" --repo "$REPO" --body "$ADDRESSES" || die "ADDRESSES secret failed"
-  # Also set the port secret if the environment supports it.
-  gh secret set FIAM_INBOX_IMAP_PORT --env "$ENV_NAME" --repo "$REPO" --body "$IMAP_PORT" || say "PORT secret set skipped or failed (non-fatal)"
+  # Port upload is fatal; partial success is refused.
+  gh secret set FIAM_INBOX_IMAP_PORT --env "$ENV_NAME" --repo "$REPO" --body "$IMAP_PORT" || die "PORT secret failed"
   say "Secrets uploaded to $REPO $ENV_NAME. Verified flag left unset."
 fi
 
-# Nonzero if the caller required full local acceptance and it was not reached.
 if [[ "${AIFT_REQUIRE_LOCAL_ACCEPTANCE:-}" == "1" && "$STATE" != "LOCALLY_ACCEPTED" ]]; then
   die "required local acceptance not reached (state=$STATE)"
 fi
@@ -251,4 +269,5 @@ fi
 say "Final STATE: $STATE"
 say "No credentials printed. Production commissioning remains gated on independent verification."
 say "Canonical acceptance: bash ops/mail/scripts/aift-mail-s05-acceptance.sh (AIFT_QA_REF=$CANDIDATE)"
-say "Previous 46/46 receipt remains valid only for its original candidate; it is not acceptance of later harness changes."
+say "Historical 46/46 receipt remains valid only for its original candidate; it is not acceptance of later harness changes or of a permanent production installation."
+say "Private authenticated connectivity and Hermes-coordinated supervision remain outstanding."
