@@ -358,6 +358,8 @@ def _app_api(root: Path, key_file: Path):
         if git("rev-parse", "HEAD") != AIFT_OS_PIN or git("status", "--porcelain", "--untracked-files=all", "--ignored", "--", "federation_automation") or git("status", "--porcelain", "--untracked-files=all"):
             _fail("AIFT-OS authentication checkout must be clean and at the reviewed pin")
         sys.path.insert(0, str(root))
+        previous_bytecode = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
         try:
             from federation_automation import core, evidence
             if Path(evidence.__file__).resolve() != root / "federation_automation" / "evidence.py":
@@ -370,6 +372,7 @@ def _app_api(root: Path, key_file: Path):
             # validates the requested repository and rejects excess permissions.
             return core.App(str(key_file)).token(REPOSITORY, core.READ), evidence
         finally:
+            sys.dont_write_bytecode = previous_bytecode
             sys.path.remove(str(root))
     except BrokerError:
         raise
@@ -541,6 +544,8 @@ def handle_request(
     if not fixture_mode and stage_store is None:
         _fail("live publication disabled; fixed private staging only")
     if stage_store is not None:
+        if not stage_store.is_absolute() or stage_store.is_symlink():
+            _fail("staging store must be an absolute real directory")
         if publish_command or publish_env:
             _fail("staging cannot accept a publish command or publish credentials")
         if stage_store.resolve().is_relative_to(store.resolve()) or store.resolve().is_relative_to(stage_store.resolve()):
@@ -568,9 +573,9 @@ def handle_request(
             # Network lookup can take longer than the remaining validity.
             # Both locks are held before the final freshness check/reservation.
             check_main()
-            verify_authorization(request, authorization_key)
             if not fixture_mode:
                 provenance_summary = verify_provenance(request, provenance, producer_keys, verifier_keys)
+            verify_authorization(request, authorization_key)
             _reserve_release(state, commit, request)
             if stage_store is not None:
                 staged = stage_verified_bundle(staging, stage_store, commit, state, stage_lock_fd)
@@ -791,12 +796,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.out:
         try:
             args.out.parent.mkdir(parents=True, exist_ok=True)
-            # A requested receipt copy must not replace prior evidence.
-            fd = os.open(args.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                stream.write(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
-                stream.flush()
-                os.fsync(stream.fileno())
+            # Sync a private complete copy before publishing without replacement.
+            fd, name = tempfile.mkstemp(prefix=".receipt-", dir=args.out.parent)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    stream.write(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.link(name, args.out, follow_symlinks=False)
+                dfd = os.open(args.out.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+            finally:
+                Path(name).unlink(missing_ok=True)
         except OSError:
             print(json.dumps({"event": "receipt_copy_failed_after_completed_attempt",
                               "action": "recover completed receipt from stdout; do not retry"}),
