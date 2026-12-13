@@ -364,6 +364,40 @@ class BrokerTests(unittest.TestCase):
             self.assertEqual(result.returncode, 4, result.stdout)
             self.assertFalse(self.marker.exists())
 
+    def test_app_import_does_not_dirty_pinned_package(self):
+        spec = importlib.util.spec_from_file_location("broker_import_clean", BROKER)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        root = self.tmp / "fixture-checkout"
+        package = root / "federation_automation"
+        package.mkdir(parents=True)
+        (package / "__init__.py").write_text("")
+        (package / "evidence.py").write_text("MARKER = True\n")
+        (package / "core.py").write_text(
+            "APP_ID = " + str(module.FEDERATION_APP_ID) + "\n"
+            "OWNER = " + repr(module.REPOSITORY.split("/")[0]) + "\n"
+            "READ = {}\n"
+            "class App:\n"
+            "    def __init__(self, path): pass\n"
+            "    def token(self, repo, permissions): return 'fixture-token'\n")
+        def git(root, *args):
+            if args[0] == "rev-parse":
+                return module.AIFT_OS_PIN
+            return "unexpected cache" if list(package.rglob("*.pyc")) else ""
+        with mock.patch.dict(sys.modules):
+            for name in list(sys.modules):
+                if name == "federation_automation" or name.startswith("federation_automation."):
+                    sys.modules.pop(name)
+            with mock.patch.object(module, "_trusted_checkout_git", side_effect=git), \
+                 mock.patch.object(sys, "dont_write_bytecode", False):
+                for _ in range(2):
+                    token, evidence = module._app_api(root, self.key_file)
+                    self.assertEqual(token, "fixture-token")
+                    self.assertTrue(evidence.MARKER)
+                    self.assertFalse(sys.dont_write_bytecode)
+                self.assertFalse(list(package.rglob("*.pyc")))
+                self.assertFalse((package / "__pycache__").exists())
+
     def test_trusted_checkout_git_uses_exact_exception_and_rejects_symlink(self):
         spec = importlib.util.spec_from_file_location("broker_git", BROKER)
         module = importlib.util.module_from_spec(spec)
