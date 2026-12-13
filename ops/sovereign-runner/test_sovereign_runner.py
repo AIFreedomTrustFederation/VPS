@@ -162,6 +162,16 @@ class BrokerTests(unittest.TestCase):
                    "--out", str(self.out)]
         return target, command
 
+    def test_relative_staging_path_does_not_consume_reservation(self):
+        target, command = self._stage_fixture()
+        command[command.index("--stage-store") + 1] = target.name
+        result = run(command, cwd=self.tmp)
+        self.assertEqual(result.returncode, 4, result.stdout)
+        self.assertIn("absolute real directory", result.stdout)
+        self.assertFalse((self.state / (self.commit + ".reserved.json")).exists())
+        command[command.index("--stage-store") + 1] = str(target)
+        self.assertEqual(run(command).returncode, 0)
+
     def test_fixed_broker_staging_uses_existing_inventory_gate(self):
         target, command = self._stage_fixture()
         result = run(command)
@@ -358,10 +368,11 @@ class BrokerTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("broker_git", BROKER)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        with tempfile.TemporaryDirectory(dir=Path.home(), prefix="aift-trusted-git-") as tmp:
+        with tempfile.TemporaryDirectory(dir=Path.home().resolve(), prefix="aift-trusted-git-") as tmp:
             root = Path(tmp) / "checkout"
             root.mkdir(mode=0o700)
-            result = run(["git", "init", str(root)])
+            result = run(["git", "init", str(root)], env={"PATH": os.defpath, "LANG": "C.UTF-8",
+                         "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"})
             self.assertEqual(result.returncode, 0, result.stderr)
             with mock.patch.object(module.subprocess, "run", wraps=subprocess.run) as git:
                 self.assertEqual(module._trusted_checkout_git(root, "rev-parse", "--is-inside-work-tree"), "true")
@@ -1020,6 +1031,31 @@ class WorkerTests(unittest.TestCase):
             self.assertTrue(shutdown.finalizing)
         finally:
             signal.signal(signal.SIGTERM, old)
+
+    def test_timeout_receipt_sync_failure_retains_workspace(self):
+        spec = importlib.util.spec_from_file_location("worker_timeout_sync", WORKER)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        real_sync = os.fsync
+        def sync(fd):
+            import stat
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError("fixture directory sync failure")
+            return real_sync(fd)
+        with mock.patch.object(module.os, "fsync", side_effect=sync):
+            with self.assertRaises(module.CleanupUnconfirmed):
+                module.handle_job({"job_id": "timeout-sync", "command": "sleep 5", "timeout": 1},
+                                  self.workspace_root, self.artifact_out, self.receipt, False, "off")
+        self.assertTrue((self.workspace_root / "timeout-sync").is_dir())
+        self.assertEqual(json.loads(self.receipt.read_text())["event"], "TIMEOUT")
+
+    def test_artifact_receipt_path_collision_rejected_before_export(self):
+        self.receipt = self.artifact_out / "receipt.json"
+        result = self._run({"job_id": "receipt-collision", "command": "printf bad > receipt.json; printf a > a.txt",
+                            "artifact_paths": ["receipt.json", "a.txt"]})
+        self.assertEqual(result.returncode, 4, result.stdout)
+        self.assertFalse(self.receipt.exists())
+        self.assertFalse((self.artifact_out / "a.txt").exists())
 
     def test_shutdown_interrupts_before_but_not_during_finalization(self):
         spec = importlib.util.spec_from_file_location("worker_shutdown", WORKER)
