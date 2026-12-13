@@ -293,9 +293,10 @@ class Objects:
 
     def get(self, digest, limit):
         require(isinstance(digest, str) and HEX.fullmatch(digest), "invalid object ID")
-        req = urllib.request.Request(self.base + "/v1/objects/" + digest, headers=self.headers)
+        req = urllib.request.Request(self.base + "/v1/tenant-objects/" + digest, headers=self.headers)
         with self.opener.open(req, timeout=120) as response:
-            require(response.status == 200, "storage read rejected")
+            require(response.status == 200 and response.headers.get("X-Object-Identity") == "tenant-v1",
+                    "tenant-scoped storage read rejected")
             data = response.read(limit + 1)
         require(len(data) <= limit and sha(data) == digest, "storage object digest/size mismatch")
         return data
@@ -304,13 +305,15 @@ class Objects:
         digest = sha(data)
         if not data:
             return digest  # Empty files are represented by their exact empty digest.
-        req = urllib.request.Request(self.base + "/v1/objects", data=data, method="POST",
+        req = urllib.request.Request(self.base + "/v1/tenant-objects", data=data, method="POST",
                   headers={**self.headers, "Content-Type": "application/octet-stream"})
         with self.opener.open(req, timeout=120) as response:
             require(response.status == 201, "storage write rejected")
             result = decode(response.read(65537))
-        require(result.get("object_id") == digest and result.get("sha256") == digest
-                and result.get("size") == len(data), "storage returned wrong object identity")
+        require(isinstance(result, dict) and result.get("identity") == "tenant-v1"
+                and isinstance(result.get("object_id"), str) and HEX.fullmatch(result["object_id"])
+                and result["object_id"] != digest and result.get("sha256") == digest
+                and result.get("size") == len(data), "storage returned wrong tenant object identity")
         require(self.get(digest, len(data)) == data, "storage readback mismatch")
         return digest
 
