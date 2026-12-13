@@ -158,6 +158,58 @@ class StorageTest(unittest.TestCase):
         objects = json.loads(listed)["objects"]
         self.assertEqual(sum(1 for o in objects if o["sha256"] == hashlib.sha256(self.payload).hexdigest()), 1)
 
+    def test_tenant_scoped_identical_bytes_are_isolated_and_replicated(self):
+        payload = b"tenant-v1 shared fixture"
+        digest = hashlib.sha256(payload).hexdigest()
+        route = "/v1/tenant-objects/" + digest
+        self.assertEqual(self.node_a.req("POST", "/v1/objects", self.alice, payload)[0], 201)
+        self.assertEqual(self.node_a.req("GET", route, self.bob)[0], 404)
+        created = []
+        for token in (self.alice, self.bob):
+            status, _, body = self.node_a.req("POST", "/v1/tenant-objects", token, payload)
+            self.assertEqual(status, 201, body)
+            result = json.loads(body)
+            self.assertEqual(result["identity"], "tenant-v1")
+            self.assertEqual(result["sha256"], digest)
+            created.append(result["object_id"])
+            for node in (self.node_a, self.node_b):
+                code, headers, data = node.req("GET", route, token)
+                self.assertEqual((code, data), (200, payload))
+                self.assertEqual(headers["X-Object-Identity"], "tenant-v1")
+        self.assertNotEqual(created[0], created[1])
+        self.assertNotIn(digest, created)
+        self.assertEqual(self.node_a.req("GET", "/v1/objects/" + created[0], self.bob)[0], 403)
+        self.assertEqual(self.node_a.req("GET", "/v1/objects/" + created[1], self.alice)[0], 403)
+        for i, token in enumerate((self.alice, self.bob)):
+            status, _, body = self.node_a.req("POST", "/v1/tenant-objects", token, payload)
+            self.assertEqual(status, 201)
+            self.assertEqual(json.loads(body)["object_id"], created[i])
+        ciphers = [(self.node_a.root / "objects" / oid / "chunks/000000.bin").read_bytes()
+                   for oid in created]
+        self.assertNotEqual(ciphers[0], ciphers[1])
+        self.assertEqual(self.node_a.req("GET", "/v1/objects/" + digest, self.alice)[2], payload)
+
+    def test_legacy_collision_refuses_other_tenant_without_overwrite(self):
+        payload = b"legacy collision fixture"
+        status, _, body = self.node_a.req("POST", "/v1/objects", self.alice, payload)
+        self.assertEqual(status, 201)
+        oid = json.loads(body)["object_id"]
+        self.assertEqual(self.node_a.req("POST", "/v1/objects", self.bob, payload)[0], 409)
+        self.assertEqual(self.node_a.req("GET", "/v1/objects/" + oid, self.bob)[0], 403)
+        self.assertEqual(self.node_a.req("GET", "/v1/objects/" + oid, self.alice)[2], payload)
+
+    def test_scoped_duplicate_at_quota_is_idempotent(self):
+        payload = b"12345678"
+        node = Node(Path(self.tmp.name) / "scoped-quota", free_port(), "scoped-quota",
+                    tenants={"t-small": {"tenant": "small", "write": True, "quota": 8}}).start()
+        self.addCleanup(node.stop)
+        for _ in range(2):
+            status, _, body = node.req("POST", "/v1/tenant-objects", "t-small", payload)
+            self.assertEqual(status, 201, body)
+        self.assertEqual(node.req("POST", "/v1/tenant-objects", "t-small", b"x")[0], 507)
+        status, result = node.get_json("/v1/quota", "t-small")
+        self.assertEqual((status, result["used_bytes"]), (200, 8))
+
     def test_quota_enforcement(self):
         small = Node(Path(self.tmp.name) / "quota", free_port(), "node-quota",
                      tenants={"t-small": {"tenant": "small", "write": True, "quota": 1000}}).start()
