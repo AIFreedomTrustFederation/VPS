@@ -313,6 +313,29 @@ def _require_regular_dir(path: Path, label: str) -> None:
         _fail(f"{label} must be a real directory: {path}")
 
 
+def _trusted_checkout_git(root: Path, *args) -> str:
+    """One exact trusted repository exception, never a global safe.directory."""
+    if not root.is_absolute() or ".." in root.parts:
+        _fail("AIFT-OS must be an absolute trusted checkout path")
+    for item in (*reversed(root.parents), root):
+        info = item.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in {0, os.geteuid()}
+                or info.st_mode & 0o022):
+            _fail("AIFT-OS checkout ancestry must be trusted")
+    # Only standalone checkouts are supported, not caller-selected gitdirs.
+    gitdir = root / ".git"
+    info = gitdir.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in {0, os.geteuid()}
+            or info.st_mode & 0o022):
+        _fail("AIFT-OS git metadata must be trusted")
+    env = {"PATH": os.defpath, "LANG": "C.UTF-8", "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_NO_REPLACE_OBJECTS": "1"}
+    return subprocess.run(
+        ["git", "-c", "safe.directory=", "-c", f"safe.directory={root}",
+         "-C", str(root), *args], env=env, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, text=True, check=True, timeout=30).stdout.strip()
+
+
 def _app_api(root: Path, key_file: Path):
     """Reuse the existing reviewed AIFT-OS App client from an operator-managed checkout.
 
@@ -322,7 +345,6 @@ def _app_api(root: Path, key_file: Path):
     """
     if not root.is_absolute() or root.is_symlink() or not root.is_dir():
         _fail("AIFT-OS must be an absolute trusted checkout path")
-    root = root.resolve()
     if root.stat().st_mode & 0o022 or root.stat().st_uid not in {0, os.geteuid()}:
         _fail("AIFT-OS checkout must not be writable by other users")
     if key_file.is_symlink() or not key_file.is_file():
@@ -330,14 +352,10 @@ def _app_api(root: Path, key_file: Path):
     meta = key_file.stat()
     if meta.st_uid != os.geteuid() or meta.st_mode & 0o077:
         _fail("App key must be owner-private")
-    env = {"PATH": os.defpath, "LANG": "C.UTF-8",
-           "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
     def git(*args):
-        return subprocess.run(["git", "-C", str(root), *args], env=env,
-                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              text=True, check=True, timeout=30).stdout.strip()
+        return _trusted_checkout_git(root, *args)
     try:
-        if git("rev-parse", "HEAD") != AIFT_OS_PIN or git("status", "--porcelain", "--untracked-files=all"):
+        if git("rev-parse", "HEAD") != AIFT_OS_PIN or git("status", "--porcelain", "--untracked-files=all", "--ignored", "--", "federation_automation") or git("status", "--porcelain", "--untracked-files=all"):
             _fail("AIFT-OS authentication checkout must be clean and at the reviewed pin")
         sys.path.insert(0, str(root))
         try:
