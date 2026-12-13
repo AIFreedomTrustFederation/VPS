@@ -1,4 +1,5 @@
 import json
+import fcntl
 import os
 import signal
 import subprocess
@@ -9,6 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import serve  # noqa: E402
+import promote  # noqa: E402
 
 PROMOTE = Path(__file__).resolve().parent / "promote.py"
 REPO = "AIFreedomTrustFederation/c-848263"
@@ -77,6 +79,7 @@ class PromoteTest(unittest.TestCase):
         state = {
             "app": self.app, "port": self.port_a, "commit": self.commit_a,
             "digest": self.digest_a, "bundle": str(self.bundle_a), "pid": self.proc_a.pid,
+            "process_identity": promote.process_identity(self.proc_a.pid),
         }
         state_path = self.runtime / "apps" / self.app / "active.json"
         state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -199,6 +202,45 @@ class PromoteTest(unittest.TestCase):
              "--rollback", "--candidate-port", str(self.port_c)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 3, result.stdout)
         self.assertEqual(path.read_bytes(), before)
+
+
+    def test_promotion_and_rollback_share_exclusive_lock(self):
+        state = self.runtime / "apps" / self.app / "active.json"
+        before = state.read_bytes()
+        base = [sys.executable, str(PROMOTE), "--runtime", self.runtime, "--app", self.app]
+        with (state.parent / ".promotion.lock").open("w") as lock:
+            os.chmod(lock.name, 0o600)
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            for command in (base + ["--rollback"], base + ["--bundle", self.bundle_b,
+                            "--expected-commit", self.commit_b, "--expected-digest", self.digest_b]):
+                result = subprocess.run(command, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 6, result.stdout + result.stderr)
+        self.assertEqual(state.read_bytes(), before)
+        self.assertIsNone(self.proc_a.poll())
+
+    def test_stale_process_identity_never_signals_unrelated_process(self):
+        with subprocess.Popen(["/bin/sleep", "10"]) as unrelated:
+            try:
+                state = json.loads((self.runtime / "apps" / self.app / "active.json").read_text())
+                state["pid"] = unrelated.pid
+                self.assertFalse(promote.drain_origin(state, 0))
+                self.assertIsNone(unrelated.poll())
+                state["process_identity"] = promote.process_identity(unrelated.pid)
+                self.assertFalse(promote.drain_origin(state, 0))
+                self.assertIsNone(unrelated.poll())
+            finally:
+                unrelated.terminate()
+
+    def test_corrupt_active_state_fails_closed(self):
+        state = self.runtime / "apps" / self.app / "active.json"
+        state.write_text("invalid json")
+        result = subprocess.run(
+            [sys.executable, str(PROMOTE), "--runtime", self.runtime, "--app", self.app,
+             "--bundle", self.bundle_b, "--expected-commit", self.commit_b,
+             "--expected-digest", self.digest_b], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertEqual(state.read_text(), "invalid json")
+        self.assertIsNone(self.proc_a.poll())
 
 
 def tempfile_dir() -> str:
