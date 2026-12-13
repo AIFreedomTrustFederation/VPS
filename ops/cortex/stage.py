@@ -9,6 +9,12 @@ import re
 import shutil
 import stat
 import tempfile
+import sys
+
+# Trusted sibling modules, including when invoked with Python -I.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import promotion_contract
+import serve
 
 REPO = 'AIFreedomTrustFederation/c-848263'
 SHA = re.compile(r'[a-f0-9]{64}\Z')
@@ -36,7 +42,7 @@ def regular(path, limit):
     return data
 
 
-def stage(bundle, store, commit, report_hash):
+def stage(bundle, store, commit, report_hash, receipt_json=False):
     require(COMMIT.fullmatch(commit) and SHA.fullmatch(report_hash), 'invalid trusted identifiers')
     require(bundle.is_dir() and not bundle.is_symlink(), 'unsafe bundle root')
     require(store.is_dir() and not store.is_symlink(), 'unsafe staging root')
@@ -44,11 +50,12 @@ def stage(bundle, store, commit, report_hash):
             not bundle.resolve().is_relative_to(store.resolve()), 'overlapping roots')
     raw = regular(bundle / 'preflight.json', 8 * 1024 * 1024)
     require(digest(raw) == report_hash, 'preflight digest mismatch')
-    report = json.loads(raw)
+    report = json.loads(raw, object_pairs_hook=promotion_contract.unique)
     require(report.get('schema') == 'aift.public-artifact-preflight.v1' and
             report.get('passed') is True and report.get('errors') == [], 'preflight not accepted')
     require(regular(bundle / 'commit.txt', 128).decode().strip() == commit, 'commit mismatch')
     files = report['files']
+    expected_root = promotion_contract.inventory_root_sha256(files)
     require(isinstance(files, list) and 0 < len(files) <= MAX_FILES, 'inventory size')
     expected = {}
     for f in files:
@@ -80,15 +87,33 @@ def stage(bundle, store, commit, report_hash):
                 require(len(data) == f['size'] and digest(data) == f['sha256'], 'file digest mismatch')
                 dst = temp / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
-                dst.write_bytes(data)
+                with dst.open('xb') as stream:
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
                 seen.add(key)
         require(seen == set(expected), 'missing file')
         require(regular(temp / 'index.html', MAX_FILE), 'empty index')
         marker = json.loads(regular(temp / 'release-marker.json', 1024))
         require(marker == {'commit': commit, 'repository': REPO}, 'release marker mismatch')
-        # A caller must serialize writes to the private store; never replace another release.
+        actual_root = serve.root_digest(temp)
+        require(actual_root == expected_root, 'staged origin digest mismatch')
+        # Sync directories bottom-up; cooperating callers hold the staging lock.
+        for folder, _, _ in os.walk(temp, topdown=False):
+            fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
         require(not os.path.lexists(target), 'release already staged')
         temp.rename(target)
+        fd = os.open(store, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if receipt_json:
+            return {"staged_path": str(target), "served_root_sha256": actual_root}
         return target
     finally:
         if temp.exists():
@@ -101,5 +126,7 @@ if __name__ == '__main__':
     p.add_argument('store', type=Path)
     p.add_argument('commit')
     p.add_argument('trusted_preflight_sha256')
+    p.add_argument('--receipt-json', action='store_true')
     a = p.parse_args()
-    print(stage(a.bundle, a.store, a.commit, a.trusted_preflight_sha256))
+    result = stage(a.bundle, a.store, a.commit, a.trusted_preflight_sha256, a.receipt_json)
+    print(json.dumps(result, sort_keys=True) if a.receipt_json else result)
