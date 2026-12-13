@@ -82,6 +82,10 @@
           "run": "/usr/bin/python3 -B ops/storage/test_objects.py -v"
         },
         {
+          "name": "Verify sovereign worker and broker regressions (local fixtures)",
+          "run": "python3 -B -m unittest discover -s ops/sovereign-runner -p 'test_sovereign_runner.py' -v"
+        },
+        {
           "name": "Verify checkout and execution SHA",
           "run": "set -euo pipefail\ntest -n \"${GITHUB_SHA:-}\"\nactual=\"$(git rev-parse HEAD)\"\ntest \"$actual\" = \"$GITHUB_SHA\"\nstatus=\"$(git status --porcelain --untracked-files=normal)\"\ntest -z \"$status\""
         }
