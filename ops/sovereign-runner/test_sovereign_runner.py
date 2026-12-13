@@ -354,6 +354,25 @@ class BrokerTests(unittest.TestCase):
             self.assertEqual(result.returncode, 4, result.stdout)
             self.assertFalse(self.marker.exists())
 
+    def test_trusted_checkout_git_uses_exact_exception_and_rejects_symlink(self):
+        spec = importlib.util.spec_from_file_location("broker_git", BROKER)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory(dir=Path.home(), prefix="aift-trusted-git-") as tmp:
+            root = Path(tmp) / "checkout"
+            root.mkdir(mode=0o700)
+            result = run(["git", "init", str(root)])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with mock.patch.object(module.subprocess, "run", wraps=subprocess.run) as git:
+                self.assertEqual(module._trusted_checkout_git(root, "rev-parse", "--is-inside-work-tree"), "true")
+                command = git.call_args.args[0]
+                self.assertIn("safe.directory=" + str(root), command)
+                self.assertNotIn("safe.directory=*", command)
+            alias = Path(tmp) / "alias"
+            alias.symlink_to(root, target_is_directory=True)
+            with self.assertRaisesRegex(module.BrokerError, "ancestry"):
+                module._trusted_checkout_git(alias, "rev-parse", "--is-inside-work-tree")
+
     def test_bundle_must_bind_requested_commit(self) -> None:
         wrong_id = "0" * 40 + "-1-1"
         shutil.copytree(self.bundle, self.store / wrong_id)
@@ -844,6 +863,7 @@ class WorkerTests(unittest.TestCase):
         command = run_mock.call_args.args[0]
         self.assertIn("aift-worker-unit-test", command)
         self.assertIn("--expand-environment=no", command)
+        self.assertNotIn("--collect", command)
         self.assertIn("User=1001", command)
         self.assertIn("NoNewPrivileges=yes", command)
         self.assertIn("RuntimeMaxSec=10s", command)
@@ -874,6 +894,7 @@ class WorkerTests(unittest.TestCase):
              mock.patch.object(module.os, "geteuid", return_value=1001), \
              mock.patch.object(module.subprocess, "run",
                                return_value=subprocess.CompletedProcess([], 7)), \
+             mock.patch.object(module, "_terminal_systemd_result", return_value=None), \
              mock.patch.object(module, "_stop_systemd_unit",
                                side_effect=module.CleanupUnconfirmed("unconfirmed")) as stop:
             with self.assertRaises(module.CleanupUnconfirmed):
@@ -885,11 +906,46 @@ class WorkerTests(unittest.TestCase):
              mock.patch.object(module.os, "geteuid", return_value=1001), \
              mock.patch.object(module.subprocess, "run",
                                return_value=subprocess.CompletedProcess([], 7)), \
+             mock.patch.object(module, "_terminal_systemd_result", return_value="exit-code"), \
              mock.patch.object(module, "_stop_systemd_unit") as stop:
             code, _ = module._run_job("unit-error", "false", workspace, None, None,
                                       10, "on", "100%", "1G", 32, log)
             self.assertEqual(code, 7)
             stop.assert_called_once()
+
+    def test_systemd_deadline_is_timeout_not_exit_failure(self):
+        spec = importlib.util.spec_from_file_location("worker_deadline", WORKER)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        workspace = self.tmp / "unit-timeout"
+        workspace.mkdir()
+        log = self.tmp / "unit-timeout.log"
+        log.touch()
+        for outcome in ("timeout", None):
+            with mock.patch.object(module, "_systemd_available", return_value=True), \
+                 mock.patch.object(module, "_unshare_available", return_value=True), \
+                 mock.patch.object(module.os, "geteuid", return_value=1001), \
+                 mock.patch.object(module.subprocess, "run",
+                                   return_value=subprocess.CompletedProcess([], 1)), \
+                 mock.patch.object(module, "_terminal_systemd_result", return_value=outcome), \
+                 mock.patch.object(module, "_stop_systemd_unit") as stop:
+                expected = subprocess.TimeoutExpired if outcome else module.CleanupUnconfirmed
+                with self.assertRaises(expected):
+                    module._run_job("unit-timeout", "sleep 10", workspace, None, None,
+                                    1, "on", "100%", "1G", 32, log)
+                stop.assert_called_once()
+
+    def test_terminal_unit_parser_refuses_running_or_missing_unit(self):
+        spec = importlib.util.spec_from_file_location("worker_unit_result", WORKER)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        output = "LoadState=loaded\nActiveState=failed\nSubState=failed\nResult=timeout\nMainPID=0\nControlPID=0\n"
+        for data, expected in ((output, "timeout"), (output.replace("MainPID=0", "MainPID=12"), None),
+                               (output.replace("LoadState=loaded", "LoadState=not-found"), None),
+                               (output.replace("Result=timeout", "Result=exit-code"), "exit-code")):
+            with mock.patch.object(module.subprocess, "run",
+                                   return_value=subprocess.CompletedProcess([], 0, stdout=data)):
+                self.assertEqual(module._terminal_systemd_result("fixture", {}), expected)
 
     def test_artifact_conflict_does_not_publish_partial_output(self):
         self.artifact_out.mkdir(exist_ok=True)
