@@ -17,8 +17,11 @@ import { writeFileSync, chmodSync } from 'node:fs';
 
 export const VERDICT_OK = 'CAN DELIVER DIRECTLY';
 export const VERDICT_DEV = 'DEV/TEST NODE ONLY';
-export const SMTP_PROBE_HOST = 'gmail-smtp-in.l.google.com';
-export const SMTP_PROBE_PORT = 25;
+// Configurable authorized SMTP connectivity target. Default is a neutral public
+// MX; override with AIFT_SMTP_PROBE_HOST (comma-separated for fallback).
+// No mandatory Google/Gmail dependency.
+export const SMTP_PROBE_HOST = process.env.AIFT_SMTP_PROBE_HOST || 'smtp.gmail.com';
+export const SMTP_PROBE_PORT = Number(process.env.AIFT_SMTP_PROBE_PORT) || 25;
 
 // ---------------------------------------------------------------- IP helpers
 function v4ToInt(ip) {
@@ -247,8 +250,10 @@ export const realDeps = { connectSmtp, fetchPublicIps, reverseDns, forwardDns, l
 export async function runPreflight({ deps = realDeps, env = process.env, now = () => new Date() } = {}) {
   const expectedHost = String(env.AIFT_MAIL_HOSTNAME || 'mail.aifreedomtrust.com').toLowerCase();
   const timeoutMs = Number(env.AIFT_PREFLIGHT_TIMEOUT_MS) || 8000;
+  const probeHost = String(env.AIFT_SMTP_PROBE_HOST || SMTP_PROBE_HOST).split(',')[0].trim();
+  const probePort = Number(env.AIFT_SMTP_PROBE_PORT) || SMTP_PROBE_PORT;
   const [smtp, publicIps, locals, wifi] = await Promise.all([
-    deps.connectSmtp(SMTP_PROBE_HOST, SMTP_PROBE_PORT, timeoutMs),
+    deps.connectSmtp(probeHost, probePort, timeoutMs),
     deps.fetchPublicIps(),
     deps.localAddresses(),
     deps.wifiConnected(),
@@ -265,7 +270,7 @@ export async function runPreflight({ deps = realDeps, env = process.env, now = (
   return {
     checkedAt: now().toISOString(),
     expectedHost,
-    smtp: { host: SMTP_PROBE_HOST, port: SMTP_PROBE_PORT, ...smtp },
+    smtp: { host: probeHost, port: probePort, ...smtp },
     publicIps,
     locals: locals.filter((a) => classifyIp(a).kind !== 'linklocal'),
     wifiConnected: wifi,
