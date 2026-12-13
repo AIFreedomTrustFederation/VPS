@@ -22,6 +22,7 @@ import re
 import tempfile
 import os
 import signal
+import select
 import subprocess
 import sys
 import time
@@ -119,7 +120,7 @@ def drain_origin(state: dict, grace: float) -> bool:
     try:
         fd = os.pidfd_open(pid)
         identity = process_identity(pid)
-        if identity != expected or identity["uid"] != os.geteuid():
+        if identity != expected or (os.geteuid() != 0 and identity["uid"] != os.geteuid()):
             return False
         argv = (Path("/proc") / str(pid) / "cmdline").read_bytes().split(b"\0")
         command = [os.fsencode(SERVE), b"--root", os.fsencode(state["bundle"]),
@@ -131,7 +132,9 @@ def drain_origin(state: dict, grace: float) -> bool:
             return False
         time.sleep(grace)
         signal.pidfd_send_signal(fd, signal.SIGTERM)
-        return True
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        return bool(poller.poll(10000))
     except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
         return False
     finally:
@@ -165,39 +168,71 @@ def write_state_atomic(path: Path, state: dict) -> None:
         tmp.unlink(missing_ok=True)
 
 
-def start_origin(root: Path, port: int, commit: str, digest: str, app: str, log: Path) -> subprocess.Popen:
+def start_origin(root: Path, port: int, commit: str, digest: str, app: str, log: Path,
+                 account=None) -> subprocess.Popen:
     log.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     with os.fdopen(fd, "ab") as log_handle:
         info = os.fstat(log_handle.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
             raise ValueError("unsafe origin log")
+        identity = {} if account is None else {"user": account.pw_uid, "group": account.pw_gid,
+                                                "extra_groups": [], "cwd": "/"}
         return subprocess.Popen(
             [sys.executable, str(SERVE), "--root", str(root), "--port", str(port),
              "--bind", "127.0.0.1", "--expected-commit", commit, "--expected-digest", digest,
              "--app", app],
             env={"PATH": os.defpath, "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"},
             stdin=subprocess.DEVNULL, stdout=log_handle, stderr=subprocess.STDOUT, text=True,
+            **identity,
         )
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "origin redirect refused", headers, fp)
 
 
 def wait_ready(port: int, commit: str, digest: str, timeout: float, proc: subprocess.Popen) -> dict:
     deadline = time.monotonic() + timeout
     last = ""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             raise RuntimeError("candidate process exited")
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=2) as resp:
+            with opener.open(f"http://127.0.0.1:{port}/healthz", timeout=2) as resp:
                 if resp.status == 200:
-                    data = json.loads(resp.read())
-                    if proc.poll() is None and data.get("commit") == commit and data.get("digest") == digest:
+                    raw = resp.read(65537)
+                    if len(raw) > 65536:
+                        raise ValueError("origin health exceeds bound")
+                    data = json.loads(raw)
+                    integrity = data.get("integrity")
+                    if (proc.poll() is None and data.get("ready") is True
+                            and data.get("commit") == commit and data.get("digest") == digest
+                            and isinstance(integrity, dict) and integrity.get("state") == "verified"
+                            and integrity.get("served_from") == "verified-memory-snapshot"
+                            and integrity.get("disk_digest") == digest):
                         return data
                     last = f"ready payload mismatch: {data}"
         except (urllib.error.URLError, OSError, ValueError) as exc:
             last = str(exc)
         time.sleep(0.1)
     raise RuntimeError(f"candidate not healthy: {last}")
+
+
+def boundary_refusal(health: dict, allow_writable: bool) -> str | None:
+    """The served tree must be outside what the origin process can modify.
+
+    Fixtures and same-user lab hosts may opt out explicitly; the receipt keeps
+    the reported boundary either way, so the exception stays visible.
+    """
+    boundary = health.get("write_boundary")
+    if not isinstance(boundary, dict) or not isinstance(boundary.get("origin_can_modify"), bool):
+        return "write_boundary_unreported"
+    if boundary["origin_can_modify"] and not allow_writable:
+        return "origin_can_modify_release"
+    return None
 
 
 def stop_process(proc: subprocess.Popen | None, grace: float) -> None:
@@ -211,9 +246,77 @@ def stop_process(proc: subprocess.Popen | None, grace: float) -> None:
         proc.wait(timeout=5)
 
 
+def pending_path(state: Path) -> Path:
+    return state.parent / "pending-transition.json"
+
+
+def require_no_pending(state: Path) -> None:
+    if os.path.lexists(pending_path(state)):
+        raise ValueError("previous production transition requires reconciliation")
+
+
+def sync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write_once(path: Path, payload: dict) -> None:
+    # Publish only complete, synced JSON; never overwrite previous evidence.
+    fd, name = tempfile.mkstemp(prefix=".transition-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(name, path, follow_symlinks=False)
+        sync_directory(path.parent)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def begin_transition(state: Path, new_state: dict) -> None:
+    transition_id = new_state.get("transition_id")
+    if not isinstance(transition_id, str) or not re.fullmatch(r"[a-f0-9]{64}", transition_id):
+        raise ValueError("production transition identity required")
+    write_once(pending_path(state), {"transition_id": transition_id,
+                                    "candidate": new_state, "outcome": "PENDING_RECONCILIATION"})
+
+
+def finish_transition(state: Path, new_state: dict, drained: bool) -> bool:
+    """Hold later production changes until the effect and prior drain are durable."""
+    try:
+        pending = read_state(pending_path(state))
+        if not pending or pending.get("transition_id") != new_state["transition_id"]:
+            raise ValueError("pending transition identity mismatch")
+        directory = state.parent / "transitions"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise ValueError("unsafe transition receipt directory")
+        sync_directory(state.parent)
+        write_once(directory / (new_state["transition_id"] + ".json"),
+                   {"schema": "aift.cortex.transition-receipt.v1", "state": new_state,
+                    "outcome": "ACTIVE_DRAIN_CONFIRMED" if drained else "ACTIVE_DRAIN_UNCONFIRMED"})
+        if not drained:
+            log("transition_uncertain", reason="prior_origin_drain_unconfirmed")
+            return False
+        pending_path(state).unlink()
+        sync_directory(state.parent)
+        return True
+    except (OSError, ValueError, KeyError):
+        log("transition_uncertain", reason="transition_receipt_or_hold_cleanup_unconfirmed")
+        return False
+
+
 def commit_candidate(state: Path, new_state: dict, proc: subprocess.Popen) -> bool:
     """On uncertain durability, keep both origins alive for reconciliation."""
     try:
+        if new_state.get("fixture_only") is False:
+            begin_transition(state, new_state)
         write_state_atomic(state, new_state)
     except StateCommitUncertain:
         log("transition_uncertain", reason="active_pointer_replaced_durability_unconfirmed",
@@ -226,16 +329,32 @@ def commit_candidate(state: Path, new_state: dict, proc: subprocess.Popen) -> bo
     return True
 
 
+def transition_evidence(args, health, identity, proc):
+    admission = getattr(args, "admission", None)
+    if admission is None:
+        if not getattr(args, "fixture_mode", False):
+            stop_process(proc, 2)
+            raise ValueError("production admission required")
+        return {"fixture_only": True}
+    try:
+        return admission.reserve(health, identity)
+    except Exception:
+        stop_process(proc, 2)
+        raise
+
+
 def promote(args: argparse.Namespace) -> int:
     runtime = Path(args.runtime)
     app = args.app
     state = state_path(runtime, app)
     bundle = Path(args.bundle).resolve()
     current = read_state(state)
+    admission = getattr(args, "admission", None)
 
     # Verify the exact candidate before any process starts.
     try:
-        release = serve.Release(bundle, args.expected_commit, REPO, args.expected_digest or None)
+        release = serve.Release(bundle, args.expected_commit, REPO, args.expected_digest or None,
+                                retain=False)
     except (ValueError, OSError, json.JSONDecodeError) as exc:
         log("promote_refused", reason="verify_failed", error=str(exc))
         return 3
@@ -254,13 +373,19 @@ def promote(args: argparse.Namespace) -> int:
     log("candidate_starting", app=app, port=candidate_port, commit=release.commit,
         digest=release.digest, bundle=str(bundle))
     proc = start_origin(bundle, candidate_port, release.commit, release.digest, app,
-                       runtime / "apps" / app / "candidate.log")
+                       runtime / "apps" / app / "candidate.log",
+                       admission.account if admission else None)
     try:
         health = wait_ready(candidate_port, release.commit, release.digest, args.health_timeout, proc)
         identity = process_identity(proc.pid)
     except (RuntimeError, ValueError, OSError) as exc:
         stop_process(proc, 2)
         log("promote_refused", reason="candidate_unhealthy", error=str(exc))
+        return 4
+    refusal = boundary_refusal(health, args.allow_origin_writable_root)
+    if refusal:
+        stop_process(proc, 2)
+        log("promote_refused", reason=refusal, write_boundary=health.get("write_boundary"))
         return 4
 
     old_pid = None
@@ -284,22 +409,32 @@ def promote(args: argparse.Namespace) -> int:
         "previous_bundle": previous.get("bundle") if previous else None,
         "previous_commit": previous.get("commit") if previous else None,
         "previous_digest": previous.get("digest") if previous else None,
+        "previous_promotion_subject": previous.get("promotion_subject") if previous else None,
         "promoted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "health": health,
     }
+    # Recheck live authorization after readiness and before the durable attempt.
+    new_state.update(transition_evidence(args, health, identity, proc))
+    if proc.poll() is not None:
+        log("transition_refused", reason="candidate_exited_before_switch")
+        return 4
     # Atomic switch: this is the only moment traffic can move.
     if not commit_candidate(state, new_state, proc):
         return 4
     log("promoted", app=app, port=candidate_port, commit=release.commit,
         digest=release.digest, previous_port=new_state["previous_port"])
 
-    if previous and not drain_origin(previous, args.drain_grace):
+    drained = not previous or drain_origin(previous, args.drain_grace)
+    if not drained:
         log("drain_unconfirmed", reason="origin_identity_or_pidfd_unavailable")
-
-    receipt = runtime / "receipts" / f"{app}.jsonl"
-    receipt.parent.mkdir(parents=True, exist_ok=True)
-    with receipt.open("a", encoding="utf-8") as f:
-        f.write(json.dumps({"event": "promote", **new_state}, sort_keys=True) + "\n")
+    if new_state.get("fixture_only") is False:
+        if not finish_transition(state, new_state, drained):
+            return 4
+    else:
+        receipt = runtime / "receipts" / f"{app}.jsonl"
+        receipt.parent.mkdir(parents=True, exist_ok=True)
+        with receipt.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"event": "promote", **new_state}, sort_keys=True) + "\n")
     print(json.dumps({"event": "GREEN", "app": app, "port": candidate_port,
                      "commit": release.commit, "digest": release.digest}, separators=(",", ":")))
     return 0
@@ -310,6 +445,7 @@ def rollback(args: argparse.Namespace) -> int:
     app = args.app
     state = state_path(runtime, app)
     current = read_state(state)
+    admission = getattr(args, "admission", None)
     if not current or not current.get("previous_bundle"):
         log("rollback_refused", reason="no_previous_target")
         return 5
@@ -325,7 +461,7 @@ def rollback(args: argparse.Namespace) -> int:
         log("rollback_refused", reason="missing_previous_digest")
         return 3
     try:
-        release = serve.Release(bundle, commit, REPO, expected)
+        release = serve.Release(bundle, commit, REPO, expected, retain=False)
     except (ValueError, OSError, json.JSONDecodeError) as exc:
         log("rollback_refused", reason="previous_unverified", error=str(exc))
         return 3
@@ -336,13 +472,19 @@ def rollback(args: argparse.Namespace) -> int:
         return 3
     log("rollback_candidate_starting", app=app, port=candidate_port, commit=commit)
     proc = start_origin(bundle, candidate_port, commit, release.digest, app,
-                       runtime / "apps" / app / "rollback.log")
+                       runtime / "apps" / app / "rollback.log",
+                       admission.account if admission else None)
     try:
         health = wait_ready(candidate_port, commit, release.digest, args.health_timeout, proc)
         identity = process_identity(proc.pid)
     except (RuntimeError, ValueError, OSError) as exc:
         stop_process(proc, 2)
         log("rollback_refused", reason="candidate_unhealthy", error=str(exc))
+        return 4
+    refusal = boundary_refusal(health, args.allow_origin_writable_root)
+    if refusal:
+        stop_process(proc, 2)
+        log("rollback_refused", reason=refusal, write_boundary=health.get("write_boundary"))
         return 4
 
     new_state = dict(current)
@@ -354,14 +496,27 @@ def rollback(args: argparse.Namespace) -> int:
         "files": release.file_count,
         "pid": proc.pid,
         "process_identity": identity,
+        "previous_port": current.get("port"),
+        "previous_pid": current.get("pid"),
+        "previous_bundle": current.get("bundle"),
+        "previous_commit": current.get("commit"),
+        "previous_digest": current.get("digest"),
+        "previous_promotion_subject": current.get("promotion_subject"),
         "rolled_back_from": current.get("commit"),
         "rolled_back_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "health": health,
     })
+    new_state.update(transition_evidence(args, health, identity, proc))
+    if proc.poll() is not None:
+        log("transition_refused", reason="candidate_exited_before_switch")
+        return 4
     if not commit_candidate(state, new_state, proc):
         return 4
-    if not drain_origin(current, args.drain_grace):
+    drained = drain_origin(current, args.drain_grace)
+    if not drained:
         log("drain_unconfirmed", reason="origin_identity_or_pidfd_unavailable")
+    if new_state.get("fixture_only") is False and not finish_transition(state, new_state, drained):
+        return 4
     log("rolled_back", app=app, port=candidate_port, commit=commit)
     print(json.dumps({"event": "ROLLED_BACK", "app": app, "port": candidate_port,
                      "commit": commit}, separators=(",", ":")))
@@ -370,6 +525,9 @@ def rollback(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Blue/green promote or rollback a static release")
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--fixture-mode", action="store_true", help="isolated temporary runtime only")
+    mode.add_argument("--production", action="store_true", help="requires authenticated transition and commissioned host")
     p.add_argument("--runtime", required=True, type=Path)
     p.add_argument("--app", required=True)
     p.add_argument("--bundle", type=Path)
@@ -379,6 +537,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--health-timeout", type=float, default=30)
     p.add_argument("--drain-grace", type=float, default=2)
     p.add_argument("--rollback", action="store_true")
+    p.add_argument("--allow-origin-writable-root", action="store_true",
+                   help="fixtures/same-user labs only: accept an origin that can modify its release")
+    for option in ("stage-store", "origin-store", "stage-receipt", "preflight",
+                   "stage-receipt-key-file", "aift-os-root", "app-key-file",
+                   "producer-keys", "verifier-keys", "promotion-keys",
+                   "promotion-authorization", "promotion-state"):
+        p.add_argument("--" + option, type=Path)
+    p.add_argument("--origin-user")
     return p
 
 
@@ -404,7 +570,27 @@ def main() -> int:
         log("refused", reason="bundle_required")
         return 2
     try:
+        if args.fixture_mode:
+            # Do not trust caller-controlled TMPDIR to classify production state.
+            temp = Path("/tmp").resolve()
+            resolved = args.runtime.resolve()
+            if resolved == temp or not resolved.is_relative_to(temp):
+                raise ValueError("fixture runtime must be an isolated temporary directory")
+            if any(getattr(args, key) for key in ("stage_store", "origin_store", "stage_receipt", "preflight",
+                       "stage_receipt_key_file", "aift_os_root", "app_key_file", "producer_keys",
+                       "verifier_keys", "promotion_keys", "promotion_authorization", "promotion_state", "origin_user")):
+                raise ValueError("fixture mode cannot accept production authorization inputs")
+        else:
+            if os.geteuid() != 0 or args.allow_origin_writable_root:
+                raise ValueError("production requires a root controller and no fixture opt-out")
+            import production_admission
+            production_admission.root_managed(args.runtime, private=True)
+        args.admission = None
         with promotion_lock(args.runtime, args.app):
+            if args.production:
+                import production_admission
+                require_no_pending(state_path(args.runtime, args.app))
+                args.admission = production_admission.Admission(args, read_state(state_path(args.runtime, args.app)))
             return rollback(args) if args.rollback else promote(args)
     except BlockingIOError:
         log("refused", reason="promotion_lock_busy")

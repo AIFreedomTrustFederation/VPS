@@ -180,6 +180,12 @@ class BrokerTests(unittest.TestCase):
         self.assertEqual(receipt["schema"], "aift.cortex.broker-stage-receipt.v1")
         self.assertEqual(receipt["outcome"], "STAGED_NOT_PUBLISHED")
         self.assertFalse(receipt["release_authorized"])
+        self.assertEqual(receipt["ref"], "refs/heads/main")
+        self.assertNotIn("stage_receipt_mac", receipt)
+        files = json.loads((self.bundle / "preflight.json").read_text())["files"]
+        expected_root = hashlib.sha256("\n".join(sorted(
+            f"{item['path']}\n{item['size']}\n{item['sha256']}" for item in files)).encode()).hexdigest()
+        self.assertEqual(receipt["served_root_sha256"], expected_root)
         staged = Path(receipt["staged_path"])
         self.assertEqual(staged.parent, target)
         self.assertEqual((staged / "index.html").read_bytes(),
@@ -187,6 +193,40 @@ class BrokerTests(unittest.TestCase):
         self.assertFalse((staged / "commit.txt").exists())
         self.assertFalse(self.marker.exists())
         self.assertEqual(run(command).returncode, 4)
+
+    def test_live_stage_adapter_binds_mac_and_actual_root(self):
+        target, _ = self._stage_fixture()
+        spec = importlib.util.spec_from_file_location("broker_stage_auth", BROKER)
+        broker = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(broker)
+        spec = importlib.util.spec_from_file_location("contract_stage_auth",
+                    HERE.parent / "cortex" / "promotion_contract.py")
+        contract = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(contract)
+        request = self._request()
+        stage_key = b"fixture-separate-stage-receipt-key"
+        api = mock.Mock()
+        api.request.return_value = {"ref": "refs/heads/main",
+                                    "object": {"type": "commit", "sha": self.commit}}
+        with mock.patch.object(broker, "verify_provenance", return_value={"fixture": True}):
+            with self.assertRaisesRegex(broker.BrokerError, "distinct broker receipt key"):
+                broker.handle_request(request, self.store, DIGEST, None, authorization_key=self.key,
+                                      state=self.state, app_api=api, provenance={},
+                                      producer_keys={}, verifier_keys={}, stage_store=target,
+                                      stage_receipt_key=self.key)
+            receipt = broker.handle_request(request, self.store, DIGEST, None, authorization_key=self.key,
+                                      state=self.state, app_api=api, provenance={},
+                                      producer_keys={}, verifier_keys={}, stage_store=target,
+                                      stage_receipt_key=stage_key)
+        base = {k: request[k] for k in contract.SUBJECT - {"preflight_sha256", "served_root_sha256"}}
+        subject = contract.subject_from_stage(receipt, base, (self.bundle / "preflight.json").read_bytes(),
+                                              receipt["served_root_sha256"], stage_key=stage_key)
+        self.assertEqual(subject["sha"], self.commit)
+        self.assertFalse(receipt["release_authorized"])
+        with self.assertRaisesRegex(contract.Rejected, "authentication"):
+            contract.subject_from_stage(dict(receipt, staged_path="/altered"), base,
+                        (self.bundle / "preflight.json").read_bytes(), receipt["served_root_sha256"],
+                        stage_key=stage_key)
 
     def test_busy_stage_store_does_not_reserve_and_retry_succeeds(self):
         target, command = self._stage_fixture()
@@ -798,6 +838,130 @@ class VerifierSupervisorTests(unittest.TestCase):
             with self.assertRaises(self.supervisor.Rejected):
                 self.supervisor.execute(SimpleNamespace(commissioned_boundary=False))
         capture.assert_not_called()
+
+
+class PromotionContractTests(unittest.TestCase):
+    """Real Ed25519 cryptography, synthetic enrolled roles, no production keys."""
+    def setUp(self):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        from cryptography.exceptions import InvalidSignature
+        spec = importlib.util.spec_from_file_location("promotion_contract",
+                    HERE.parent / "cortex" / "promotion_contract.py")
+        self.contract = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.contract)
+        p = self.contract
+        self.private = [Ed25519PrivateKey.generate() for _ in range(3)]
+        self.roles = []
+        for key, host in zip(self.private, ("promotion", "producer", "verifier")):
+            pub = key.public_key()
+            kid = hashlib.sha256(pub.public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)).hexdigest()
+            registry = mock.Mock()
+            registry.keys = {kid: pub}
+            registry.hosts = {kid: host}
+            registry.host_of.side_effect = registry.hosts.get
+            def verify(data, signature, key_id, keys=registry.keys):
+                try:
+                    keys[key_id].verify(base64.b64decode(signature, validate=True), data)
+                    return True
+                except (InvalidSignature, KeyError, ValueError):
+                    return False
+            registry.verify.side_effect = verify
+            self.roles.append(registry)
+        files = [{"path": name, "size": len(data), "sha256": p.digest(data)}
+                 for name, data in (("index.html", b"hello"), ("release-marker.json", b"{}"),
+                                    ("assets/app.js", b"x"))]
+        self.preflight = p.canonical({"schema": "aift.public-artifact-preflight.v1",
+                                      "passed": True, "errors": [], "files": files})
+        self.base = dict(repository=p.REPO, ref="refs/heads/main", sha="a"*40,
+                         bundle_id="a"*40+"-1-1", bundle_sha256="b"*64,
+                         verification_receipt_sha256="c"*64)
+        self.root = p.inventory_root_sha256(files)
+        self.key = b"fixture-only-stage-receipt-secret"
+        self.receipt = dict(schema="aift.cortex.broker-stage-receipt.v1", outcome="STAGED_NOT_PUBLISHED",
+                            fixture_only=False, release_authorized=False, commit=self.base["sha"],
+                            preflight_sha256=p.digest(self.preflight), served_root_sha256=self.root,
+                            **{k:self.base[k] for k in ("repository","ref","bundle_id","bundle_sha256",
+                                                       "verification_receipt_sha256")})
+        self.receipt["stage_receipt_mac"] = p.stage_mac(self.receipt, self.key)
+        self.subject = p.subject_from_stage(self.receipt, self.base, self.preflight, self.root, stage_key=self.key)
+        self.statement = dict(self.subject, schema=p.SCHEMA, action="promote",
+                              key_id=next(iter(self.roles[0].keys)), host="promotion",
+                              issued_at=100, expires_at=200)
+
+    def sign(self, statement=None):
+        p = self.contract
+        stmt = self.statement if statement is None else statement
+        return {"statement": stmt, "signature": base64.b64encode(
+                    self.private[0].sign(p.DOMAIN + p.canonical(stmt))).decode()}
+
+    def verify(self, envelope=None, **kw):
+        p = self.contract
+        return p.verify_promotion(envelope or self.sign(), self.subject,
+                                  kw.get("root", self.root), kw.get("main", self.base["sha"]),
+                                  *kw.get("roles", self.roles), now=kw.get("now", 150))
+
+    def test_real_signature_and_durable_one_attempt_per_commit(self):
+        p = self.contract
+        accepted = self.verify()
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder)
+            p.reserve_promotion(state, self.subject, accepted)
+            record = json.loads((state / (self.base["sha"] + ".promotion-reserved.json")).read_text())
+            self.assertEqual(record["authorization_id"], accepted)
+            self.assertEqual(record["outcome"], "RESERVED_NOT_PUBLISHED")
+            with self.assertRaisesRegex(p.Rejected, "already reserved"):
+                p.reserve_promotion(state, self.subject, "f"*64)
+
+    def test_promotion_rejects_substitution_stale_main_and_expiry(self):
+        p = self.contract
+        for name in ("bundle_sha256", "preflight_sha256", "served_root_sha256", "verification_receipt_sha256"):
+            with self.subTest(name=name), self.assertRaisesRegex(p.Rejected, "subject mismatch"):
+                self.verify(self.sign(dict(self.statement, **{name:"f"*64})))
+        for kw in ({"root":"e"*64}, {"main":"e"*40}, {"now":200},
+                   {"roles":[self.roles[0],self.roles[0],self.roles[2]]}):
+            with self.subTest(kw=str(kw)), self.assertRaises(p.Rejected):
+                self.verify(**kw)
+        with self.assertRaises(p.Rejected):
+            self.verify(self.sign(dict(self.statement, action="stage")))
+
+    def test_signed_rollback_binds_active_transition_and_has_separate_replay_hold(self):
+        p = self.contract
+        active = {"active_sha":"d"*40, "active_root_sha256":"e"*64,
+                  "active_transition_id":"f"*64}
+        main = "1"*40
+        stmt = dict(self.statement, schema=p.ROLLBACK_SCHEMA, action="rollback",
+                    main_sha=main, **active)
+        env = {"statement":stmt, "signature":base64.b64encode(
+                    self.private[0].sign(p.ROLLBACK_DOMAIN + p.canonical(stmt))).decode()}
+        accepted = p.verify_rollback(env, self.subject, self.root, main, active, *self.roles, now=150)
+        for changed in (dict(active, active_sha="0"*40), dict(active, active_transition_id="2"*64)):
+            with self.assertRaisesRegex(p.Rejected, "subject mismatch"):
+                p.verify_rollback(env, self.subject, self.root, main, changed, *self.roles, now=150)
+        with self.assertRaises(p.Rejected):
+            p.verify_rollback(env, self.subject, self.root, "3"*40, active, *self.roles, now=150)
+        with self.assertRaises(p.Rejected):
+            p.verify_rollback(self.sign(), self.subject, self.root, main, active, *self.roles, now=150)
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder)
+            p.reserve_promotion(state, self.subject, self.verify())
+            p.reserve_promotion(state, self.subject, accepted,
+                                active_transition_id=active["active_transition_id"])
+            with self.assertRaisesRegex(p.Rejected, "already reserved"):
+                p.reserve_promotion(state, self.subject, "4"*64,
+                                    active_transition_id=active["active_transition_id"])
+
+    def test_stage_mac_and_fixture_rejection(self):
+        p = self.contract
+        for receipt in (dict(self.receipt, served_root_sha256="d"*64),
+                        dict(self.receipt, fixture_only=True)):
+            with self.assertRaisesRegex(p.Rejected, "authentication"):
+                p.subject_from_stage(receipt, self.base, self.preflight, self.root, stage_key=self.key)
+        fixture = dict(self.receipt, fixture_only=True)
+        fixture.pop("stage_receipt_mac")
+        fixture["stage_receipt_mac"] = p.stage_mac(fixture, self.key)
+        with self.assertRaisesRegex(p.Rejected, "non-live"):
+            p.subject_from_stage(fixture, self.base, self.preflight, self.root, stage_key=self.key)
 
 
 class WorkerTests(unittest.TestCase):

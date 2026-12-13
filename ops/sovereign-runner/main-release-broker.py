@@ -51,6 +51,7 @@ REPOSITORY = "AIFreedomTrustFederation/c-848263"
 AIFT_OS_PIN = "4091519872a7f7a63def8ebe98d1ff50b5f1b48e"
 FEDERATION_APP_ID = 5861093
 AUTH_DOMAIN = b"aift.cortex.release-authorization.v1\x00"
+STAGE_DOMAIN = b"aift.cortex.stage-receipt.v1\x00"
 AUTH_FIELDS = frozenset({"repository", "ref", "sha", "bundle_id", "bundle_sha256",
                          "expires_at", "verification_receipt_sha256"})
 MAX_AUTH_LIFETIME = 900
@@ -475,15 +476,26 @@ def stage_verified_bundle(staging: Path, target: Path, commit: str, state: Path,
     # Inherit the already held lock into the fixed child so parent death does
     # not let another staging attempt proceed while that child is still writing.
     result = subprocess.run(
-        [sys.executable, "-I", "-B", str(script), str(staging), str(target), commit, report_hash],
+        [sys.executable, "-I", "-B", str(script), str(staging), str(target), commit, report_hash,
+         "--receipt-json"],
         env={"PATH": os.defpath, "LANG": "C.UTF-8"},
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         pass_fds=(lock_fd,), text=True, check=False, timeout=120,
     )
     expected = target / (commit + "-" + report_hash)
-    if result.returncode != 0 or result.stdout.strip() != str(expected) or not expected.is_dir() or expected.is_symlink():
+    try:
+        observed = json.loads(result.stdout)
+    except ValueError:
+        _fail("Cortex staging receipt invalid; reconcile before retry")
+    if (result.returncode != 0 or not isinstance(observed, dict)
+            or set(observed) != {"staged_path", "served_root_sha256"}
+            or observed["staged_path"] != str(expected)
+            or not isinstance(observed["served_root_sha256"], str)
+            or not SHA256_RE.fullmatch(observed["served_root_sha256"])
+            or not expected.is_dir() or expected.is_symlink()):
         _fail("Cortex staging rejected; reconcile before retry")
     return {"staged_path": str(expected), "preflight_sha256": report_hash,
+            "served_root_sha256": observed["served_root_sha256"],
             "outcome": "STAGED_NOT_PUBLISHED", "release_authorized": False}
 
 
@@ -503,6 +515,7 @@ def handle_request(
     producer_keys=None,
     verifier_keys=None,
     stage_store: Path | None = None,
+    stage_receipt_key: bytes | None = None,
 ) -> dict[str, Any]:
     """Validate and publish one trusted main release.  Returns the receipt."""
     if not isinstance(request, dict):
@@ -528,7 +541,7 @@ def handle_request(
         _fail("bundle id must bind the exact commit")
     provenance_summary = None
     if fixture_mode:
-        if not repo_url or app_api is not None or publish_env or provenance is not None:
+        if not repo_url or app_api is not None or publish_env or provenance is not None or stage_receipt_key is not None:
             _fail("fixture mode requires a local test repository and no publish credentials")
         check_main = lambda: verify_main(repo_url, commit)
     else:
@@ -537,6 +550,9 @@ def handle_request(
         if provenance is None or producer_keys is None or verifier_keys is None:
             _fail("live release requires independently signed bundle provenance")
         provenance_summary = verify_provenance(request, provenance, producer_keys, verifier_keys)
+        if (not isinstance(stage_receipt_key, bytes) or not 32 <= len(stage_receipt_key) <= 4096
+                or hmac.compare_digest(stage_receipt_key, authorization_key)):
+            _fail("live staging requires a distinct broker receipt key")
         check_main = lambda: verify_app_main(app_api, commit)
     # Live shell publication remains disabled until protected promotion,
     # rollback and independent signing are commissioned. Fixtures retain the
@@ -580,11 +596,14 @@ def handle_request(
             if stage_store is not None:
                 staged = stage_verified_bundle(staging, stage_store, commit, state, stage_lock_fd)
                 receipt = {"schema": "aift.cortex.broker-stage-receipt.v1",
-                           "repository": repository, "commit": commit,
+                           "repository": repository, "ref": ref, "commit": commit,
                            "bundle_id": bundle_id, "bundle_sha256": expected,
                            "fixture_only": fixture_mode, "provenance": provenance_summary,
                            "verification_receipt_sha256": request["verification_receipt_sha256"],
                            **staged}
+                if not fixture_mode:
+                    receipt["stage_receipt_mac"] = hmac.new(
+                        stage_receipt_key, STAGE_DOMAIN + _canonical(receipt), hashlib.sha256).hexdigest()
                 print(json.dumps(receipt, sort_keys=True), flush=True)
                 return receipt
             result = subprocess.run(
@@ -653,10 +672,12 @@ def handle_webhook(
     producer_keys=None,
     verifier_keys=None,
     stage_store: Path | None = None,
+    stage_receipt_key: bytes | None = None,
 ) -> dict[str, Any]:
     if signature is None:
         _fail("webhook signature is required")
-    if hmac.compare_digest(secret.encode(), authorization_key):
+    if (hmac.compare_digest(secret.encode(), authorization_key) or
+            (stage_receipt_key is not None and hmac.compare_digest(secret.encode(), stage_receipt_key))):
         _fail("webhook and release authorization keys must differ")
     verify_webhook(payload, signature, secret)
     try:
@@ -678,6 +699,7 @@ def handle_webhook(
         producer_keys=producer_keys,
         verifier_keys=verifier_keys,
         stage_store=stage_store,
+        stage_receipt_key=stage_receipt_key,
     )
 
 
@@ -698,6 +720,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--provenance", type=Path, help="signed producer and verifier envelopes")
     parser.add_argument("--producer-keys", type=Path, help="enrolled producer public-key directory")
     parser.add_argument("--verifier-keys", type=Path, help="separate enrolled verifier public-key directory")
+    parser.add_argument("--stage-receipt-key-file", type=Path, help="distinct owner-private stage receipt key")
     parser.add_argument("--out", type=Path, help="write the receipt JSON here as well")
     parser.add_argument("--authorization-key-file", type=Path, required=True,
                         help="owner-private key from the separately trusted verifier")
@@ -729,10 +752,10 @@ def main(argv: list[str] | None = None) -> int:
         if not args.fixture_mode and args.publish_command is not None:
             _fail("live publication disabled; fixed private staging only")
         authorization_key = _read_private_key(args.authorization_key_file)
-        provenance = producer_keys = verifier_keys = None
+        provenance = producer_keys = verifier_keys = stage_receipt_key = None
         if args.fixture_mode:
             if (args.app_key_file or args.aift_os_root or not args.repo_url or args.publish_env
-                    or args.provenance or args.producer_keys or args.verifier_keys):
+                    or args.provenance or args.producer_keys or args.verifier_keys or args.stage_receipt_key_file):
                 _fail("fixture mode cannot use App, provenance registry or publish credentials")
             app_api = None
         else:
@@ -740,6 +763,11 @@ def main(argv: list[str] | None = None) -> int:
                 _fail("live release requires Federation App authentication without remote overrides")
             if not (args.provenance and args.producer_keys and args.verifier_keys):
                 _fail("live release requires provenance and separate enrolled key registries")
+            if not args.stage_receipt_key_file:
+                _fail("live staging requires a distinct broker receipt key")
+            stage_receipt_key = _read_private_key(args.stage_receipt_key_file)
+            if hmac.compare_digest(stage_receipt_key, authorization_key):
+                _fail("stage receipt and release authorization keys must differ")
             app_api, evidence = _app_api(args.aift_os_root, args.app_key_file)
             provenance = _read_provenance(args.provenance)
             producer_keys = _trusted_registry(args.producer_keys, evidence)
@@ -764,6 +792,7 @@ def main(argv: list[str] | None = None) -> int:
                 producer_keys=producer_keys,
                 verifier_keys=verifier_keys,
                 stage_store=args.stage_store,
+                stage_receipt_key=stage_receipt_key,
             )
         else:
             if args.request is None:
@@ -785,6 +814,7 @@ def main(argv: list[str] | None = None) -> int:
                 producer_keys=producer_keys,
                 verifier_keys=verifier_keys,
                 stage_store=args.stage_store,
+                stage_receipt_key=stage_receipt_key,
             )
     except BrokerError as exc:
         print(json.dumps({"event": "broker_rejected", "error": str(exc)}))
