@@ -15,6 +15,7 @@ import hmac
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -915,6 +916,40 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         time.sleep(1.5)
         self.assertFalse(marker.exists())
+
+    def test_terminal_receipt_link_signal_keeps_committed_outcome(self):
+        spec = importlib.util.spec_from_file_location("worker_terminal", WORKER)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        shutdown = module.Shutdown()
+        old = signal.signal(signal.SIGTERM, shutdown.interrupt)
+        real_link = os.link
+        def interrupt_after_link(src, dst, **kwargs):
+            result = real_link(src, dst, **kwargs)
+            if Path(dst) == self.receipt:
+                os.kill(os.getpid(), signal.SIGTERM)
+            return result
+        try:
+            with mock.patch.object(module.os, "link", side_effect=interrupt_after_link):
+                receipt = module.handle_job({"job_id": "terminal-signal", "command": "true"},
+                                            self.workspace_root, self.artifact_out, self.receipt,
+                                            False, "off", shutdown.begin_finalization)
+            self.assertEqual(receipt["event"], "SUCCEEDED")
+            self.assertEqual(json.loads(self.receipt.read_text()), receipt)
+            self.assertTrue(shutdown.finalizing)
+        finally:
+            signal.signal(signal.SIGTERM, old)
+
+    def test_shutdown_interrupts_before_but_not_during_finalization(self):
+        spec = importlib.util.spec_from_file_location("worker_shutdown", WORKER)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        shutdown = module.Shutdown()
+        with self.assertRaises(module.WorkerInterrupted):
+            shutdown.interrupt(signal.SIGINT, None)
+        shutdown.begin_finalization()
+        shutdown.interrupt(signal.SIGTERM, None)
+        shutdown.interrupt(signal.SIGINT, None)
 
     def test_existing_receipt_is_not_overwritten(self) -> None:
         self.receipt.write_text("previous evidence")
