@@ -267,3 +267,39 @@ authorize production. Do not register the privileged Cortex runner, enable
 publication, activate billing, or provision production secrets to this candidate
 until the security, physical host, exact bundle provenance, protected main,
 independent acceptance and operator authorization gates are met.
+
+### 8.2 Independent sovereign bundle provenance (PR #76 candidate)
+
+Live broker invocation now additionally requires `--provenance`,
+`--producer-keys`, and `--verifier-keys`. The operator must provision two
+separate trusted public-key directories, one enrolled Ed25519 PEM per host
+(named `<host-id>.pem`), using the existing pinned AIFT-OS
+`evidence.TrustedKeys` registry. Neither key identities nor enrolled host
+identities may overlap. Private signing keys stay on their respective hosts.
+A local fixture cannot supply live provenance or credentials.
+
+The provenance JSON contains exactly `producer` and `verifier` envelopes,
+each with `statement` and base64 Ed25519 `signature`. Use the existing
+AIFT-OS `evidence.Signer.sign(evidence.canonical(statement))`. Both
+statements include the exact request subject (`repository`, `ref`,
+`sha`, `bundle_id`, `bundle_sha256`), `host`, `key_id`,
+integer UTC epoch seconds `completed_at`, and `outcome: "PASS"`.
+Producer schema: `aift.cortex.build-evidence.v1`. Verifier schema:
+`aift.cortex.bundle-verification.v1`, with additionally
+`producer_envelope_sha256` (SHA-256 of canonical signed producer envelope)
+and `checks`: all of `source_binding`, `bundle_digest`,
+`dependency_lock`, `tests`, `secret_scan`, `browser_acceptance`
+must be true. The independent verifier must really execute its checks;
+do not issue a PASS on assertions or a fixture. The broker rejects stale
+envelopes (over one hour), incorrect subject, missing checks, overlapping
+roles and invalid signatures. The HMAC release authorization must bind
+`verification_receipt_sha256` to the canonical signed verifier envelope,
+not an arbitrary digest. Both signature checks run again before publication.
+
+This is a broker-specific authorization boundary, not a new general
+completion-credit rule or proof of live host independence. The existing
+AIFT-OS receipt/CI-credit rules are unchanged. No production verifier issuer,
+enrollment, live App token or broker host has been commissioned by this
+change. The regression suite uses freshly generated real Ed25519 signatures
+and synthetic registry/API fixtures; it does not establish actual trust
+registry deployment or independent execution. Production stays disabled.
