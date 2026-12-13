@@ -333,7 +333,7 @@ def _run_job(
         # systemd property values are parsed; ambiguous paths are not accepted.
         workspace = workspace.resolve()
         cwd = cwd.resolve()
-        if any(c.isspace() or c in '"\\:%' for c in str(workspace) + str(cwd)):
+        if any(c == chr(39) or c.isspace() or c in '"\\:%' for c in str(workspace) + str(cwd)):
             _fail("isolated workspace path contains unsupported property characters")
         cmd = _systemd_command(
             job_id=job_id,
