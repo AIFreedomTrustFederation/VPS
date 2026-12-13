@@ -210,6 +210,24 @@ class StorageTest(unittest.TestCase):
         status, result = node.get_json("/v1/quota", "t-small")
         self.assertEqual((status, result["used_bytes"]), (200, 8))
 
+    def test_incomplete_quota_free_duplicate_is_rejected(self):
+        payload = b"abcdefgh"
+        node = Node(Path(self.tmp.name) / "incomplete-quota", free_port(), "incomplete-quota",
+                    tenants={"t-small": {"tenant": "small", "write": True, "quota": 8}}).start()
+        self.addCleanup(node.stop)
+        status, _, body = node.req("POST", "/v1/tenant-objects", "t-small", payload)
+        self.assertEqual(status, 201, body)
+        oid = json.loads(body)["object_id"]
+        chunk = node.root / "objects" / oid / "chunks/000000.bin"
+        original = chunk.read_bytes()
+        chunk.unlink()
+        status, _, body = node.req("POST", "/v1/tenant-objects", "t-small", payload)
+        self.assertEqual(status, 409, body)
+        self.assertFalse(chunk.exists())
+        chunk.write_bytes(original)
+        status, _, body = node.req("POST", "/v1/tenant-objects", "t-small", payload)
+        self.assertEqual(status, 201, body)
+
     def test_quota_enforcement(self):
         small = Node(Path(self.tmp.name) / "quota", free_port(), "node-quota",
                      tenants={"t-small": {"tenant": "small", "write": True, "quota": 1000}}).start()
