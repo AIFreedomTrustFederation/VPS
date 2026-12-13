@@ -757,9 +757,10 @@ class VerifierSupervisorTests(unittest.TestCase):
         command = self.supervisor.unit_command(args, account, "fixture-unit")
         self.assertIn("--expand-environment=no", command)
         self.assertIn(str(args.bundle), command)
-        args.npm_cache = Path("/opt/fixture/cache with spaces")
-        with self.assertRaisesRegex(self.supervisor.Rejected, "unsupported character"):
-            self.supervisor.unit_command(args, account, "fixture-unit")
+        for path in ("/opt/fixture/cache with spaces", "/opt/fixture/x'y'z"):
+            args.npm_cache = Path(path)
+            with self.assertRaisesRegex(self.supervisor.Rejected, "unsupported character"):
+                self.supervisor.unit_command(args, account, "fixture-unit")
 
     def test_uncommissioned_supervisor_rejects_before_execution(self):
         from types import SimpleNamespace
