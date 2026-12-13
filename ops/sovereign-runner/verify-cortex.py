@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.metadata
 import json
 import os
 import re
@@ -193,16 +194,19 @@ def browser_check(source, env):
         stop_group(proc)
 
 
-def execute(subject, source_mirror, forge_mirror, bundle, npm_cache, gitleaks):
+def execute(subject, source_mirror, forge_mirror, bundle, npm_cache, browser_cache, gitleaks):
     subject_ok(subject)
     require(os.geteuid() != 0, "verifier must use a dedicated non-root account")
     bundle = regular_directory(bundle)
     npm_cache = regular_directory(npm_cache)
+    browser_cache = regular_directory(browser_cache)
+    require(importlib.metadata.version("playwright") == "1.63.0", "Playwright 1.63.0 required")
     require(gitleaks.is_absolute() and gitleaks.is_file() and not gitleaks.is_symlink(),
             "gitleaks must be a pre-provisioned absolute regular executable")
     with tempfile.TemporaryDirectory(prefix="cortex-independent-") as temp:
         root = Path(temp)
         env = environment(root)
+        env["PLAYWRIGHT_BROWSERS_PATH"] = str(browser_cache)
         checks = {}
         check_bundle(bundle, subject, env)
         require(run(["node", "--version"], root, env, "Node version", capture=True)
@@ -249,7 +253,7 @@ def execute(subject, source_mirror, forge_mirror, bundle, npm_cache, gitleaks):
         # Recheck both copies and lock after tests/browser to catch mutations.
         check_bundle(bundle, subject, env)
         check_bundle(rebuilt, subject, env)
-        require(bundle_digest(rebuilt, env) == subject["bundle_sha256"], "rebuilt digest changed")
+        require(preflight(forge, dist, approvals, env) == report, "browser-tested dist changed")
         require(hashlib.sha256(lock.read_bytes()).hexdigest() == lock_hash, "lock changed")
         require(set(checks) == CHECKS and all(checks.values()), "incomplete checks")
         return {"schema": "aift.cortex.unsigned-verifier-report.v1", "subject": subject,
@@ -265,6 +269,7 @@ def main():
     parser.add_argument("--forge-mirror", type=Path, required=True)
     parser.add_argument("--bundle", type=Path, required=True)
     parser.add_argument("--npm-cache", type=Path, required=True)
+    parser.add_argument("--browser-cache", type=Path, required=True)
     parser.add_argument("--gitleaks", type=Path, required=True)
     parser.add_argument("--isolated-verifier", action="store_true",
                         help="operator acknowledges disposable credential-free verifier boundary")
@@ -272,7 +277,7 @@ def main():
     try:
         require(args.isolated_verifier, "operator-isolated verifier is required")
         report = execute(read_subject(args.subject), args.source_mirror, args.forge_mirror,
-                         args.bundle, args.npm_cache, args.gitleaks)
+                         args.bundle, args.npm_cache, args.browser_cache, args.gitleaks)
         print(json.dumps(report, sort_keys=True), flush=True)
         return 0
     except Rejected as exc:
