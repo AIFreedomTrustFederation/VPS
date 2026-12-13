@@ -8,8 +8,9 @@ metadata, pins, quotas, retention/expiration, authorized deletion, replication
 to enrolled peers, bounded repair, integrity challenges, node enrollment and
 revocation.
 
-Content identifiers are SHA-256 of plaintext: integrity references, not
-credentials. Kubo/IPFS can be used as the content-addressed backend by
+Legacy object identifiers are SHA-256 of plaintext. The opt-in tenant-v1
+endpoint uses domain-separated tenant/object identities; plaintext SHA-256
+remains an integrity reference, not a credential. Kubo/IPFS can be used as the content-addressed backend by
 publishing ciphertext CIDs through the existing ops/network module; this service
 remains the authorization/encryption envelope. Kubo RPC is never public.
 """
@@ -53,6 +54,14 @@ def now() -> str:
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def tenant_object_id(tenant: str, digest: str) -> str:
+    """Domain-separated tenant identity; plaintext SHA-256 remains integrity only."""
+    if not isinstance(tenant, str) or not tenant or not SHA256_RE.fullmatch(digest):
+        raise ValueError("invalid tenant identity")
+    subject = json.dumps([tenant, digest], ensure_ascii=True, separators=(",", ":")).encode()
+    return sha256_bytes(b"aift.tenant-object.v1\x00" + subject)
 
 
 def atomic_write(path: Path, data: bytes) -> None:
@@ -206,8 +215,8 @@ class Store:
             directory = self.object_dir(object_id)
             existing = self.meta(object_id)
             if existing is not None:
-                if existing.get("sha256") != sha256_bytes(plaintext):
-                    raise ValueError("object id collision with different content")
+                if existing.get("tenant") != tenant or existing.get("sha256") != sha256_bytes(plaintext):
+                    raise ValueError("object identity conflict")
                 return existing
             key = self.tenant_key(tenant)
             chunks = [plaintext[i:i + CHUNK_SIZE] for i in range(0, len(plaintext), CHUNK_SIZE)]
@@ -456,8 +465,10 @@ class Handler(BaseHTTPRequestHandler):
             objects.sort(key=lambda item: item["created"] or "")
             self._json(200, {"objects": objects[-limit:], "count": len(objects)})
             return
-        if path.startswith("/v1/objects/"):
-            rest = path[len("/v1/objects/"):]
+        if path.startswith(("/v1/objects/", "/v1/tenant-objects/")):
+            scoped = path.startswith("/v1/tenant-objects/")
+            prefix = "/v1/tenant-objects/" if scoped else "/v1/objects/"
+            rest = path[len(prefix):]
             object_id, _, sub = rest.partition("/")
             if not SHA256_RE.match(object_id):
                 self._error(400, "invalid object id")
@@ -466,8 +477,11 @@ class Handler(BaseHTTPRequestHandler):
             if not spec:
                 self._error(401, "authentication required")
                 return
+            if scoped:
+                digest = object_id
+                object_id = tenant_object_id(spec["tenant"], digest)
             meta = self.store.meta(object_id)
-            if meta is None:
+            if meta is None or (scoped and (meta.get("tenant") != spec["tenant"] or meta.get("sha256") != digest)):
                 self._error(404, "object not found")
                 return
             if meta.get("tenant") != spec["tenant"] and not spec.get("admin"):
@@ -518,6 +532,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("X-Object-SHA256", meta["sha256"])
             self.send_header("X-Object-Encryption", meta["cipher"])
+            if scoped:
+                self.send_header("X-Object-Identity", "tenant-v1")
             self.end_headers()
             if not head:
                 self.wfile.write(data)
@@ -527,7 +543,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         parts = urlsplit(self.path)
         path, query = parts.path, parse_qs(parts.query)
-        if path == "/v1/objects":
+        if path in ("/v1/objects", "/v1/tenant-objects"):
+            scoped = path == "/v1/tenant-objects"
             spec = self._auth()
             if not spec:
                 self._error(401, "authentication required")
@@ -539,20 +556,30 @@ class Handler(BaseHTTPRequestHandler):
             if not body:
                 self._error(400, "empty object")
                 return
-            if len(body) > self._tenant_quota(spec) - self.store.used(spec["tenant"]):
-                self._error(507, "quota exceeded")
-                return
-            object_id = sha256_bytes(body)
+            digest = sha256_bytes(body)
+            object_id = tenant_object_id(spec["tenant"], digest) if scoped else digest
             try:
-                meta = self.store.put(object_id, spec["tenant"], body,
-                                     pinned=bool(query.get("pinned")),
-                                     expiry=query.get("expires_at", [None])[0])
-            except ValueError as exc:
-                self._error(409, str(exc))
+                with self.store.lock:
+                    existing = self.store.meta(object_id)
+                    if existing is not None and (existing.get("tenant") != spec["tenant"]
+                                                 or existing.get("sha256") != digest):
+                        self._error(409, "object identity conflict")
+                        return
+                    if existing is None and len(body) > self._tenant_quota(spec) - self.store.used(spec["tenant"]):
+                        self._error(507, "quota exceeded")
+                        return
+                    meta = self.store.put(object_id, spec["tenant"], body,
+                                         pinned=bool(query.get("pinned")),
+                                         expiry=query.get("expires_at", [None])[0])
+            except ValueError:
+                self._error(409, "object identity conflict")
                 return
             self.store.replicate(object_id)
-            self._json(201, {"object_id": object_id, "sha256": meta["sha256"],
-                            "size": meta["size"], "pinned": meta["pinned"]})
+            response = {"object_id": object_id, "sha256": meta["sha256"],
+                        "size": meta["size"], "pinned": meta["pinned"]}
+            if scoped:
+                response["identity"] = "tenant-v1"
+            self._json(201, response)
             return
         if path == "/v1/admin/repair":
             spec = self._auth()
@@ -663,7 +690,20 @@ class Handler(BaseHTTPRequestHandler):
                     self._error(422, "checksum mismatch")
                     return
                 object_id = digest
-                self.store.put(object_id, upload["tenant"], assembled)
+                try:
+                    with self.store.lock:
+                        existing = self.store.meta(object_id)
+                        if existing is not None and (existing.get("tenant") != upload["tenant"]
+                                                     or existing.get("sha256") != digest):
+                            self._error(409, "object identity conflict")
+                            return
+                        if existing is None and len(assembled) > self._tenant_quota(spec) - self.store.used(spec["tenant"]):
+                            self._error(507, "quota exceeded")
+                            return
+                        self.store.put(object_id, upload["tenant"], assembled)
+                except ValueError:
+                    self._error(409, "object identity conflict")
+                    return
                 self.store.replicate(object_id)
                 self._json(201, {"object_id": object_id, "sha256": digest,
                                 "size": len(assembled)})
@@ -726,6 +766,9 @@ class Handler(BaseHTTPRequestHandler):
                                        f"Bearer {os.environ.get('AIFT_PEER_TOKEN', '')}"):
                 self._error(401, "peer authentication required")
                 return
+            if not SHA256_RE.fullmatch(object_id):
+                self._error(400, "invalid replication object id")
+                return
             directory = self.store.object_dir(object_id)
             if rel == "meta.json":
                 data = self.rfile.read(int(self.headers.get("Content-Length") or 0))
@@ -734,14 +777,28 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError:
                     self._error(400, "invalid meta")
                     return
-                directory.mkdir(parents=True, exist_ok=True)
-                atomic_write(directory / "meta.json", data)
-                # Verify chunks already present against the manifest.
-                for record in meta.get("chunks_detail", []):
-                    path = directory / "chunks" / f"{record['index']:06d}.bin"
-                    if path.is_file() and sha256_bytes(path.read_bytes()) != record["ciphertext_sha256"]:
-                        self._error(409, "chunk mismatch")
+                try:
+                    digest = meta["sha256"]
+                    tenant = meta["tenant"]
+                    if (not SHA256_RE.fullmatch(digest) or meta["object_id"] != object_id
+                            or object_id not in (digest, tenant_object_id(tenant, digest))):
+                        raise ValueError("identity")
+                except (ValueError, TypeError, KeyError):
+                    self._error(400, "invalid replication identity")
+                    return
+                with self.store.lock:
+                    existing = self.store.meta(object_id)
+                    if existing is not None and (existing.get("tenant") != tenant
+                                                 or existing.get("sha256") != digest):
+                        self._error(409, "object identity conflict")
                         return
+                    for record in meta.get("chunks_detail", []):
+                        path = directory / "chunks" / f"{record['index']:06d}.bin"
+                        if path.is_file() and sha256_bytes(path.read_bytes()) != record["ciphertext_sha256"]:
+                            self._error(409, "chunk mismatch")
+                            return
+                    directory.mkdir(parents=True, exist_ok=True)
+                    atomic_write(directory / "meta.json", data)
                 self._json(200, {"ok": True})
                 return
             match = re.fullmatch(r"chunks/(\d{6})\.bin", rel)
