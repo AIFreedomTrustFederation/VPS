@@ -43,6 +43,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import stat
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -111,7 +112,7 @@ def _stop_systemd_unit(unit: str, env: dict[str, str]) -> None:
                                 stderr=subprocess.DEVNULL, timeout=20, check=False)
         if result.returncode != 0:
             raise CleanupUnconfirmed("systemd stop was not confirmed; reconcile retained workspace")
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, subprocess.TimeoutExpired, WorkerInterrupted, KeyboardInterrupt) as exc:
         raise CleanupUnconfirmed("systemd stop was not confirmed; reconcile retained workspace") from exc
 
 
@@ -155,8 +156,8 @@ def _contained(root: Path, relative: str) -> Path:
 
 def _job_environment(workspace: Path, supplied: dict[str, str] | None) -> dict[str, str]:
     """Construct a fresh environment; do not inherit host credentials."""
-    result = {"PATH": os.defpath, "HOME": str(workspace),
-              "TMPDIR": str(workspace), "LANG": "C.UTF-8"}
+    result = {"PATH": os.defpath, "HOME": str(workspace.resolve()),
+              "TMPDIR": str(workspace.resolve()), "LANG": "C.UTF-8"}
     if supplied is not None:
         if not isinstance(supplied, dict) or any(
             key not in JOB_ENV_ALLOWLIST or not isinstance(value, str) or "\x00" in value
@@ -228,7 +229,7 @@ def _systemd_command(
 ) -> list[str]:
     unit = f"aift-worker-{job_id}"
     return [
-        "systemd-run", "--quiet", "--pipe", "--wait", "--collect", "--unit", unit,
+        "systemd-run", "--quiet", "--pipe", "--wait", "--collect", "--expand-environment=no", "--unit", unit,
         "--property", f"RuntimeMaxSec={math.ceil(timeout)}s",
         "--property", "TimeoutStopSec=5s",
         "--property", "KillMode=control-group",
@@ -290,6 +291,11 @@ def _run_job(
             _fail("isolated jobs must use a dedicated non-root worker account")
 
     if use_systemd:
+        # systemd property values are parsed; ambiguous paths are not accepted.
+        workspace = workspace.resolve()
+        cwd = cwd.resolve()
+        if any(c.isspace() or c in '"\\:%' for c in str(workspace) + str(cwd)):
+            _fail("isolated workspace path contains unsupported property characters")
         cmd = _systemd_command(
             job_id=job_id,
             workspace=workspace,
@@ -310,9 +316,13 @@ def _run_job(
                     cmd, cwd=workspace, env=run_env, stdout=log, stderr=subprocess.STDOUT,
                     text=True, timeout=timeout + 15, check=False,
                 )
-        except (subprocess.TimeoutExpired, WorkerInterrupted, KeyboardInterrupt):
+        except (subprocess.TimeoutExpired, WorkerInterrupted, KeyboardInterrupt, OSError):
             _stop_systemd_unit(f"aift-worker-{job_id}", run_env)
             raise
+        # The job ID is reserved by its exclusive log before launch. A nonzero
+        # wait-client result alone cannot prove this service has stopped.
+        if result.returncode != 0:
+            _stop_systemd_unit(f"aift-worker-{job_id}", run_env)
         return result.returncode, {"executor": "systemd-run"}
 
     # Explicit fixture mode only; not a security boundary.
@@ -352,23 +362,59 @@ def _copy_artifacts(
     artifact_out.mkdir(parents=True, exist_ok=True, mode=0o700)
     if artifact_out.is_symlink():
         _fail("artifact output root must not be a symlink")
-    copied: list[dict[str, Any]] = []
+    if artifact_out.stat().st_uid != os.geteuid() or artifact_out.stat().st_mode & 0o022:
+        _fail("artifact output must be operator-owned and not writable by other users")
+    planned = []
+    seen = set()
     for path in sorted(paths, key=lambda p: p.as_posix()):
         rel = path.relative_to(workspace).as_posix()
+        if rel in seen:
+            _fail("duplicate artifact path")
+        seen.add(rel)
         target = _contained(artifact_out, rel)
-        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        target = _contained(artifact_out, rel)
-        # Never replace an existing artifact or follow the final symlink.
-        source_fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-        with os.fdopen(source_fd, "rb") as source:
-            target_fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            with os.fdopen(target_fd, "wb") as destination:
-                shutil.copyfileobj(source, destination)
-        copied.append({
-            "path": rel,
-            "sha256": _sha256_file(target),
-            "size": target.stat().st_size,
-        })
+        if os.path.lexists(target):
+            _fail("artifact output already exists")
+        planned.append((path, rel, target))
+    copied: list[dict[str, Any]] = []
+    created = []
+    # Copy all bytes privately before publishing any no-replace links.
+    # Output ancestry and isolation from other writers must be commissioned.
+    with tempfile.TemporaryDirectory(prefix=".artifact-stage-", dir=artifact_out) as temp:
+        stage = Path(temp)
+        for i, (path, rel, target) in enumerate(planned):
+            source_fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(source_fd, "rb") as source:
+                if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                    _fail("artifact source is not a regular file")
+                item = stage / str(i)
+                with item.open("xb") as destination:
+                    os.fchmod(destination.fileno(), 0o600)
+                    shutil.copyfileobj(source, destination)
+                    destination.flush()
+                    os.fsync(destination.fileno())
+            copied.append({"path": rel, "sha256": _sha256_file(item),
+                           "size": item.stat().st_size})
+        try:
+            for i, (path, rel, target) in enumerate(planned):
+                target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                target = _contained(artifact_out, rel)
+                item = stage / str(i)
+                info = item.stat()
+                # Register intended link before creation; rollback only our inode.
+                created.append((target, info.st_dev, info.st_ino))
+                os.link(item, target, follow_symlinks=False)
+        except BaseException:
+            try:
+                for target, dev, ino in reversed(created):
+                    try:
+                        info = target.lstat()
+                    except FileNotFoundError:
+                        continue
+                    if (info.st_dev, info.st_ino) == (dev, ino):
+                        target.unlink()
+            except (OSError, WorkerInterrupted, KeyboardInterrupt) as exc:
+                raise CleanupUnconfirmed("artifact rollback unconfirmed; reconcile retained workspace") from exc
+            raise
     return copied
 
 
