@@ -139,6 +139,63 @@ class BrokerTests(unittest.TestCase):
         # The immutable store entry must still be the original.
         self.assertEqual(run(["bash", str(DIGEST), str(self.bundle)]).stdout.strip(), self.digest)
 
+    def _stage_fixture(self, invalid=False):
+        marker = self.bundle / "dist/release-marker.json"
+        marker.write_text(json.dumps({"commit": self.commit,
+                                     "repository": "AIFreedomTrustFederation/c-848263"}))
+        files = [{"path": p.name, "size": p.stat().st_size,
+                  "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+                 for p in sorted((self.bundle / "dist").iterdir())]
+        if invalid:
+            files[0]["sha256"] = "0" * 64
+        (self.bundle / "preflight.json").write_text(json.dumps({
+            "schema": "aift.public-artifact-preflight.v1", "passed": True,
+            "errors": [], "files": files}))
+        self.digest = run(["bash", str(DIGEST), str(self.bundle)]).stdout.strip()
+        target = self.tmp / "private-staging"
+        target.mkdir(mode=0o700)
+        command = [sys.executable, str(BROKER), "--request", str(self._write_request(self._request())),
+                   "--authorization-key-file", str(self.key_file), "--state", str(self.state),
+                   "--enable-publish", "--store", str(self.store), "--digest-script", str(DIGEST),
+                   "--stage-store", str(target), "--fixture-mode", "--repo-url", str(self.bare),
+                   "--out", str(self.out)]
+        return target, command
+
+    def test_fixed_broker_staging_uses_existing_inventory_gate(self):
+        target, command = self._stage_fixture()
+        result = run(command)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        receipt = json.loads(self.out.read_text())
+        self.assertEqual(receipt["schema"], "aift.cortex.broker-stage-receipt.v1")
+        self.assertEqual(receipt["outcome"], "STAGED_NOT_PUBLISHED")
+        self.assertFalse(receipt["release_authorized"])
+        staged = Path(receipt["staged_path"])
+        self.assertEqual(staged.parent, target)
+        self.assertEqual((staged / "index.html").read_bytes(),
+                         (self.bundle / "dist/index.html").read_bytes())
+        self.assertFalse((staged / "commit.txt").exists())
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(run(command).returncode, 4)
+
+    def test_fixed_staging_rejects_invalid_inventory_even_with_matching_bundle_hash(self):
+        target, command = self._stage_fixture(invalid=True)
+        result = run(command)
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertFalse(self.out.exists())
+        self.assertFalse(any(p.is_dir() for p in target.iterdir()))
+        self.assertFalse(self.marker.exists())
+
+    def test_live_shell_publish_is_disabled_before_credentials(self):
+        result = run([sys.executable, str(BROKER),
+                      "--request", str(self._write_request(self._request())),
+                      "--authorization-key-file", str(self.key_file),
+                      "--state", str(self.state), "--enable-publish",
+                      "--store", str(self.store), "--digest-script", str(DIGEST),
+                      "--publish-command", self.publish])
+        self.assertEqual(result.returncode, 4, result.stdout)
+        self.assertIn("live publication disabled", result.stdout)
+        self.assertFalse(self.marker.exists())
+
     def test_feature_branch_is_rejected_before_publish(self) -> None:
         request_path = self._write_request(self._request(ref="refs/heads/feature"))
         result = self._run(request_path)
