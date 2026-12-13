@@ -45,7 +45,7 @@ import tempfile
 import time
 import stat
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, NoReturn, Callable
 
 SCHEMA = "aift.worker-receipt.v1"
 DEFAULT_TIMEOUT = 3600
@@ -68,8 +68,22 @@ class CleanupUnconfirmed(WorkerError):
     """Do not remove a workspace when a systemd workload may still be active."""
 
 
-def _interrupt(signum: int, frame: Any) -> NoReturn:
-    raise WorkerInterrupted(f"signal {signum}")
+class Shutdown:
+    """CLI signal gate: after confirmed execution, finish one terminal outcome.
+
+    Signals during execution/stop still interrupt. Once finalization starts,
+    defer SIGINT/SIGTERM until the CLI returns its committed receipt outcome.
+    SIGKILL, host loss and I/O failures remain operator recovery cases.
+    """
+    def __init__(self):
+        self.finalizing = False
+
+    def begin_finalization(self):
+        self.finalizing = True
+
+    def interrupt(self, signum: int, frame: Any) -> None:
+        if not self.finalizing:
+            raise WorkerInterrupted(f"signal {signum}")
 
 
 def _write_receipt(path: Path, receipt: dict[str, Any]) -> None:
@@ -83,11 +97,14 @@ def _write_receipt(path: Path, receipt: dict[str, Any]) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         os.link(temp, path)
-        dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
+            dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError as exc:
+            raise CleanupUnconfirmed("receipt linked but durability unconfirmed; reconcile retained workspace") from exc
     finally:
         Path(temp).unlink(missing_ok=True)
 
@@ -419,7 +436,8 @@ def _copy_artifacts(
 
 
 def handle_job(job: dict[str, Any], workspace_root: Path, artifact_out: Path, receipt_out: Path,
-               keep_workspace: bool, isolation: str) -> dict[str, Any]:
+               keep_workspace: bool, isolation: str,
+               begin_finalization: Callable[[], None] = lambda: None) -> dict[str, Any]:
     if not isinstance(job, dict):
         _fail("job must be a JSON object")
     job_id = job.get("job_id")
@@ -472,6 +490,9 @@ def handle_job(job: dict[str, Any], workspace_root: Path, artifact_out: Path, re
             pids=pids,
             log_path=log_path,
         )
+        # The workload has returned (or its stop has been confirmed).
+        # Defer CLI signals across export, receipt commit, cleanup and reporting.
+        begin_finalization()
         executor = executor_info.get("executor", "subprocess")
         # Failed jobs do not export artifacts to the accepted output area.
         artifacts = _copy_artifacts(workspace, artifact_out, artifact_paths) if exit_code == 0 else []
@@ -513,6 +534,7 @@ def handle_job(job: dict[str, Any], workspace_root: Path, artifact_out: Path, re
     except WorkerError:
         raise
     except (subprocess.TimeoutExpired, WorkerInterrupted, KeyboardInterrupt) as exc:
+        begin_finalization()
         receipt = {
             "schema": SCHEMA,
             "event": "TIMEOUT" if isinstance(exc, subprocess.TimeoutExpired) else "INTERRUPTED",
@@ -547,8 +569,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--isolation", choices=["auto", "on", "off"], default="auto")
     parser.add_argument("--keep-workspace", action="store_true")
     args = parser.parse_args(argv)
-    signal.signal(signal.SIGTERM, _interrupt)
-    signal.signal(signal.SIGINT, _interrupt)
+    shutdown = Shutdown()
+    signal.signal(signal.SIGTERM, shutdown.interrupt)
+    signal.signal(signal.SIGINT, shutdown.interrupt)
 
     try:
         _require_regular(args.job, "job file")
@@ -560,6 +583,7 @@ def main(argv: list[str] | None = None) -> int:
             receipt_out=args.receipt,
             keep_workspace=args.keep_workspace,
             isolation=args.isolation,
+            begin_finalization=shutdown.begin_finalization,
         )
     except WorkerError as exc:
         print(json.dumps({"event": "worker_rejected", "error": str(exc)}))
@@ -568,7 +592,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"event": "worker_rejected", "error": f"internal error: {type(exc).__name__}"}))
         return 4
     print(json.dumps({"event": "WORKER_DONE", "job_id": receipt.get("job_id"),
-                     "event": receipt.get("event"), "receipt": str(args.receipt)}))
+                     "outcome": receipt.get("event"), "receipt": str(args.receipt)}))
     return 0 if receipt.get("event") == "SUCCEEDED" else 1
 
 
