@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# AIFT Sovereign Mail S0.4 — private FIAM acceptance mailbox commissioning.
-# Idempotent. Only advances states on actual checks. Never disables TLS verification.
-# Trusts an authorized local CA explicitly when provided (AIFT_IMAP_CA_FILE).
+# AIFT Sovereign Mail S0.6 — private FIAM acceptance mailbox commissioning.
+# Idempotent. Only advances states on actual checks and matching receipts.
+# Canonical acceptance is ops/mail/scripts/aift-mail-s05-acceptance.sh
+# (set AIFT_QA_REF to the exact candidate SHA).
 #
 # States:
-#   PREPARED              config + account password set
-#   LOCALLY_ACCEPTED      authenticated IMAP + UIDPLUS/UIDVALIDITY + mailbox ops
-#   HOSTED_ACCEPTED       authorized remote execution reached and tested the mailbox
+#   PREPARED                 config + account password set
+#   ISOLATED_PROTOCOL_ACCEPTED  matching S0.5 receipt for exact SHA (LOCAL_ISOLATED_PROTOCOL_ONLY)
+#   LOCALLY_ACCEPTED         authenticated IMAP on the intended (possibly non-isolated) mailbox
+#   HOSTED_ACCEPTED          authorized remote execution reached and tested the mailbox
 #   PRODUCTION_COMMISSIONED  all production requirements + independent verification
 #
 # Never prints credentials. Never uploads loopback unless AIFT_ALLOW_LOOPBACK_UPLOAD=1.
@@ -15,7 +17,7 @@
 # Fails closed. Public SMTP remains gated.
 #
 # Usage:
-#   bash ops/mail/scripts/aift-mail-commission-fiam.sh [--upload]
+#   AIFT_QA_REF=<40-hex-sha> bash ops/mail/scripts/aift-mail-commission-fiam.sh [--upload]
 set -euo pipefail
 umask 077
 
@@ -26,6 +28,8 @@ UPLOAD=0
 [[ "${1:-}" == "--upload" ]] && UPLOAD=1
 REPO="AIFreedomTrustFederation/www.aifreedomtrust.com"
 ENV_NAME="federation-mcp-production"
+CANDIDATE="${AIFT_QA_REF:-}"
+[[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]] || die "AIFT_QA_REF must be the exact 40-hex candidate SHA"
 
 # --- discovery ---------------------------------------------------------------
 if [[ -z "${AIFT_MOX_BIN:-}" ]]; then
@@ -114,7 +118,36 @@ fi
 STATE="PREPARED"
 say "STATE: $STATE (config and password set)"
 
-# --- trusted IMAP verification (no CERT_NONE) --------------------------------
+# --- bind to executed S0.5 receipt for isolated protocol acceptance ----------
+EVIDENCE_DIR="${AIFT_MAIL_EVIDENCE_DIR:-$HOME/.aift-mail-evidence}"
+if [[ -d "$EVIDENCE_DIR" ]]; then
+  # Accept only a receipt whose candidateCommit matches and result is PASS and scope is isolated.
+  if python3 - <<PY; then
+import json, os, sys, pathlib
+ref = os.environ["CANDIDATE"]
+d = pathlib.Path(os.environ["EVIDENCE_DIR"])
+for p in sorted(d.glob("s05-*.json"), reverse=True):
+    try:
+        r = json.loads(p.read_text())
+    except Exception:
+        continue
+    if (r.get("candidateCommit") == ref and r.get("result") == "PASS"
+        and r.get("scope") == "LOCAL_ISOLATED_PROTOCOL_ONLY"
+        and r.get("cleanup") == "PASS" and r.get("passedChecks", 0) >= 40):
+        print(p.name)
+        sys.exit(0)
+sys.exit(1)
+PY
+    STATE="ISOLATED_PROTOCOL_ACCEPTED"
+    say "STATE: $STATE (matching S0.5 receipt found for $CANDIDATE)"
+  else
+    say "No matching isolated-protocol receipt for $CANDIDATE; remaining at PREPARED"
+  fi
+else
+  say "Evidence directory absent; isolated-protocol acceptance not claimed"
+fi
+
+# --- trusted IMAP verification on the intended mailbox (no CERT_NONE) --------
 verify_local_imap() {
   python3 - <<'PY' || return 1
 import imaplib, ssl, os, sys
@@ -127,7 +160,6 @@ try:
     ctx = ssl.create_default_context()
     if ca_file:
         ctx.load_verify_locations(cafile=ca_file)
-    # Verification remains on. No CERT_NONE.
     m = imaplib.IMAP4_SSL(host, port, ssl_context=ctx, timeout=10)
     m.login(user, password)
     status, caps = m.capability()
@@ -145,11 +177,13 @@ PY
 export AIFT_FIAM_ACCOUNT="$FIAM_ACCOUNT"
 export AIFT_FIAM_PASSWORD_FILE="$SECRETS_DIR/fiam-imap-password"
 export AIFT_IMAP_PORT="$IMAP_PORT"
+export CANDIDATE
+export EVIDENCE_DIR
 if verify_local_imap; then
   STATE="LOCALLY_ACCEPTED"
   say "STATE: $STATE (authenticated IMAP acceptance with trusted TLS passed)"
 else
-  say "Local IMAP acceptance failed; remaining at PREPARED"
+  say "Local IMAP acceptance on intended mailbox failed; current state remains $STATE"
   say "Provide AIFT_IMAP_CA_FILE for the authorized local certificate. Verification is never disabled."
 fi
 
@@ -159,7 +193,6 @@ if [[ "$UPLOAD" -eq 1 ]]; then
     die "refusing --upload: not LOCALLY_ACCEPTED"
   fi
   command -v gh >/dev/null 2>&1 || die "gh required"
-  # Protect an existing verified flag.
   existing=$(gh variable get FIAM_INBOX_COMMISSIONED --env "$ENV_NAME" --repo "$REPO" 2>/dev/null || true)
   if [[ "$existing" == "verified" ]]; then
     die "refusing to replace secrets while FIAM_INBOX_COMMISSIONED=verified"
@@ -179,3 +212,4 @@ fi
 
 say "Final STATE: $STATE"
 say "No credentials printed. Production commissioning remains gated on independent verification."
+say "Canonical acceptance: bash ops/mail/scripts/aift-mail-s05-acceptance.sh (AIFT_QA_REF=$CANDIDATE)"
