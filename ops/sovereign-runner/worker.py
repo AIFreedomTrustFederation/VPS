@@ -591,8 +591,8 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001
         print(json.dumps({"event": "worker_rejected", "error": f"internal error: {type(exc).__name__}"}))
         return 4
-    print(json.dumps({"event": "WORKER_DONE", "job_id": receipt.get("job_id"),
-                     "outcome": receipt.get("event"), "receipt": str(args.receipt)}))
+    print(json.dumps({"kind": "WORKER_DONE", "job_id": receipt.get("job_id"),
+                     "event": receipt.get("event"), "receipt": str(args.receipt)}))
     return 0 if receipt.get("event") == "SUCCEEDED" else 1
 
 
