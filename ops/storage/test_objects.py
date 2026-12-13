@@ -229,6 +229,37 @@ class StorageTest(unittest.TestCase):
         status, _, body = node.req("POST", "/v1/tenant-objects", "t-small", payload)
         self.assertEqual(status, 201, body)
 
+    def test_duplicate_reuses_read_context_and_authenticates_every_chunk(self):
+        root = Path(self.tmp.name) / "duplicate-context"
+        store = objects_lib.Store(root, "duplicate", [], 4 * objects_lib.CHUNK_SIZE,
+                                  {}, root / "node-key")
+        size = objects_lib.CHUNK_SIZE
+        payload = b"a" * size + b"b" * size + b"last"
+        oid = hashlib.sha256(payload).hexdigest()
+        original = store.put(oid, "alice", payload)
+        with mock.patch.object(store, "meta", wraps=store.meta) as metadata, \
+             mock.patch.object(objects_lib, "unwrap_key", wraps=objects_lib.unwrap_key) as unwrap, \
+             mock.patch.object(store, "_read_context", wraps=store._read_context) as context, \
+             mock.patch.object(store, "_read_chunk", wraps=store._read_chunk) as chunk:
+            self.assertEqual(store.put(oid, "alice", payload), original)
+            self.assertEqual(metadata.call_count, 1)
+            self.assertEqual(unwrap.call_count, 1)
+            self.assertEqual(context.call_count, 1)
+            self.assertEqual(chunk.call_count, 3)
+        self.assertEqual(store.read(oid, size - 2, size + 1)[0], b"aabb")
+        self.assertEqual(store.read(oid)[0], payload)
+        path = store.object_dir(oid) / "chunks" / "000002.bin"
+        ciphertext = path.read_bytes()
+        path.write_bytes(bytes([ciphertext[0] ^ 1]) + ciphertext[1:])
+        with self.assertRaisesRegex(ValueError, "stored object incomplete"):
+            store.put(oid, "alice", payload)
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, "stored object incomplete"):
+            store.put(oid, "alice", payload)
+        self.assertFalse(path.exists())
+        path.write_bytes(ciphertext)
+        self.assertEqual(store.put(oid, "alice", payload), original)
+
     def test_scoped_range_clips_advertised_end(self):
         payload = b"abcdefgh"
         status, _, raw = self.node_a.req("POST", "/v1/tenant-objects", self.alice, payload)

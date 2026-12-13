@@ -762,6 +762,35 @@ class VerifierSupervisorTests(unittest.TestCase):
             with self.assertRaisesRegex(self.supervisor.Rejected, "unsupported character"):
                 self.supervisor.unit_command(args, account, "fixture-unit")
 
+    def test_invalid_cache_does_not_enter_service_cleanup(self):
+        from types import SimpleNamespace
+        import stat
+        args = SimpleNamespace(**{name: Path("/opt/fixture") / name for name in
+                               ("python", "subject", "source_mirror", "forge_mirror",
+                                "bundle", "npm_cache", "browser_cache", "gitleaks")})
+        args.npm_cache = Path("/opt/fixture/cache'unsupported")
+        args.verifier_user = "fixture"
+        args.commissioned_boundary = True
+        account = SimpleNamespace(pw_uid=1001, pw_gid=1001)
+        private_dir = SimpleNamespace(st_mode=stat.S_IFDIR | 0o700, st_uid=1001)
+        with mock.patch.object(self.supervisor.os, "geteuid", return_value=0), \
+             mock.patch.object(self.supervisor.pwd, "getpwnam", return_value=account), \
+             mock.patch.object(self.supervisor, "root_managed"), \
+             mock.patch.object(Path, "lstat", return_value=private_dir), \
+             mock.patch.object(self.supervisor, "read_subject", return_value=self.subject), \
+             mock.patch.object(self.supervisor, "bounded_capture") as capture, \
+             mock.patch.object(self.supervisor, "stop") as stop:
+            with self.assertRaisesRegex(self.supervisor.Rejected, "unsupported character"):
+                self.supervisor.execute(args)
+            capture.assert_not_called()
+            stop.assert_not_called()
+            args.npm_cache = Path("/opt/fixture/valid-cache")
+            capture.side_effect = self.supervisor.Rejected("fixture after launch")
+            with self.assertRaisesRegex(self.supervisor.Rejected, "supervised execution interrupted"):
+                self.supervisor.execute(args)
+            capture.assert_called_once()
+            stop.assert_called_once()
+
     def test_uncommissioned_supervisor_rejects_before_execution(self):
         from types import SimpleNamespace
         with mock.patch.object(self.supervisor.os, "geteuid", return_value=0), \

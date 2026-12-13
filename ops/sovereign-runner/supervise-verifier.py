@@ -198,9 +198,10 @@ def execute(args):
             and not meta.st_mode & 0o077, "npm cache must be private to verifier account")
     subject = read_subject(args.subject)
     unit = "aift-cortex-verifier-" + uuid.uuid4().hex
+    command = unit_command(args, account, unit)
     started = int(time.time())
     try:
-        rc, raw = bounded_capture(unit_command(args, account, unit), DEADLINE + 45)
+        rc, raw = bounded_capture(command, DEADLINE + 45)
     except (OSError, subprocess.TimeoutExpired, KeyboardInterrupt, Rejected):
         stop(unit)
         raise Rejected("supervised execution interrupted or output rejected")

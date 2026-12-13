@@ -222,11 +222,13 @@ class Store:
                 if existing.get("size") != len(plaintext):
                     raise ValueError("stored object incomplete")
                 try:
-                    for offset in range(0, len(plaintext), CHUNK_SIZE):
-                        stop = min(offset + CHUNK_SIZE, len(plaintext))
-                        data, _ = self.read(object_id, offset, stop - 1)
-                        if data != plaintext[offset:stop]:
-                            raise ValueError("stored object incomplete")
+                    if plaintext:
+                        cipher, detail = self._read_context(existing)
+                        for index, offset in enumerate(range(0, len(plaintext), CHUNK_SIZE)):
+                            stop = min(offset + CHUNK_SIZE, len(plaintext))
+                            data = self._read_chunk(object_id, index, cipher, detail)
+                            if data != plaintext[offset:stop]:
+                                raise ValueError("stored object incomplete")
                 except Exception as exc:
                     raise ValueError("stored object incomplete; repair required") from exc
                 return existing
@@ -259,10 +261,8 @@ class Store:
             atomic_write(directory / "meta.json", json.dumps(meta, indent=2, sort_keys=True).encode())
             return meta
 
-    def read(self, object_id: str, start: int = 0, end: int | None = None) -> tuple[bytes, dict]:
-        meta = self.meta(object_id)
-        if meta is None:
-            raise KeyError(object_id)
+    def _read_context(self, meta: dict) -> tuple[AESGCM, dict]:
+        """Prepare one decryption context and chunk index per object read."""
         key = None
         wraps = meta.get("key_wraps", {})
         if self.node_id in wraps:
@@ -279,27 +279,41 @@ class Store:
                     continue
         if key is None:
             raise ValueError("object key unavailable to this node")
-        detail = {c["index"]: c for c in meta["chunks_detail"]}
+        return AESGCM(key), {c["index"]: c for c in meta["chunks_detail"]}
+
+    def _read_chunk(self, object_id: str, index: int, cipher: AESGCM, detail: dict) -> bytes:
+        record = detail.get(index)
+        if record is None:
+            raise ValueError("missing chunk")
+        chunk_path = self.object_dir(object_id) / "chunks" / f"{index:06d}.bin"
+        if chunk_path.is_file():
+            ct = chunk_path.read_bytes()
+        elif self.kubo is not None and record.get("cid"):
+            ct = self.kubo.cat(record["cid"])
+            if sha256_bytes(ct) != record["ciphertext_sha256"]:
+                raise ValueError("chunk integrity failure")
+            plain = cipher.decrypt(bytes.fromhex(record["nonce"]), ct,
+                                   f"{object_id}:{index}".encode())
+            atomic_write(chunk_path, ct)
+            return plain
+        else:
+            raise ValueError("missing chunk")
+        if sha256_bytes(ct) != record["ciphertext_sha256"]:
+            raise ValueError("chunk integrity failure")
+        return cipher.decrypt(bytes.fromhex(record["nonce"]), ct,
+                              f"{object_id}:{index}".encode())
+
+    def read(self, object_id: str, start: int = 0, end: int | None = None) -> tuple[bytes, dict]:
+        meta = self.meta(object_id)
+        if meta is None:
+            raise KeyError(object_id)
+        cipher, detail = self._read_context(meta)
         end = meta["size"] - 1 if end is None else min(end, meta["size"] - 1)
         if start > end:
             return b"", meta
         out = bytearray()
         for index in range(start // CHUNK_SIZE, end // CHUNK_SIZE + 1):
-            record = detail.get(index)
-            if record is None:
-                raise ValueError("missing chunk")
-            chunk_path = self.object_dir(object_id) / "chunks" / f"{index:06d}.bin"
-            if chunk_path.is_file():
-                ct = chunk_path.read_bytes()
-            elif self.kubo is not None and record.get("cid"):
-                ct = self.kubo.cat(record["cid"])
-                atomic_write(chunk_path, ct)
-            else:
-                raise ValueError("missing chunk")
-            if sha256_bytes(ct) != record["ciphertext_sha256"]:
-                raise ValueError("chunk integrity failure")
-            plain = AESGCM(key).decrypt(bytes.fromhex(record["nonce"]), ct,
-                                       f"{object_id}:{index}".encode())
+            plain = self._read_chunk(object_id, index, cipher, detail)
             lo = max(0, start - index * CHUNK_SIZE)
             hi = min(len(plain), end - index * CHUNK_SIZE + 1)
             out.extend(plain[lo:hi])
