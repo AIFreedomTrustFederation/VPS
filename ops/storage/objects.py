@@ -217,6 +217,18 @@ class Store:
             if existing is not None:
                 if existing.get("tenant") != tenant or existing.get("sha256") != sha256_bytes(plaintext):
                     raise ValueError("object identity conflict")
+                # A replica may have metadata but missing or corrupt chunks.
+                # Authenticate the complete stored bytes before quota-free success.
+                if existing.get("size") != len(plaintext):
+                    raise ValueError("stored object incomplete")
+                try:
+                    for offset in range(0, len(plaintext), CHUNK_SIZE):
+                        stop = min(offset + CHUNK_SIZE, len(plaintext))
+                        data, _ = self.read(object_id, offset, stop - 1)
+                        if data != plaintext[offset:stop]:
+                            raise ValueError("stored object incomplete")
+                except Exception as exc:
+                    raise ValueError("stored object incomplete; repair required") from exc
                 return existing
             key = self.tenant_key(tenant)
             chunks = [plaintext[i:i + CHUNK_SIZE] for i in range(0, len(plaintext), CHUNK_SIZE)]
