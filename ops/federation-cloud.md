@@ -442,3 +442,26 @@ identify the exact dirty file or mismatch. A local minimal reproduction
 demonstrated that Python -B is not inherited by child interpreters; the job
 now exports PYTHONDONTWRITEBYTECODE=1 and reports the reason for SHA or
 dirty-tree rejection without weakening either gate. New-head QA is required.
+
+### 8.7 Serialized local promotion and origin identity (candidate)
+
+Both promotion and rollback CLI operations now take the same exclusive
+per-application lock in an operator-managed runtime directory. Existing
+malformed, unsafe or unreadable active state is rejected instead of
+interpreted as an empty deployment. State records the Linux boot ID,
+process start ticks and UID of each new origin. Prior origin draining
+requires a Linux pidfd, matching recorded identity and exact origin argv;
+an unknown or legacy identity is left untouched for operator reconciliation.
+The origin receives a fresh environment, and the health probe also checks
+that the candidate process is still running. Three additional regressions
+exercise lock contention, stale/unrelated process identity and corrupt
+active state. The CLI lock does not prevent independent callers that bypass
+the CLI, and the state and runtime ancestry must remain operator controlled.
+
+This does not establish a production process supervisor, durable origin
+recovery after a host reboot, actual gateway routing or independently
+authenticated health responses. A failed state write after process launch
+requires reconciliation; do not assume the active origin was unchanged
+after an uncertain transition. No production origin or signing authority
+is commissioned by this candidate. Exact-head hosted results and
+independent review are required before integration.
