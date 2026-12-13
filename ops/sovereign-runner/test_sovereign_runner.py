@@ -457,6 +457,72 @@ class ProvenanceTests(unittest.TestCase):
         api.request.assert_not_called()
 
 
+class VerifierExecutionTests(unittest.TestCase):
+    """Exercise real Git, artifact bytes and subprocesses; no live signer."""
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("cortex_verifier", HERE / "verify-cortex.py")
+        self.verifier = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.verifier)
+        self.tmp = Path(tempfile.mkdtemp(prefix="cortex-verifier-test-"))
+        self.env = self.verifier.environment(self.tmp)
+        self.bundle = self.tmp / "bundle"
+        (self.bundle / "dist").mkdir(parents=True)
+        self.sha = "a" * 40
+        (self.bundle / "commit.txt").write_text(self.sha + "\n")
+        (self.bundle / "dist" / "release-marker.json").write_text(
+            json.dumps({"commit": self.sha, "repository": self.verifier.REPO}))
+        (self.bundle / "dist" / "index.html").write_text("<p>synthetic fixture</p>")
+        self.subject = {"repository": self.verifier.REPO, "ref": "refs/heads/main",
+                        "sha": self.sha, "bundle_id": self.sha + "-1-1",
+                        "bundle_sha256": self.verifier.bundle_digest(self.bundle, self.env)}
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_real_bundle_digest_and_marker_validation(self):
+        self.verifier.check_bundle(self.bundle, self.subject, self.env)
+        (self.bundle / "dist" / "index.html").write_text("modified")
+        with self.assertRaisesRegex(self.verifier.Rejected, "digest mismatch"):
+            self.verifier.check_bundle(self.bundle, self.subject, self.env)
+
+    def test_wrong_marker_and_subject_are_rejected(self):
+        candidate = dict(self.subject, ref="refs/heads/feature")
+        with self.assertRaises(self.verifier.Rejected):
+            self.verifier.subject_ok(candidate)
+        (self.bundle / "commit.txt").write_text("b" * 40 + "\n")
+        with self.assertRaisesRegex(self.verifier.Rejected, "commit marker"):
+            self.verifier.check_bundle(self.bundle, self.subject, self.env)
+
+    def test_real_git_mirror_checkout_exact_commit(self):
+        source = self.tmp / "original"
+        source.mkdir()
+        for cmd in (["init", "-q", "-b", "main"],
+                    ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
+                     "commit", "--allow-empty", "-qm", "fixture"]):
+            subprocess.run(["git", *cmd], cwd=source, check=True, env=self.env)
+        sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source,
+                                      env=self.env, text=True).strip()
+        checkout = self.verifier.clean_source(source, self.tmp / "mirror.git", sha,
+                                               self.tmp, self.env, "fixture")
+        self.assertEqual(subprocess.check_output(["git", "rev-parse", "HEAD"],
+                         cwd=checkout, env=self.env, text=True).strip(), sha)
+
+    def test_failed_command_and_timeout_are_not_pass(self):
+        with self.assertRaisesRegex(self.verifier.Rejected, "failed"):
+            self.verifier.run(["/bin/false"], self.tmp, self.env, "fixture")
+        with self.assertRaisesRegex(self.verifier.Rejected, "timed out"):
+            self.verifier.run(["/bin/sleep", "2"], self.tmp, self.env, "fixture", timeout=0.1)
+
+    def test_verifier_environment_does_not_inherit_credentials(self):
+        with mock.patch.dict(os.environ, {"SYNTHETIC_PRIVATE_KEY": "fixture"}):
+            env = self.verifier.environment(self.tmp)
+        self.assertNotIn("SYNTHETIC_PRIVATE_KEY", env)
+        self.assertNotIn("GH_TOKEN", env)
+        self.assertEqual(self.verifier.run(
+            ["/bin/sh", "-c", 'test -z "$SYNTHETIC_PRIVATE_KEY" && printf clean'],
+            self.tmp, env, "fixture", capture=True), b"clean")
+
+
 class WorkerTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="aift-worker-test-"))
