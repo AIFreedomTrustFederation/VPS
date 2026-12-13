@@ -436,6 +436,35 @@ def _publish_environment(extra: dict[str, str] | None) -> dict[str, str]:
     return env
 
 
+def stage_verified_bundle(staging: Path, target: Path, commit: str, state: Path) -> dict:
+    """Fixed adapter to existing Cortex staging; no shell or route activation.
+
+    The target and its ancestry must be trusted, separate from active origins.
+    The report hash is derived from the already digest-bound private copy.
+    """
+    if not target.is_absolute() or target.resolve() == state.resolve():
+        _fail("separate absolute staging store required")
+    if target.resolve().is_relative_to(state.resolve()) or state.resolve().is_relative_to(target.resolve()):
+        _fail("staging store and broker state must not overlap")
+    script = Path(__file__).resolve().parent.parent / "cortex" / "stage.py"
+    report = staging / "preflight.json"
+    if not report.is_file() or report.is_symlink() or report.stat().st_size > 8 * 1024 * 1024:
+        _fail("missing or unsafe preflight report")
+    report_hash = _sha256_file(report)
+    with _release_lock(target):
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", str(script), str(staging), str(target), commit, report_hash],
+            env={"PATH": os.defpath, "LANG": "C.UTF-8"},
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, check=False, timeout=120,
+        )
+        expected = target / (commit + "-" + report_hash)
+        if result.returncode != 0 or result.stdout.strip() != str(expected) or not expected.is_dir() or expected.is_symlink():
+            _fail("Cortex staging rejected; reconcile before retry")
+    return {"staged_path": str(expected), "preflight_sha256": report_hash,
+            "outcome": "STAGED_NOT_PUBLISHED", "release_authorized": False}
+
+
 def handle_request(
     request: dict[str, Any],
     store: Path,
@@ -451,6 +480,7 @@ def handle_request(
     provenance=None,
     producer_keys=None,
     verifier_keys=None,
+    stage_store: Path | None = None,
 ) -> dict[str, Any]:
     """Validate and publish one trusted main release.  Returns the receipt."""
     if not isinstance(request, dict):
@@ -486,6 +516,16 @@ def handle_request(
             _fail("live release requires independently signed bundle provenance")
         provenance_summary = verify_provenance(request, provenance, producer_keys, verifier_keys)
         check_main = lambda: verify_app_main(app_api, commit)
+    # Live shell publication remains disabled until protected promotion,
+    # rollback and independent signing are commissioned. Fixtures retain the
+    # existing command seam to exercise broker rejection and receipt behavior.
+    if not fixture_mode and stage_store is None:
+        _fail("live publication disabled; fixed private staging only")
+    if stage_store is not None:
+        if publish_command or publish_env:
+            _fail("staging cannot accept a publish command or publish credentials")
+        if stage_store.resolve().is_relative_to(store.resolve()) or store.resolve().is_relative_to(stage_store.resolve()):
+            _fail("staging and incoming bundle stores must not overlap")
     main_tip = check_main()
     bundle, actual = verify_bundle(store, bundle_id, expected, digest_script)
 
@@ -494,7 +534,7 @@ def handle_request(
     try:
         with _release_lock(state), tempfile.TemporaryDirectory(prefix="aift-broker-") as tmp:
             staging = Path(tmp) / "bundle"
-            shutil.copytree(bundle, staging, symlinks=False)
+            shutil.copytree(bundle, staging, symlinks=True)
             staged_digest = _digest(digest_script, staging)
             if staged_digest != expected:
                 _fail(f"staged bundle digest {staged_digest} != expected {expected}")
@@ -508,6 +548,16 @@ def handle_request(
             clean_env = _publish_environment(publish_env)
             clean_env["HOME"] = tmp
             _reserve_release(state, commit, request)
+            if stage_store is not None:
+                staged = stage_verified_bundle(staging, stage_store, commit, state)
+                receipt = {"schema": "aift.cortex.broker-stage-receipt.v1",
+                           "repository": repository, "commit": commit,
+                           "bundle_id": bundle_id, "bundle_sha256": expected,
+                           "fixture_only": fixture_mode, "provenance": provenance_summary,
+                           "verification_receipt_sha256": request["verification_receipt_sha256"],
+                           **staged}
+                print(json.dumps(receipt, sort_keys=True), flush=True)
+                return receipt
             result = subprocess.run(
                 publish_command,
                 shell=True,
@@ -573,6 +623,7 @@ def handle_webhook(
     provenance=None,
     producer_keys=None,
     verifier_keys=None,
+    stage_store: Path | None = None,
 ) -> dict[str, Any]:
     if signature is None:
         _fail("webhook signature is required")
@@ -597,6 +648,7 @@ def handle_webhook(
         provenance=provenance,
         producer_keys=producer_keys,
         verifier_keys=verifier_keys,
+        stage_store=stage_store,
     )
 
 
@@ -605,7 +657,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--request", type=Path, help="JSON release request file")
     parser.add_argument("--store", type=Path, required=True, help="immutable bundle store root")
     parser.add_argument("--digest-script", type=Path, required=True, help="pinned bundle digest script")
-    parser.add_argument("--publish-command", required=True, help="trusted publish command run from staging")
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--publish-command", help="fixture-only command; live shell publication disabled")
+    action.add_argument("--stage-store", type=Path, help="private Cortex staging store; no route activation")
     parser.add_argument("--publish-env", type=Path, help="JSON object of publish environment values")
     parser.add_argument("--fixture-mode", action="store_true",
                         help="local test repository only; never use for a real release")
@@ -640,7 +694,11 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if not args.enable_publish:
-            _fail("publish is disabled; explicit operator activation required")
+            _fail("broker execution is disabled; explicit operator activation required")
+        if args.stage_store is not None and args.publish_env:
+            _fail("staging cannot use publish credentials")
+        if not args.fixture_mode and args.publish_command is not None:
+            _fail("live publication disabled; fixed private staging only")
         authorization_key = _read_private_key(args.authorization_key_file)
         provenance = producer_keys = verifier_keys = None
         if args.fixture_mode:
@@ -676,6 +734,7 @@ def main(argv: list[str] | None = None) -> int:
                 provenance=provenance,
                 producer_keys=producer_keys,
                 verifier_keys=verifier_keys,
+                stage_store=args.stage_store,
             )
         else:
             if args.request is None:
@@ -696,6 +755,7 @@ def main(argv: list[str] | None = None) -> int:
                 provenance=provenance,
                 producer_keys=producer_keys,
                 verifier_keys=verifier_keys,
+                stage_store=args.stage_store,
             )
     except BrokerError as exc:
         print(json.dumps({"event": "broker_rejected", "error": str(exc)}))
