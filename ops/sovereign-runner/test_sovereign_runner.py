@@ -9,6 +9,7 @@ acceptance.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import hmac
 import json
 import os
@@ -17,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -283,6 +285,62 @@ class WorkerTests(unittest.TestCase):
         result = self._run(job)
         self.assertEqual(result.returncode, 4)
         self.assertFalse(self.receipt.exists())
+
+
+    def test_workspace_escape_and_absolute_cwd_are_rejected(self) -> None:
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        marker = outside / "marker"
+        for n, cwd in enumerate(("../outside", str(outside))):
+            result = self._run({"job_id": f"escape-{n}", "command": "touch marker", "cwd": cwd})
+            self.assertEqual(result.returncode, 4, result.stdout)
+            self.assertFalse(marker.exists())
+            self.assertFalse(self.receipt.exists())
+
+    def test_artifact_parent_and_symlink_component_are_rejected(self) -> None:
+        secret = self.tmp / "outside.txt"
+        secret.write_text("synthetic private fixture")
+        for n, rel in enumerate(("../../outside.txt", str(secret), "link/outside.txt")):
+            result = self._run({"job_id": f"artifact-escape-{n}",
+                                "command": f"ln -s '{self.tmp}' link",
+                                "artifact_paths": [rel]})
+            self.assertEqual(result.returncode, 4, result.stdout)
+            self.assertFalse(self.receipt.exists())
+            self.assertEqual(secret.read_text(), "synthetic private fixture")
+
+    def test_environment_not_inherited_or_overridable(self) -> None:
+        with mock.patch.dict(os.environ, {"AIFT_PRIVATE_FIXTURE": "synthetic"}):
+            result = self._run({"job_id": "env-clean", "command": "test -z \"$AIFT_PRIVATE_FIXTURE\""})
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.receipt.unlink()
+        result = self._run({"job_id": "env-override", "command": "true",
+                            "env": {"PATH": "/untrusted"}})
+        self.assertEqual(result.returncode, 4, result.stdout)
+        self.assertFalse(self.receipt.exists())
+
+    def test_systemd_path_constructs_nonroot_unit_without_nameerror(self) -> None:
+        # Unit-level command wiring only, not real host isolation acceptance.
+        spec = importlib.util.spec_from_file_location("sovereign_worker", WORKER)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        workspace = self.tmp / "unit"
+        workspace.mkdir()
+        log = workspace / "log"
+        log.touch()
+        with mock.patch.object(module, "_systemd_available", return_value=True), \
+             mock.patch.object(module, "_unshare_available", return_value=True), \
+             mock.patch.object(module.os, "geteuid", return_value=1001), \
+             mock.patch.object(module.os, "getegid", return_value=1001), \
+             mock.patch.object(module.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run_mock:
+            code, info = module._run_job("unit-test", "true", workspace, None, None,
+                                         10, "on", "100%", "1G", 32, log)
+        self.assertEqual(code, 0)
+        self.assertEqual(info["executor"], "systemd-run")
+        command = run_mock.call_args.args[0]
+        self.assertIn("aift-worker-unit-test", command)
+        self.assertIn("User=1001", command)
+        self.assertIn("NoNewPrivileges=yes", command)
+        self.assertIn("-i", command)
 
 
 if __name__ == "__main__":
