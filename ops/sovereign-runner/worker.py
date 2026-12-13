@@ -133,6 +133,28 @@ def _stop_systemd_unit(unit: str, env: dict[str, str]) -> None:
         raise CleanupUnconfirmed("systemd stop was not confirmed; reconcile retained workspace") from exc
 
 
+def _terminal_systemd_result(unit: str, env: dict[str, str]) -> str | None:
+    """Read a retained failed unit before stopping/collecting it."""
+    try:
+        result = subprocess.run(
+            ["systemctl", "show", unit + ".service",
+             "--property=LoadState,ActiveState,SubState,Result,MainPID,ControlPID"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, timeout=10, check=False,
+        )
+        if result.returncode != 0:
+            return None
+        fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+        if (fields.get("LoadState") != "loaded" or fields.get("ActiveState") not in {"failed", "inactive"}
+                or fields.get("MainPID") != "0" or fields.get("ControlPID") != "0"):
+            return None
+        outcome = fields.get("Result")
+        return outcome if outcome in {"timeout", "exit-code", "signal", "core-dump", "oom-kill",
+                                       "resources", "watchdog", "start-limit-hit", "protocol"} else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
 def _fail(message: str) -> NoReturn:
     raise WorkerError(message)
 
@@ -246,7 +268,7 @@ def _systemd_command(
 ) -> list[str]:
     unit = f"aift-worker-{job_id}"
     return [
-        "systemd-run", "--quiet", "--pipe", "--wait", "--collect", "--expand-environment=no", "--unit", unit,
+        "systemd-run", "--quiet", "--pipe", "--wait", "--expand-environment=no", "--unit", unit,
         "--property", f"RuntimeMaxSec={math.ceil(timeout)}s",
         "--property", "TimeoutStopSec=5s",
         "--property", "KillMode=control-group",
@@ -339,7 +361,17 @@ def _run_job(
         # The job ID is reserved by its exclusive log before launch. A nonzero
         # wait-client result alone cannot prove this service has stopped.
         if result.returncode != 0:
-            _stop_systemd_unit(f"aift-worker-{job_id}", run_env)
+            unit = f"aift-worker-{job_id}"
+            # Failed units are retained by default (no --collect) so Result
+            # remains observable. Stop even if observation is interrupted.
+            try:
+                outcome = _terminal_systemd_result(unit, run_env)
+            finally:
+                _stop_systemd_unit(unit, run_env)
+            if outcome is None:
+                raise CleanupUnconfirmed("terminal systemd result unconfirmed; reconcile retained workspace")
+            if outcome == "timeout":
+                raise subprocess.TimeoutExpired(cmd, timeout)
         return result.returncode, {"executor": "systemd-run"}
 
     # Explicit fixture mode only; not a security boundary.
