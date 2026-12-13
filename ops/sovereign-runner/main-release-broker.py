@@ -48,6 +48,8 @@ from typing import Any, NoReturn
 
 SCHEMA = "aift.main-release-receipt.v1"
 REPOSITORY = "AIFreedomTrustFederation/c-848263"
+AIFT_OS_PIN = "4091519872a7f7a63def8ebe98d1ff50b5f1b48e"
+FEDERATION_APP_ID = 5861093
 AUTH_DOMAIN = b"aift.cortex.release-authorization.v1\x00"
 AUTH_FIELDS = frozenset({"repository", "ref", "sha", "bundle_id", "bundle_sha256",
                          "expires_at", "verification_receipt_sha256"})
@@ -183,12 +185,75 @@ def _require_regular_dir(path: Path, label: str) -> None:
         _fail(f"{label} must be a real directory: {path}")
 
 
+def _app_api(root: Path, key_file: Path):
+    """Reuse the existing reviewed AIFT-OS App client from an operator-managed checkout.
+
+    The installation must be outside build-controlled storage. A clean Git
+    checkpoint is a deployment precondition, not proof of host isolation.
+    No App private key or installation token is passed to a child build.
+    """
+    if not root.is_absolute() or root.is_symlink() or not root.is_dir():
+        _fail("AIFT-OS must be an absolute trusted checkout path")
+    root = root.resolve()
+    if root.stat().st_mode & 0o022 or root.stat().st_uid not in {0, os.geteuid()}:
+        _fail("AIFT-OS checkout must not be writable by other users")
+    if key_file.is_symlink() or not key_file.is_file():
+        _fail("App key must be a private regular file")
+    meta = key_file.stat()
+    if meta.st_uid != os.geteuid() or meta.st_mode & 0o077:
+        _fail("App key must be owner-private")
+    env = {"PATH": os.defpath, "LANG": "C.UTF-8",
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+    def git(*args):
+        return subprocess.run(["git", "-C", str(root), *args], env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              text=True, check=True, timeout=30).stdout.strip()
+    try:
+        if git("rev-parse", "HEAD") != AIFT_OS_PIN or git("status", "--porcelain", "--untracked-files=all"):
+            _fail("AIFT-OS authentication checkout must be clean and at the reviewed pin")
+        sys.path.insert(0, str(root))
+        try:
+            from federation_automation import core
+            if Path(core.__file__).resolve() != root / "federation_automation" / "core.py":
+                _fail("unexpected AIFT-OS authentication module")
+            if core.APP_ID != FEDERATION_APP_ID or core.OWNER != REPOSITORY.split("/")[0]:
+                _fail("unexpected Federation App identity")
+            # Existing App.token identifies the App and unique installation,
+            # validates the requested repository and rejects excess permissions.
+            return core.App(str(key_file)).token(REPOSITORY, core.READ)
+        finally:
+            sys.path.remove(str(root))
+    except BrokerError:
+        raise
+    except Exception:
+        _fail("Federation App authentication or trusted checkout verification failed")
+
+
+def verify_app_main(api, commit: str) -> str:
+    """Read the exact canonical ref through the scoped Federation App API."""
+    if not COMMIT_RE.fullmatch(commit):
+        _fail("commit must be a 40-character lowercase Git SHA-1")
+    try:
+        result = api.request("GET", f"/repos/{REPOSITORY}/git/ref/heads/main")
+    except Exception:
+        _fail("authenticated canonical main lookup unavailable")
+    if not isinstance(result, dict) or result.get("ref") != "refs/heads/main":
+        _fail("canonical main response has the wrong ref")
+    obj = result.get("object")
+    if not isinstance(obj, dict) or obj.get("type") != "commit" or obj.get("sha") != commit:
+        _fail("commit is not the current main tip")
+    return commit
+
+
 def verify_main(repo_url: str, commit: str) -> str:
-    """Return the current main tip, rejecting a commit that is not it."""
+    """Fixture-only main lookup from a local test Git repository."""
+    local = Path(repo_url)
+    if not local.is_absolute() or not local.is_dir() or local.is_symlink():
+        _fail("fixture remote must be a local absolute directory")
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         _fail("commit must be a 40-character lowercase Git SHA-1")
     result = subprocess.run(
-        ["git", "ls-remote", repo_url, "refs/heads/main"],
+        ["git", "ls-remote", "--", repo_url, "refs/heads/main"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -251,6 +316,8 @@ def handle_request(
     *,
     authorization_key: bytes,
     state: Path,
+    app_api=None,
+    fixture_mode: bool = False,
 ) -> dict[str, Any]:
     """Validate and publish one trusted main release.  Returns the receipt."""
     if not isinstance(request, dict):
@@ -274,8 +341,15 @@ def handle_request(
 
     if not BUNDLE_ID_RE.fullmatch(bundle_id) or not bundle_id.startswith(commit + "-"):
         _fail("bundle id must bind the exact commit")
-    repo = repo_url or f"https://github.com/{REPOSITORY}"
-    main_tip = verify_main(repo, commit)
+    if fixture_mode:
+        if not repo_url or app_api is not None or publish_env:
+            _fail("fixture mode requires a local test repository and no publish credentials")
+        check_main = lambda: verify_main(repo_url, commit)
+    else:
+        if app_api is None or repo_url is not None:
+            _fail("live release requires the scoped Federation App; remote overrides are forbidden")
+        check_main = lambda: verify_app_main(app_api, commit)
+    main_tip = check_main()
     bundle, actual = verify_bundle(store, bundle_id, expected, digest_script)
 
     # Stage a fresh private copy.  The immutable store entry is never replaced
@@ -291,7 +365,7 @@ def handle_request(
             if not marker.is_file() or marker.is_symlink() or marker.read_bytes() != (commit + "\n").encode():
                 _fail("bundle commit marker mismatch")
             verify_authorization(request, authorization_key)
-            verify_main(repo, commit)
+            check_main()
             clean_env = _publish_environment(publish_env)
             clean_env["HOME"] = tmp
             _reserve_release(state, commit, request)
@@ -317,6 +391,8 @@ def handle_request(
                 "bundle_sha256": expected,
                 "verified_at": _now(),
                 "verification_receipt_sha256": request["verification_receipt_sha256"],
+                "main_verification": "local-fixture" if fixture_mode else "federation-app",
+                "fixture_only": fixture_mode,
                 "publish_command": publish_command.split()[0] if publish_command.split() else "",
                 "note": (
                     "Main tip, immutable bundle digest and fresh staging verified; "
@@ -352,6 +428,8 @@ def handle_webhook(
     *,
     authorization_key: bytes,
     state: Path,
+    app_api=None,
+    fixture_mode: bool = False,
 ) -> dict[str, Any]:
     if signature is None:
         _fail("webhook signature is required")
@@ -371,6 +449,8 @@ def handle_webhook(
         repo_url=repo_url,
         authorization_key=authorization_key,
         state=state,
+        app_api=app_api,
+        fixture_mode=fixture_mode,
     )
 
 
@@ -381,7 +461,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--digest-script", type=Path, required=True, help="pinned bundle digest script")
     parser.add_argument("--publish-command", required=True, help="trusted publish command run from staging")
     parser.add_argument("--publish-env", type=Path, help="JSON object of publish environment values")
-    parser.add_argument("--repo-url", help="override main remote (default https://github.com/<repository>)")
+    parser.add_argument("--fixture-mode", action="store_true",
+                        help="local test repository only; never use for a real release")
+    parser.add_argument("--repo-url", help="local Git directory, fixture mode only")
+    parser.add_argument("--aift-os-root", type=Path, help="operator-managed AIFT-OS checkout at reviewed pin")
+    parser.add_argument("--app-key-file", type=Path, help="owner-private existing Federation App PEM")
     parser.add_argument("--out", type=Path, help="write the receipt JSON here as well")
     parser.add_argument("--authorization-key-file", type=Path, required=True,
                         help="owner-private key from the separately trusted verifier")
@@ -409,6 +493,14 @@ def main(argv: list[str] | None = None) -> int:
         if not args.enable_publish:
             _fail("publish is disabled; explicit operator activation required")
         authorization_key = _read_private_key(args.authorization_key_file)
+        if args.fixture_mode:
+            if args.app_key_file or args.aift_os_root or not args.repo_url or args.publish_env:
+                _fail("fixture mode cannot use App or publish credentials")
+            app_api = None
+        else:
+            if args.repo_url or not args.app_key_file or not args.aift_os_root:
+                _fail("live release requires Federation App authentication without remote overrides")
+            app_api = _app_api(args.aift_os_root, args.app_key_file)
         if args.webhook_secret_file is not None:
             if not args.signature or args.payload is None:
                 _fail("webhook mode requires --signature and --payload")
@@ -423,6 +515,8 @@ def main(argv: list[str] | None = None) -> int:
                 repo_url=args.repo_url,
                 authorization_key=authorization_key,
                 state=args.state,
+                app_api=app_api,
+                fixture_mode=args.fixture_mode,
             )
         else:
             if args.request is None:
@@ -438,6 +532,8 @@ def main(argv: list[str] | None = None) -> int:
                 repo_url=args.repo_url,
                 authorization_key=authorization_key,
                 state=args.state,
+                app_api=app_api,
+                fixture_mode=args.fixture_mode,
             )
     except BrokerError as exc:
         print(json.dumps({"event": "broker_rejected", "error": str(exc)}))
