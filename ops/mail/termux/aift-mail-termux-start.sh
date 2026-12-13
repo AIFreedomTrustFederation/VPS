@@ -29,6 +29,18 @@ fi
 
 secret() { tr -d '\r\n' <"$(secret_path "$1")"; }
 
+# Strict port validation: integer 1-65535, no conflicts with other AIFT ports.
+validate_imap_port() {
+  local p="$AIFT_IMAP_PORT"
+  [[ "$p" =~ ^[0-9]+$ ]] || die "AIFT_IMAP_PORT must be a decimal integer, got '$p'"
+  (( p >= 1 && p <= 65535 )) || die "AIFT_IMAP_PORT $p out of range 1-65535"
+  local other
+  for other in "$AIFT_RELAY_PORT" "$AIFT_MOX_HTTP_PORT" "$AIFT_MOX_METRICS_PORT" "$AIFT_MOX_SMTP_PORT" "$AIFT_INCOMING_SINK_PORT"; do
+    [[ "$p" != "$other" ]] || die "AIFT_IMAP_PORT $p conflicts with another AIFT port"
+  done
+}
+validate_imap_port
+
 # Loopback logs in as no-reply@localhost (see domains.loopback.conf.template);
 # live mode logs in as the real sender address.
 if [ "$mode" = loopback ]; then
@@ -41,6 +53,7 @@ else
 fi
 
 # Fill {{PLACEHOLDERS}} in a template. Values never contain '|' or newlines.
+# Rejects any remaining {{...}} after substitution.
 render() {
   local src="$1" dst="$2" uid ca
   uid="$(id -u)"
@@ -52,11 +65,15 @@ render() {
       -e "s|{{METRICS_PORT}}|$AIFT_MOX_METRICS_PORT|g" \
       -e "s|{{RELAY_PORT}}|$AIFT_RELAY_PORT|g" \
       -e "s|{{SINK_PORT}}|$AIFT_INCOMING_SINK_PORT|g" \
+      -e "s|{{IMAP_PORT}}|$AIFT_IMAP_PORT|g" \
       -e "s|{{CA_FILE}}|$ca|g" \
       -e "s|{{WEBHOOK_TOKEN}}|$(secret mox-webhook-token)|g" \
       -e "s|{{INCOMING_TOKEN}}|$(secret mox-incoming-token)|g" \
       "$src" >"$dst" )
   chmod 600 "$dst"
+  if grep -q '{{' "$dst"; then
+    die "unresolved placeholder remaining in $dst"
+  fi
 }
 
 if [ "$mode" = loopback ]; then
@@ -137,12 +154,18 @@ fi
 wait_for_http "http://127.0.0.1:$AIFT_MOX_METRICS_PORT/metrics" 40 \
   || die "Mox did not come up; see $AIFT_MAIL_LOG_DIR/mox.log"
 
-# Set the two account passwords from the secret files (read from stdin, never argv).
+# Set account passwords from the secret files (read from stdin, never argv).
+# Existing accounts only; FIAM account is provisioned by the commissioning script.
 "$AIFT_MOX_BIN" -config "$mox_cfg" setaccountpassword no-reply <"$(secret_path mox-webapi-password)" >/dev/null 2>&1 \
   || die "could not set the no-reply account password"
 if [ "$mode" = loopback ]; then
   "$AIFT_MOX_BIN" -config "$mox_cfg" setaccountpassword mox <"$(secret_path mox-mailbox-password)" >/dev/null 2>&1 \
     || die "could not set the mailbox password"
+fi
+# Best-effort for the dedicated FIAM account if it exists in config.
+if grep -q '^[[:space:]]*fiam-acceptance:' "$cfgdir/domains.conf" 2>/dev/null; then
+  "$AIFT_MOX_BIN" -config "$mox_cfg" setaccountpassword fiam-acceptance <"$(secret_path fiam-imap-password)" >/dev/null 2>&1 \
+    || warn "could not set fiam-acceptance password (account may need restart to appear)"
 fi
 
 # --- relay ---------------------------------------------------------------------
@@ -183,6 +206,7 @@ cat <<EOT
 Mail layer is UP in $mode mode (127.0.0.1 only):
   relay   http://127.0.0.1:$AIFT_RELAY_PORT/v1/send   (signed requests from the gateway/test)
   Mox     webapi/webmail http://127.0.0.1:$AIFT_MOX_HTTP_PORT   SMTP 127.0.0.1:$AIFT_MOX_SMTP_PORT
+  IMAPS   private 127.0.0.1:$AIFT_IMAP_PORT (FIAM acceptance)
 Check:   bash ops/mail/termux/aift-mail-termux-status.sh
 Prove:   bash ops/mail/termux/aift-mail-termux-loopback-test.sh
 Stop:    bash ops/mail/termux/aift-mail-termux-stop.sh
