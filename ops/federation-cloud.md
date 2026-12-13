@@ -339,3 +339,32 @@ browser runtime and protected release integration remain outstanding.
 Canonical QA exercises real local Git, digest and process primitives
 with synthetic fixtures; it does not execute the complete live Cortex
 verifier on a physical host.
+
+### 8.4 Supervised verifier observation (not signing authority)
+
+`ops/sovereign-runner/supervise-verifier.py` adds a root-operator-only
+systemd launch path for the existing unsigned verifier, with a distinct
+dedicated non-root account, private network and tmp, read-only host filesystem,
+no inherited credentials, explicit npm-cache write scope, cgroup kill policy,
+resource limits, bounded captured output and a hard deadline. Paths to trusted
+runner/tools, read-only inputs and the cache parent must be root-owned with no
+group/other write permission or symlink ancestors. Use the actual resolved
+Python executable, not a symlink, with Playwright preinstalled in its trusted
+environment. The npm cache is private to the dedicated verifier user. Do not
+reuse a credential-bearing account or mount secrets on the verifier host.
+
+The supervisor validates the report's exact subject, policy, check set and
+execution time, and emits `OBSERVED_UNSIGNED_REPORT` with
+`signature_issued: false` and `release_authorized: false`. It does not
+read or use a signing key. The `--commissioned-boundary` flag is an
+operator acknowledgment, not a proof of commissioning.
+
+**Signing remains deliberately blocked.** Repository-controlled code executes
+under the same UID as the verifier runner and may be able to tamper with
+that runner or forge its output; systemd process isolation from the host does
+not establish a trust boundary between the runner and its child workload.
+A trusted separate-identity check orchestrator or equivalent independently
+verified isolation is required before automated countersigning. Do not sign
+an observed report merely because the service exited zero. The local tests
+exercise real bounded subprocess capture and report rejection plus mocked
+systemd command wiring; they do not establish live cgroup or host acceptance.
