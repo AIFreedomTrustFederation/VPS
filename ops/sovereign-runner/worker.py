@@ -392,6 +392,7 @@ def _copy_artifacts(
     workspace: Path,
     artifact_out: Path,
     requested: list[str] | None,
+    receipt_out: Path | None = None,
 ) -> list[dict[str, Any]]:
     if requested is None:
         paths = []
@@ -421,6 +422,10 @@ def _copy_artifacts(
             _fail("duplicate artifact path")
         seen.add(rel)
         target = _contained(artifact_out, rel)
+        if receipt_out is not None:
+            resolved, receipt = target.resolve(), receipt_out.resolve()
+            if resolved == receipt or resolved.is_relative_to(receipt) or receipt.is_relative_to(resolved):
+                _fail("artifact path conflicts with terminal receipt")
         if os.path.lexists(target):
             _fail("artifact output already exists")
         planned.append((path, rel, target))
@@ -527,7 +532,7 @@ def handle_job(job: dict[str, Any], workspace_root: Path, artifact_out: Path, re
         begin_finalization()
         executor = executor_info.get("executor", "subprocess")
         # Failed jobs do not export artifacts to the accepted output area.
-        artifacts = _copy_artifacts(workspace, artifact_out, artifact_paths) if exit_code == 0 else []
+        artifacts = _copy_artifacts(workspace, artifact_out, artifact_paths, receipt_out) if exit_code == 0 else []
         if exit_code != 0:
             receipt = {
                 "schema": SCHEMA,
@@ -581,7 +586,11 @@ def handle_job(job: dict[str, Any], workspace_root: Path, artifact_out: Path, re
             "artifacts": [],
             "note": "Job timed out or was interrupted; no active promotion or production acceptance.",
         }
-        _write_receipt(receipt_out, receipt)
+        try:
+            _write_receipt(receipt_out, receipt)
+        except CleanupUnconfirmed:
+            retain_for_recovery = True
+            raise
         return receipt
     except Exception as exc:  # noqa: BLE001
         _fail(f"worker failed: {type(exc).__name__}: {exc}")
