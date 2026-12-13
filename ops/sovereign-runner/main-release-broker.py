@@ -54,6 +54,13 @@ AUTH_DOMAIN = b"aift.cortex.release-authorization.v1\x00"
 AUTH_FIELDS = frozenset({"repository", "ref", "sha", "bundle_id", "bundle_sha256",
                          "expires_at", "verification_receipt_sha256"})
 MAX_AUTH_LIFETIME = 900
+MAX_PROVENANCE_AGE = 3600
+MAX_PROVENANCE_BYTES = 65536
+RELEASE_SUBJECT = ("repository", "ref", "sha", "bundle_id", "bundle_sha256")
+PRODUCER_SCHEMA = "aift.cortex.build-evidence.v1"
+VERIFIER_SCHEMA = "aift.cortex.bundle-verification.v1"
+REQUIRED_CHECKS = frozenset({"source_binding", "bundle_digest", "dependency_lock",
+                              "tests", "secret_scan", "browser_acceptance"})
 PUBLISH_ENV_KEYS = frozenset({"CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID",
                               "CLOUDFLARE_PROJECT_NAME"})
 BUNDLE_ID_RE = re.compile(r"^[0-9a-f]{40}-[0-9]+-[0-9]+$")
@@ -110,6 +117,127 @@ def verify_authorization(request: dict[str, Any], key: bytes) -> None:
     expected = hmac.new(key, AUTH_DOMAIN + raw, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(expected, signature):
         _fail("release authorization signature mismatch")
+
+
+def _canonical(value: Any) -> bytes:
+    # Same canonical JSON encoding as AIFT-OS evidence.canonical.
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False, allow_nan=False).encode()
+
+
+def _envelope_digest(envelope: dict[str, Any]) -> str:
+    return hashlib.sha256(_canonical(envelope)).hexdigest()
+
+
+def _read_provenance(path: Path) -> dict[str, Any]:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            _fail("provenance must be a regular file")
+        data = stream.read(MAX_PROVENANCE_BYTES + 1)
+    if len(data) > MAX_PROVENANCE_BYTES:
+        _fail("provenance exceeds byte limit")
+    def unique(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                _fail("duplicate provenance JSON field")
+            obj[key] = value
+        return obj
+    result = json.loads(data, object_pairs_hook=unique)
+    if not isinstance(result, dict):
+        _fail("provenance must be an object")
+    return result
+
+
+def _trusted_registry(path: Path, evidence):
+    """Use the existing enrolled Ed25519 public-key registry, with distinct roles."""
+    if not path.is_absolute() or path.is_symlink() or not path.is_dir():
+        _fail("trusted registry must be an absolute directory")
+    info = path.stat()
+    if info.st_uid not in {0, os.geteuid()} or info.st_mode & 0o022:
+        _fail("trusted registry must not be writable by other users")
+    entries = sorted(path.glob("*.pem"))
+    if not 1 <= len(entries) <= 100:
+        _fail("trusted registry must contain 1..100 enrolled keys")
+    pems, hosts = [], []
+    for entry in entries:
+        if not evidence.HOST.fullmatch(entry.stem):
+            _fail("invalid enrolled host identifier")
+        fd = os.open(entry, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            meta = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(meta.st_mode) or meta.st_uid not in {0, os.geteuid()}
+                    or meta.st_mode & 0o022):
+                _fail("unsafe enrolled public key")
+            pem = stream.read(4097)
+        if not 1 <= len(pem) <= 4096 or b"PRIVATE KEY" in pem:
+            _fail("invalid enrolled public key")
+        pems.append(pem)
+        hosts.append(entry.stem)
+    registry = evidence.TrustedKeys(pems, hosts)
+    if len(registry.keys) != len(entries):
+        _fail("duplicate enrolled key")
+    return registry
+
+
+def verify_provenance(request: dict[str, Any], provenance: dict[str, Any],
+                      producer_keys, verifier_keys) -> dict[str, str]:
+    """Verify independent role enrollment and signatures on the exact release subject.
+
+    This is an artifact authorization gate, not AIFT-OS completion credit.
+    The verifier host must actually execute the declared checks under its own
+    commissioned policy. The broker verifies signatures, not physical independence.
+    """
+    if not isinstance(provenance, dict) or set(provenance) != {"producer", "verifier"}:
+        _fail("both signed producer and independent verifier envelopes are required")
+    producer, verifier = provenance["producer"], provenance["verifier"]
+    for envelope in (producer, verifier):
+        if (not isinstance(envelope, dict) or set(envelope) != {"statement", "signature"}
+                or not isinstance(envelope["statement"], dict)
+                or not isinstance(envelope["signature"], str)
+                or len(envelope["signature"]) != 88):
+            _fail("malformed signed provenance envelope")
+    ps, vs = producer["statement"], verifier["statement"]
+    common = set(RELEASE_SUBJECT) | {"schema", "host", "key_id", "completed_at", "outcome"}
+    if set(ps) != common or set(vs) != common | {"producer_envelope_sha256", "checks"}:
+        _fail("unexpected provenance statement fields")
+    if ps["schema"] != PRODUCER_SCHEMA or vs["schema"] != VERIFIER_SCHEMA:
+        _fail("unsupported provenance schema")
+    now = int(time.time())
+    for stmt in (ps, vs):
+        if any(stmt[k] != request[k] for k in RELEASE_SUBJECT):
+            _fail("provenance bound to a different release subject")
+        if (type(stmt["completed_at"]) is not int or
+                not now - MAX_PROVENANCE_AGE <= stmt["completed_at"] <= now):
+            _fail("provenance timestamp expired or invalid")
+        if stmt["outcome"] != "PASS":
+            _fail("provenance outcome is not PASS")
+        if (not isinstance(stmt["host"], str) or
+                not isinstance(stmt["key_id"], str) or not SHA256_RE.fullmatch(stmt["key_id"])):
+            _fail("invalid provenance identity")
+    if vs["completed_at"] < ps["completed_at"]:
+        _fail("verification predates build completion")
+    if ps["host"] == vs["host"] or ps["key_id"] == vs["key_id"]:
+        _fail("producer and verifier must be independently enrolled")
+    if (set(producer_keys.keys) & set(verifier_keys.keys) or
+            set(producer_keys.hosts.values()) & set(verifier_keys.hosts.values())):
+        _fail("producer and verifier trust registries overlap")
+    for envelope, stmt, registry in ((producer, ps, producer_keys), (verifier, vs, verifier_keys)):
+        if registry.host_of(stmt["key_id"]) != stmt["host"] or not registry.verify(
+                _canonical(stmt), envelope["signature"], stmt["key_id"]):
+            _fail("provenance signature or enrolled host mismatch")
+    if vs["producer_envelope_sha256"] != _envelope_digest(producer):
+        _fail("verifier countersigned a different producer envelope")
+    checks = vs["checks"]
+    if (not isinstance(checks, dict) or set(checks) != REQUIRED_CHECKS or
+            any(value is not True for value in checks.values())):
+        _fail("independent verifier did not attest every required check")
+    if request["verification_receipt_sha256"] != _envelope_digest(verifier):
+        _fail("authorization does not bind the signed verifier envelope")
+    return {"producer_key_id": ps["key_id"], "verifier_key_id": vs["key_id"],
+            "producer_envelope_sha256": _envelope_digest(producer),
+            "verifier_envelope_sha256": _envelope_digest(verifier)}
 
 
 @contextmanager
@@ -213,14 +341,16 @@ def _app_api(root: Path, key_file: Path):
             _fail("AIFT-OS authentication checkout must be clean and at the reviewed pin")
         sys.path.insert(0, str(root))
         try:
-            from federation_automation import core
+            from federation_automation import core, evidence
+            if Path(evidence.__file__).resolve() != root / "federation_automation" / "evidence.py":
+                _fail("unexpected AIFT-OS evidence module")
             if Path(core.__file__).resolve() != root / "federation_automation" / "core.py":
                 _fail("unexpected AIFT-OS authentication module")
             if core.APP_ID != FEDERATION_APP_ID or core.OWNER != REPOSITORY.split("/")[0]:
                 _fail("unexpected Federation App identity")
             # Existing App.token identifies the App and unique installation,
             # validates the requested repository and rejects excess permissions.
-            return core.App(str(key_file)).token(REPOSITORY, core.READ)
+            return core.App(str(key_file)).token(REPOSITORY, core.READ), evidence
         finally:
             sys.path.remove(str(root))
     except BrokerError:
@@ -318,6 +448,9 @@ def handle_request(
     state: Path,
     app_api=None,
     fixture_mode: bool = False,
+    provenance=None,
+    producer_keys=None,
+    verifier_keys=None,
 ) -> dict[str, Any]:
     """Validate and publish one trusted main release.  Returns the receipt."""
     if not isinstance(request, dict):
@@ -341,13 +474,17 @@ def handle_request(
 
     if not BUNDLE_ID_RE.fullmatch(bundle_id) or not bundle_id.startswith(commit + "-"):
         _fail("bundle id must bind the exact commit")
+    provenance_summary = None
     if fixture_mode:
-        if not repo_url or app_api is not None or publish_env:
+        if not repo_url or app_api is not None or publish_env or provenance is not None:
             _fail("fixture mode requires a local test repository and no publish credentials")
         check_main = lambda: verify_main(repo_url, commit)
     else:
         if app_api is None or repo_url is not None:
             _fail("live release requires the scoped Federation App; remote overrides are forbidden")
+        if provenance is None or producer_keys is None or verifier_keys is None:
+            _fail("live release requires independently signed bundle provenance")
+        provenance_summary = verify_provenance(request, provenance, producer_keys, verifier_keys)
         check_main = lambda: verify_app_main(app_api, commit)
     main_tip = check_main()
     bundle, actual = verify_bundle(store, bundle_id, expected, digest_script)
@@ -365,6 +502,8 @@ def handle_request(
             if not marker.is_file() or marker.is_symlink() or marker.read_bytes() != (commit + "\n").encode():
                 _fail("bundle commit marker mismatch")
             verify_authorization(request, authorization_key)
+            if not fixture_mode:
+                provenance_summary = verify_provenance(request, provenance, producer_keys, verifier_keys)
             check_main()
             clean_env = _publish_environment(publish_env)
             clean_env["HOME"] = tmp
@@ -393,6 +532,7 @@ def handle_request(
                 "verification_receipt_sha256": request["verification_receipt_sha256"],
                 "main_verification": "local-fixture" if fixture_mode else "federation-app",
                 "fixture_only": fixture_mode,
+                "provenance": provenance_summary,
                 "publish_command": publish_command.split()[0] if publish_command.split() else "",
                 "note": (
                     "Main tip, immutable bundle digest and fresh staging verified; "
@@ -430,6 +570,9 @@ def handle_webhook(
     state: Path,
     app_api=None,
     fixture_mode: bool = False,
+    provenance=None,
+    producer_keys=None,
+    verifier_keys=None,
 ) -> dict[str, Any]:
     if signature is None:
         _fail("webhook signature is required")
@@ -451,6 +594,9 @@ def handle_webhook(
         state=state,
         app_api=app_api,
         fixture_mode=fixture_mode,
+        provenance=provenance,
+        producer_keys=producer_keys,
+        verifier_keys=verifier_keys,
     )
 
 
@@ -466,6 +612,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo-url", help="local Git directory, fixture mode only")
     parser.add_argument("--aift-os-root", type=Path, help="operator-managed AIFT-OS checkout at reviewed pin")
     parser.add_argument("--app-key-file", type=Path, help="owner-private existing Federation App PEM")
+    parser.add_argument("--provenance", type=Path, help="signed producer and verifier envelopes")
+    parser.add_argument("--producer-keys", type=Path, help="enrolled producer public-key directory")
+    parser.add_argument("--verifier-keys", type=Path, help="separate enrolled verifier public-key directory")
     parser.add_argument("--out", type=Path, help="write the receipt JSON here as well")
     parser.add_argument("--authorization-key-file", type=Path, required=True,
                         help="owner-private key from the separately trusted verifier")
@@ -493,14 +642,21 @@ def main(argv: list[str] | None = None) -> int:
         if not args.enable_publish:
             _fail("publish is disabled; explicit operator activation required")
         authorization_key = _read_private_key(args.authorization_key_file)
+        provenance = producer_keys = verifier_keys = None
         if args.fixture_mode:
-            if args.app_key_file or args.aift_os_root or not args.repo_url or args.publish_env:
-                _fail("fixture mode cannot use App or publish credentials")
+            if (args.app_key_file or args.aift_os_root or not args.repo_url or args.publish_env
+                    or args.provenance or args.producer_keys or args.verifier_keys):
+                _fail("fixture mode cannot use App, provenance registry or publish credentials")
             app_api = None
         else:
             if args.repo_url or not args.app_key_file or not args.aift_os_root:
                 _fail("live release requires Federation App authentication without remote overrides")
-            app_api = _app_api(args.aift_os_root, args.app_key_file)
+            if not (args.provenance and args.producer_keys and args.verifier_keys):
+                _fail("live release requires provenance and separate enrolled key registries")
+            app_api, evidence = _app_api(args.aift_os_root, args.app_key_file)
+            provenance = _read_provenance(args.provenance)
+            producer_keys = _trusted_registry(args.producer_keys, evidence)
+            verifier_keys = _trusted_registry(args.verifier_keys, evidence)
         if args.webhook_secret_file is not None:
             if not args.signature or args.payload is None:
                 _fail("webhook mode requires --signature and --payload")
@@ -517,6 +673,9 @@ def main(argv: list[str] | None = None) -> int:
                 state=args.state,
                 app_api=app_api,
                 fixture_mode=args.fixture_mode,
+                provenance=provenance,
+                producer_keys=producer_keys,
+                verifier_keys=verifier_keys,
             )
         else:
             if args.request is None:
@@ -534,6 +693,9 @@ def main(argv: list[str] | None = None) -> int:
                 state=args.state,
                 app_api=app_api,
                 fixture_mode=args.fixture_mode,
+                provenance=provenance,
+                producer_keys=producer_keys,
+                verifier_keys=verifier_keys,
             )
     except BrokerError as exc:
         print(json.dumps({"event": "broker_rejected", "error": str(exc)}))
