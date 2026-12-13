@@ -425,7 +425,42 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("aift-worker-unit-test", command)
         self.assertIn("User=1001", command)
         self.assertIn("NoNewPrivileges=yes", command)
+        self.assertIn("RuntimeMaxSec=10s", command)
+        self.assertIn("KillMode=control-group", command)
+        self.assertIn("ProtectHome=yes", command)
         self.assertIn("-i", command)
+
+
+    def test_timeout_terminates_background_process_group(self) -> None:
+        marker = self.tmp / "late-write"
+        result = self._run({"job_id": "kill-timeout",
+                            "command": f"(sleep 2; touch '{marker}') & wait",
+                            "timeout": 1})
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(json.loads(self.receipt.read_text())["event"], "TIMEOUT")
+        time.sleep(2)
+        self.assertFalse(marker.exists())
+
+    def test_success_terminates_leftover_fixture_process(self) -> None:
+        marker = self.tmp / "leftover-write"
+        result = self._run({"job_id": "kill-leftover",
+                            "command": f"(sleep 1; touch '{marker}') &"})
+        self.assertEqual(result.returncode, 0, result.stdout)
+        time.sleep(1.5)
+        self.assertFalse(marker.exists())
+
+    def test_existing_receipt_is_not_overwritten(self) -> None:
+        self.receipt.write_text("previous evidence")
+        marker = self.tmp / "must-not-run"
+        result = self._run({"job_id": "old-receipt", "command": f"touch '{marker}'"})
+        self.assertEqual(result.returncode, 4, result.stdout)
+        self.assertEqual(self.receipt.read_text(), "previous evidence")
+        self.assertFalse(marker.exists())
+
+    def test_nonfinite_timeout_is_rejected(self) -> None:
+        result = self._run({"job_id": "bad-deadline", "command": "true", "timeout": "nan"})
+        self.assertEqual(result.returncode, 4, result.stdout)
+        self.assertFalse(self.receipt.exists())
 
 
 if __name__ == "__main__":
