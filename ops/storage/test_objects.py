@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import objects as objects_lib
@@ -227,6 +228,31 @@ class StorageTest(unittest.TestCase):
         chunk.write_bytes(original)
         status, _, body = node.req("POST", "/v1/tenant-objects", "t-small", payload)
         self.assertEqual(status, 201, body)
+
+    def test_scoped_range_clips_advertised_end(self):
+        payload = b"abcdefgh"
+        status, _, raw = self.node_a.req("POST", "/v1/tenant-objects", self.alice, payload)
+        self.assertEqual(status, 201, raw)
+        digest = json.loads(raw)["sha256"]
+        code, headers, body = self.node_a.req("GET", "/v1/tenant-objects/" + digest,
+                                             self.alice, headers={"Range": "bytes=0-99"})
+        self.assertEqual((code, body, headers["Content-Range"]), (206, payload, "bytes 0-7/8"))
+
+    def test_stale_replication_cannot_recreate_deleted_local_metadata(self):
+        root = Path(self.tmp.name) / "replication-race"
+        root.mkdir()
+        store = objects_lib.Store(root, "race", ["http://127.0.0.1:1"], 1024, {},
+                                  root / "node-key")
+        payload = b"race fixture"
+        oid = hashlib.sha256(payload).hexdigest()
+        store.put(oid, "alice", payload)
+        def delete_during_send(*args):
+            self.assertTrue(store.delete(oid))
+        with mock.patch.object(store, "_send_to_peer", side_effect=delete_during_send):
+            self.assertEqual(store.replicate(oid), [])
+        self.assertIsNone(store.meta(oid))
+        self.assertFalse(store.object_dir(oid).exists())
+        self.assertEqual(store.used("alice"), 0)
 
     def test_quota_enforcement(self):
         small = Node(Path(self.tmp.name) / "quota", free_port(), "node-quota",
