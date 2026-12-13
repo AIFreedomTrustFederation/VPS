@@ -1,4 +1,4 @@
-// S0.3 / S0.11 regression checks for commissioning integrity.
+// S0.3 / S0.12 regression checks for commissioning integrity.
 // Behavioral tests execute the commissioning script against controlled stubs.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -57,8 +57,8 @@ function makeStub(dir, name, body) {
   return path;
 }
 
-test('failed IMAP acceptance does not authorize secret uploads or flag mutation', () => {
-  const root = join(tmpdir(), `aift-commission-test-${Date.now()}`);
+function runCommission(pythonBody, extraEnv = {}) {
+  const root = join(tmpdir(), `aift-commission-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   const bin = join(root, 'bin');
   const secrets = join(root, 'secrets');
   const cfg = join(root, 'loopback');
@@ -72,7 +72,7 @@ test('failed IMAP acceptance does not authorize secret uploads or flag mutation'
   writeFileSync(join(cfg, 'mox.conf'), '# stub\n', { mode: 0o600 });
   makeStub(bin, 'mox', '#!/bin/sh\nexit 0\n');
   makeStub(bin, 'openssl', '#!/bin/sh\necho stubsecret\n');
-  makeStub(bin, 'python3', '#!/bin/sh\nexit 1\n');
+  makeStub(bin, 'python3', pythonBody);
   makeStub(bin, 'gh', `#!/bin/sh\necho "$*" >> "${ghLog}"\nexit 0\n`);
   const env = {
     ...process.env,
@@ -83,12 +83,28 @@ test('failed IMAP acceptance does not authorize secret uploads or flag mutation'
     AIFT_MAIL_SECRETS_DIR: secrets,
     AIFT_MAIL_LOOPBACK_DIR: cfg,
     AIFT_MAIL_EVIDENCE_DIR: evidence,
-    AIFT_REQUIRE_LOCAL_ACCEPTANCE: '1',
+    ...extraEnv,
   };
   const result = spawnSync('bash', [scriptPath, '--upload'], { env, encoding: 'utf8', timeout: 20000 });
-  assert.notEqual(result.status, 0);
   const log = (() => { try { return readFileSync(ghLog, 'utf8'); } catch { return ''; } })();
+  rmSync(root, { recursive: true, force: true });
+  return { result, log };
+}
+
+test('failed IMAP acceptance does not authorize secret uploads or flag mutation', () => {
+  // python3 exits 1, forcing the verify_local_imap failure branch.
+  const { result, log } = runCommission('#!/bin/sh\nexit 1\n', { AIFT_REQUIRE_LOCAL_ACCEPTANCE: '1' });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr + result.stdout, /Local IMAP acceptance on intended mailbox failed|required local acceptance not reached/);
   assert.doesNotMatch(log, /secret set/);
   assert.doesNotMatch(log, /variable set/);
-  rmSync(root, { recursive: true, force: true });
+});
+
+test('successful IMAP acceptance still refuses loopback upload without override', () => {
+  // python3 succeeds; loopback host is refused without AIFT_ALLOW_LOOPBACK_UPLOAD.
+  const { result, log } = runCommission('#!/bin/sh\nexit 0\n');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr + result.stdout, /refusing to upload loopback/);
+  assert.doesNotMatch(log, /secret set/);
+  assert.doesNotMatch(log, /variable set/);
 });
