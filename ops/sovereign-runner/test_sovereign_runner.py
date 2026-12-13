@@ -177,6 +177,50 @@ class BrokerTests(unittest.TestCase):
         self.assertFalse(self.marker.exists())
         self.assertEqual(run(command).returncode, 4)
 
+    def test_busy_stage_store_does_not_reserve_and_retry_succeeds(self):
+        target, command = self._stage_fixture()
+        with (target / ".publish.lock").open("w") as lock:
+            os.chmod(lock.name, 0o600)
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            result = run(command)
+            self.assertEqual(result.returncode, 4, result.stdout)
+            self.assertFalse((self.state / (self.commit + ".reserved.json")).exists())
+        self.assertEqual(run(command).returncode, 0)
+
+    def test_final_main_lookup_cannot_outlive_authorization(self):
+        spec = importlib.util.spec_from_file_location("broker_freshness", BROKER)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        now = int(time.time())
+        request = self._request(expires_at=now + 1)
+        target = self.tmp / "private-staging"
+        target.mkdir(mode=0o700)
+        clock = [now]
+        calls = [0]
+        def lookup(*args):
+            calls[0] += 1
+            if calls[0] == 2:
+                clock[0] = now + 2
+            return self.commit
+        with mock.patch.object(module.time, "time", side_effect=lambda: clock[0]), \
+             mock.patch.object(module, "verify_main", side_effect=lookup):
+            with self.assertRaisesRegex(module.BrokerError, "expired"):
+                module.handle_request(request, self.store, DIGEST, None,
+                                      repo_url=str(self.bare), authorization_key=self.key,
+                                      state=self.state, fixture_mode=True, stage_store=target)
+        self.assertEqual(calls[0], 2)
+        self.assertFalse((self.state / (self.commit + ".reserved.json")).exists())
+
+    def test_receipt_copy_failure_does_not_misreport_completed_staging(self):
+        target, command = self._stage_fixture()
+        self.out.mkdir()
+        result = run(command)
+        self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)["outcome"], "STAGED_NOT_PUBLISHED")
+        self.assertIn("recover completed receipt from stdout; do not retry", result.stderr)
+        self.assertTrue(any(p.is_dir() for p in target.iterdir()))
+        self.assertEqual(run(command).returncode, 4)
+
     def test_fixed_staging_rejects_invalid_inventory_even_with_matching_bundle_hash(self):
         target, command = self._stage_fixture(invalid=True)
         result = run(command)
