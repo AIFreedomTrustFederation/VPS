@@ -73,7 +73,7 @@ class PromoteTest(unittest.TestCase):
         # Corrupt C after computing its digest so its digest no longer matches contents.
         (self.bundle_c / "index.html").write_text("tampered\n")
         self.proc_a = start_origin(self.bundle_a, self.port_a, self.commit_a, self.digest_a, self.app)
-        self.addCleanup(lambda: self.proc_a.poll() is not None or self.proc_a.kill())
+        self.addCleanup(self.cleanup_origins)
         state = {
             "app": self.app, "port": self.port_a, "commit": self.commit_a,
             "digest": self.digest_a, "bundle": str(self.bundle_a), "pid": self.proc_a.pid,
@@ -82,6 +82,26 @@ class PromoteTest(unittest.TestCase):
         state_path.parent.mkdir(parents=True, exist_ok=True)
         state_path.write_text(json.dumps(state))
         wait_health(self.port_a, self.commit_a)
+
+    def cleanup_origins(self):
+        # Only signal fixture origins whose /proc command line binds this test's private root.
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                argv = (entry / "cmdline").read_bytes().split(b"\0")
+                if str(self.tmp).encode() + b"/" in b" ".join(argv) and b"--root" in argv and any(
+                        part.endswith(b"/serve.py") for part in argv):
+                    os.kill(int(entry.name), signal.SIGTERM)
+            except (OSError, ValueError):
+                pass
+        try:
+            self.proc_a.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.proc_a.kill()
+            self.proc_a.wait(timeout=5)
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_promote_swaps_and_drains_old(self):
         result = subprocess.run(
@@ -97,6 +117,7 @@ class PromoteTest(unittest.TestCase):
         self.assertEqual(state["port"], self.port_b)
         self.assertEqual(state["commit"], self.commit_b)
         self.assertEqual(state["previous_commit"], self.commit_a)
+        self.assertEqual(state["previous_digest"], self.digest_a)
         wait_health(self.port_b, self.commit_b)
         # Old origin is drained after the swap, but the new one serves.
         self.proc_a.wait(timeout=5)
@@ -137,6 +158,47 @@ class PromoteTest(unittest.TestCase):
         state = json.loads((self.runtime / "apps" / self.app / "active.json").read_text())
         self.assertEqual(state["commit"], self.commit_a)
         wait_health(self.port_c, self.commit_a)
+
+
+    def test_rollback_rejects_tampered_previous_release(self):
+        subprocess.run(
+            [sys.executable, str(PROMOTE), "--runtime", self.runtime, "--app", self.app,
+             "--bundle", self.bundle_b, "--expected-commit", self.commit_b,
+             "--expected-digest", self.digest_b, "--candidate-port", str(self.port_b),
+             "--drain-grace", "0.1"], check=True, capture_output=True, text=True)
+        state_path = self.runtime / "apps" / self.app / "active.json"
+        before = state_path.read_bytes()
+        (self.bundle_a / "index.html").write_text("tampered previous bundle")
+        result = subprocess.run(
+            [sys.executable, str(PROMOTE), "--runtime", self.runtime, "--app", self.app,
+             "--rollback", "--candidate-port", str(self.port_c)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertEqual(state_path.read_bytes(), before)
+        wait_health(self.port_b, self.commit_b)
+
+    def test_promotion_requires_digest_and_distinct_port(self):
+        common = [sys.executable, str(PROMOTE), "--runtime", self.runtime, "--app", self.app,
+                  "--bundle", self.bundle_b, "--expected-commit", self.commit_b]
+        state_path = self.runtime / "apps" / self.app / "active.json"
+        before = state_path.read_bytes()
+        missing = subprocess.run(common, capture_output=True, text=True)
+        self.assertEqual(missing.returncode, 2, missing.stdout)
+        same = subprocess.run(common + ["--expected-digest", self.digest_b,
+                              "--candidate-port", str(self.port_a)], capture_output=True, text=True)
+        self.assertEqual(same.returncode, 3, same.stdout)
+        self.assertEqual(state_path.read_bytes(), before)
+
+    def test_rollback_requires_recorded_previous_digest(self):
+        path = self.runtime / "apps" / self.app / "active.json"
+        state = json.loads(path.read_text())
+        state.update(previous_bundle=str(self.bundle_b), previous_commit=self.commit_b)
+        path.write_text(json.dumps(state))
+        before = path.read_bytes()
+        result = subprocess.run(
+            [sys.executable, str(PROMOTE), "--runtime", self.runtime, "--app", self.app,
+             "--rollback", "--candidate-port", str(self.port_c)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 3, result.stdout)
+        self.assertEqual(path.read_bytes(), before)
 
 
 def tempfile_dir() -> str:
