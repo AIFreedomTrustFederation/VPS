@@ -135,11 +135,27 @@ class CortexTransferTests(unittest.TestCase):
         other = self.client("other-fixture")
         with self.assertRaises(urllib.error.HTTPError) as denied:
             transfer.restore_bundle(self.quarantine, self.subject, receipt["manifest_sha256"], other)
-        self.assertEqual(denied.exception.code, 403)
+        self.assertEqual(denied.exception.code, 404)
         with self.assertRaises(urllib.error.HTTPError) as readonly:
             transfer.export_bundle(self.source, self.subject, self.reader)
         self.assertEqual(readonly.exception.code, 403)
         self.assertFalse((self.quarantine / self.subject["bundle_id"]).exists())
+
+    def test_identical_bundle_can_be_stored_by_two_tenants(self):
+        other = self.client("other-fixture")
+        (self.source / "dist/index.html").write_text("<p>two-tenant isolated fixture</p>")
+        self.subject["bundle_sha256"] = transfer.bundle_digest(self.source)
+        first = transfer.export_bundle(self.source, self.subject, other)
+        second = transfer.export_bundle(self.source, self.subject, self.writer)
+        self.assertEqual(first["manifest_sha256"], second["manifest_sha256"])
+        self.assertEqual(first["outcome"], "STORED_AND_READ_BACK")
+        self.assertEqual(second["outcome"], "STORED_AND_READ_BACK")
+        digest = second["manifest_sha256"]
+        self.assertEqual(other.get(digest, transfer.MAX_MANIFEST),
+                         self.reader.get(digest, transfer.MAX_MANIFEST))
+        restored = transfer.restore_bundle(self.quarantine, self.subject, digest, self.reader)
+        self.assertEqual(restored["outcome"], "QUARANTINED_NOT_ACCEPTED")
+        self.assertFalse(restored["release_authorized"])
 
     def test_malicious_manifest_path_never_materializes(self):
         receipt = transfer.export_bundle(self.source, self.subject, self.writer)
