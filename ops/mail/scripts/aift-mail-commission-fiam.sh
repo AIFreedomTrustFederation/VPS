@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# AIFT Sovereign Mail S0.3 — private FIAM acceptance mailbox commissioning.
-# Idempotent. Discovers existing installation, provisions via config + Mox CLI,
-# and only advances states on actual checks. A responding TLS socket is not
-# acceptance. Secret upload is not production commissioning.
+# AIFT Sovereign Mail S0.4 — private FIAM acceptance mailbox commissioning.
+# Idempotent. Only advances states on actual checks. Never disables TLS verification.
+# Trusts an authorized local CA explicitly when provided (AIFT_IMAP_CA_FILE).
 #
 # States:
 #   PREPARED              config + account password set
@@ -10,9 +9,9 @@
 #   HOSTED_ACCEPTED       authorized remote execution reached and tested the mailbox
 #   PRODUCTION_COMMISSIONED  all production requirements + independent verification
 #
-# Never prints credentials. Never uploads 127.0.0.1 / localhost to the production
-# GitHub environment unless AIFT_ALLOW_LOOPBACK_UPLOAD=1 is explicitly set and
-# the architecture places the mailbox on that runner.
+# Never prints credentials. Never uploads loopback unless AIFT_ALLOW_LOOPBACK_UPLOAD=1.
+# Never replaces production secrets while FIAM_INBOX_COMMISSIONED=verified.
+# Explicitly targets AIFreedomTrustFederation/www.aifreedomtrust.com.
 # Fails closed. Public SMTP remains gated.
 #
 # Usage:
@@ -25,6 +24,8 @@ die() { printf '[AIFT mail commission] ERROR: %s\n' "$*" >&2; exit 1; }
 
 UPLOAD=0
 [[ "${1:-}" == "--upload" ]] && UPLOAD=1
+REPO="AIFreedomTrustFederation/www.aifreedomtrust.com"
+ENV_NAME="federation-mcp-production"
 
 # --- discovery ---------------------------------------------------------------
 if [[ -z "${AIFT_MOX_BIN:-}" ]]; then
@@ -69,7 +70,6 @@ FIAM_DOMAIN="mail.aifreedomtrust.com"
 IMAP_PORT="${AIFT_IMAP_PORT:-1993}"
 ADDRESSES="fiam-acceptance-01@${FIAM_DOMAIN},fiam-acceptance-02@${FIAM_DOMAIN},fiam-acceptance-03@${FIAM_DOMAIN},fiam-acceptance-04@${FIAM_DOMAIN},fiam-acceptance-05@${FIAM_DOMAIN},fiam-acceptance-06@${FIAM_DOMAIN}"
 
-# Validate port
 [[ "$IMAP_PORT" =~ ^[0-9]+$ ]] || die "IMAP port must be integer"
 (( IMAP_PORT >= 1 && IMAP_PORT <= 65535 )) || die "IMAP port out of range"
 
@@ -81,10 +81,8 @@ elif [[ -d "${AIFT_MAIL_LOOPBACK_DIR:-}" ]]; then
 fi
 [[ -n "$CFGDIR" && -f "$CFGDIR/domains.conf" ]] || die "domains.conf not found"
 
-# Provision account (idempotent)
 if ! grep -q "^[[:space:]]*${FIAM_ACCOUNT}:" "$CFGDIR/domains.conf"; then
   say "Adding ${FIAM_ACCOUNT} account"
-  # Backup before modify
   cp -a "$CFGDIR/domains.conf" "$CFGDIR/domains.conf.bak"
   cat >>"$CFGDIR/domains.conf" <<EOF
 	${FIAM_ACCOUNT}:
@@ -116,9 +114,7 @@ fi
 STATE="PREPARED"
 say "STATE: $STATE (config and password set)"
 
-# --- real local acceptance (not merely a TLS socket) -------------------------
-# Requires python3 + imaplib. Performs authenticated login, UIDPLUS check,
-# UIDVALIDITY, and a no-op mailbox probe. Fails closed if any step fails.
+# --- trusted IMAP verification (no CERT_NONE) --------------------------------
 verify_local_imap() {
   python3 - <<'PY' || return 1
 import imaplib, ssl, os, sys
@@ -126,20 +122,19 @@ host = os.environ.get("AIFT_IMAP_HOST", "127.0.0.1")
 port = int(os.environ.get("AIFT_IMAP_PORT", "1993"))
 user = os.environ.get("AIFT_FIAM_ACCOUNT", "fiam-acceptance")
 password = open(os.environ["AIFT_FIAM_PASSWORD_FILE"]).read().strip()
+ca_file = os.environ.get("AIFT_IMAP_CA_FILE")
 try:
     ctx = ssl.create_default_context()
-    # For loopback self-signed the operator may set AIFT_IMAP_INSECURE=1 (DEV only)
-    if os.environ.get("AIFT_IMAP_INSECURE") == "1":
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-    m = imaplib.IMAP4_SSL(host, port, ssl_context=ctx)
+    if ca_file:
+        ctx.load_verify_locations(cafile=ca_file)
+    # Verification remains on. No CERT_NONE.
+    m = imaplib.IMAP4_SSL(host, port, ssl_context=ctx, timeout=10)
     m.login(user, password)
-    caps = m.capability()[1][0].upper() if m.capability()[0] == "OK" else b""
-    if b"UIDPLUS" not in caps.split():
+    status, caps = m.capability()
+    if status != "OK" or not caps or b"UIDPLUS" not in b" ".join(caps).upper().split():
         sys.exit(2)
     m.select("INBOX")
-    # UIDVALIDITY is reported on SELECT
-    print("IMAP auth + UIDPLUS + select OK", file=sys.stderr)
+    print("IMAP auth + trusted TLS + UIDPLUS + select OK", file=sys.stderr)
     m.logout()
 except Exception as e:
     print(type(e).__name__, file=sys.stderr)
@@ -152,32 +147,34 @@ export AIFT_FIAM_PASSWORD_FILE="$SECRETS_DIR/fiam-imap-password"
 export AIFT_IMAP_PORT="$IMAP_PORT"
 if verify_local_imap; then
   STATE="LOCALLY_ACCEPTED"
-  say "STATE: $STATE (authenticated IMAP acceptance passed)"
+  say "STATE: $STATE (authenticated IMAP acceptance with trusted TLS passed)"
 else
   say "Local IMAP acceptance failed; remaining at PREPARED"
-  say "Restart Mox if needed, then re-run. AIFT_IMAP_INSECURE=1 is DEV-only for self-signed."
+  say "Provide AIFT_IMAP_CA_FILE for the authorized local certificate. Verification is never disabled."
 fi
 
-# --- upload only after LOCALLY_ACCEPTED and never with loopback by default ---
+# --- upload only after LOCALLY_ACCEPTED, protect existing verified flag ------
 if [[ "$UPLOAD" -eq 1 ]]; then
   if [[ "$STATE" != "LOCALLY_ACCEPTED" ]]; then
     die "refusing --upload: not LOCALLY_ACCEPTED"
   fi
   command -v gh >/dev/null 2>&1 || die "gh required"
+  # Protect an existing verified flag.
+  existing=$(gh variable get FIAM_INBOX_COMMISSIONED --env "$ENV_NAME" --repo "$REPO" 2>/dev/null || true)
+  if [[ "$existing" == "verified" ]]; then
+    die "refusing to replace secrets while FIAM_INBOX_COMMISSIONED=verified"
+  fi
   HOST="${AIFT_IMAP_HOST:-127.0.0.1}"
   if [[ "$HOST" == "127.0.0.1" || "$HOST" == "localhost" || "$HOST" == "::1" ]]; then
     if [[ "${AIFT_ALLOW_LOOPBACK_UPLOAD:-}" != "1" ]]; then
-      die "refusing to upload loopback host to production environment (set AIFT_ALLOW_LOOPBACK_UPLOAD=1 only if the runner is the mailbox host)"
+      die "refusing to upload loopback host to production environment"
     fi
-    say "WARNING: uploading loopback host under explicit override"
   fi
-  gh secret set FIAM_INBOX_IMAP_HOST --env federation-mcp-production --body "$HOST" || die "HOST secret failed"
-  gh secret set FIAM_INBOX_IMAP_USER --env federation-mcp-production --body "$FIAM_ACCOUNT" || die "USER secret failed"
-  gh secret set FIAM_INBOX_IMAP_PASSWORD --env federation-mcp-production <"$SECRETS_DIR/fiam-imap-password" || die "PASSWORD secret failed"
-  gh secret set FIAM_ACCEPTANCE_ADDRESSES --env federation-mcp-production --body "$ADDRESSES" || die "ADDRESSES secret failed"
-  # Do not set the verified variable here. PRODUCTION_COMMISSIONED requires independent verification.
-  say "Secrets uploaded. Verified flag deliberately left unset pending independent acceptance."
-  # HOSTED_ACCEPTED / PRODUCTION_COMMISSIONED are not claimed from this path.
+  gh secret set FIAM_INBOX_IMAP_HOST --env "$ENV_NAME" --repo "$REPO" --body "$HOST" || die "HOST secret failed"
+  gh secret set FIAM_INBOX_IMAP_USER --env "$ENV_NAME" --repo "$REPO" --body "$FIAM_ACCOUNT" || die "USER secret failed"
+  gh secret set FIAM_INBOX_IMAP_PASSWORD --env "$ENV_NAME" --repo "$REPO" <"$SECRETS_DIR/fiam-imap-password" || die "PASSWORD secret failed"
+  gh secret set FIAM_ACCEPTANCE_ADDRESSES --env "$ENV_NAME" --repo "$REPO" --body "$ADDRESSES" || die "ADDRESSES secret failed"
+  say "Secrets uploaded to $REPO $ENV_NAME. Verified flag left unset."
 fi
 
 say "Final STATE: $STATE"
