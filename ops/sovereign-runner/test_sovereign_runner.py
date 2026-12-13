@@ -117,6 +117,7 @@ class BrokerTests(unittest.TestCase):
             "--store", str(self.store),
             "--digest-script", str(DIGEST),
             "--publish-command", publish or self.publish,
+            "--fixture-mode",
             "--repo-url", str(self.bare),
             "--out", str(self.out),
             *extra,
@@ -131,6 +132,8 @@ class BrokerTests(unittest.TestCase):
         self.assertEqual(receipt["commit"], self.commit)
         self.assertEqual(receipt["main_tip"], self.commit)
         self.assertEqual(receipt["bundle_sha256"], self.digest)
+        self.assertTrue(receipt["fixture_only"])
+        self.assertEqual(receipt["main_verification"], "local-fixture")
         self.assertTrue(self.marker.is_file())
         # The immutable store entry must still be the original.
         self.assertEqual(run(["bash", str(DIGEST), str(self.bundle)]).stdout.strip(), self.digest)
@@ -194,6 +197,7 @@ class BrokerTests(unittest.TestCase):
             "--store", str(self.store),
             "--digest-script", str(DIGEST),
             "--publish-command", self.publish,
+            "--fixture-mode",
             "--repo-url", str(self.bare),
             "--out", str(self.out),
             "--webhook-secret-file", str(self.webhook_file),
@@ -216,6 +220,7 @@ class BrokerTests(unittest.TestCase):
             "--store", str(self.store),
             "--digest-script", str(DIGEST),
             "--publish-command", self.publish,
+            "--fixture-mode",
             "--repo-url", str(self.bare),
             "--out", str(self.out),
             "--webhook-secret-file", str(self.webhook_file),
@@ -284,6 +289,50 @@ class BrokerTests(unittest.TestCase):
                                publish="test -z \"$AIFT_PRIVATE_FIXTURE\" && " + self.publish)
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertTrue(self.marker.exists())
+
+
+
+    def test_live_release_refuses_local_remote_override(self) -> None:
+        result = run([sys.executable, str(BROKER),
+                      "--request", str(self._write_request(self._request())),
+                      "--authorization-key-file", str(self.key_file),
+                      "--state", str(self.state), "--enable-publish",
+                      "--store", str(self.store), "--digest-script", str(DIGEST),
+                      "--publish-command", self.publish, "--repo-url", str(self.bare)])
+        self.assertEqual(result.returncode, 4, result.stdout)
+        self.assertFalse(self.marker.exists())
+
+    def test_fixture_refuses_publish_credential_file(self) -> None:
+        env = self.tmp / "publish-env.json"
+        env.write_text(json.dumps({"CLOUDFLARE_API_TOKEN": "synthetic-fixture-only"}))
+        result = run([
+            sys.executable, str(BROKER), "--request", str(self._write_request(self._request())),
+            "--authorization-key-file", str(self.key_file), "--state", str(self.state),
+            "--enable-publish", "--store", str(self.store), "--digest-script", str(DIGEST),
+            "--publish-command", self.publish, "--fixture-mode", "--repo-url", str(self.bare),
+            "--publish-env", str(env)])
+        self.assertEqual(result.returncode, 4, result.stdout)
+        self.assertFalse(self.marker.exists())
+
+    def test_app_main_read_uses_exact_repository_and_ref(self) -> None:
+        spec = importlib.util.spec_from_file_location("sovereign_broker", BROKER)
+        broker = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(broker)
+        api = mock.Mock()
+        api.request.return_value = {"ref": "refs/heads/main",
+                                    "object": {"type": "commit", "sha": self.commit}}
+        self.assertEqual(broker.verify_app_main(api, self.commit), self.commit)
+        api.request.assert_called_once_with("GET",
+            "/repos/AIFreedomTrustFederation/c-848263/git/ref/heads/main")
+        for value in ({"ref": "refs/heads/feature", "object": {"type": "commit", "sha": self.commit}},
+                      {"ref": "refs/heads/main", "object": {"type": "tag", "sha": self.commit}},
+                      {"ref": "refs/heads/main", "object": {"type": "commit", "sha": "0" * 40}}):
+            api.request.return_value = value
+            with self.assertRaises(broker.BrokerError):
+                broker.verify_app_main(api, self.commit)
+        api.request.side_effect = OSError("synthetic network outage")
+        with self.assertRaises(broker.BrokerError):
+            broker.verify_app_main(api, self.commit)
 
 
 class WorkerTests(unittest.TestCase):
