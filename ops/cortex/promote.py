@@ -139,6 +139,10 @@ def drain_origin(state: dict, grace: float) -> bool:
             os.close(fd)
 
 
+class StateCommitUncertain(OSError):
+    """The routing pointer was replaced but durability was not confirmed."""
+
+
 def write_state_atomic(path: Path, state: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=".active-", dir=path.parent)
@@ -149,11 +153,14 @@ def write_state_atomic(path: Path, state: dict) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(tmp, path)
-        dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
+            dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError as exc:
+            raise StateCommitUncertain("active pointer replaced; durability unconfirmed") from exc
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -202,6 +209,21 @@ def stop_process(proc: subprocess.Popen | None, grace: float) -> None:
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait(timeout=5)
+
+
+def commit_candidate(state: Path, new_state: dict, proc: subprocess.Popen) -> bool:
+    """On uncertain durability, keep both origins alive for reconciliation."""
+    try:
+        write_state_atomic(state, new_state)
+    except StateCommitUncertain:
+        log("transition_uncertain", reason="active_pointer_replaced_durability_unconfirmed",
+            candidate_pid=proc.pid, candidate_commit=new_state["commit"])
+        return False
+    except (OSError, ValueError) as exc:
+        stop_process(proc, 2)
+        log("transition_refused", reason="state_write_before_replace_failed", error=str(exc))
+        return False
+    return True
 
 
 def promote(args: argparse.Namespace) -> int:
@@ -266,7 +288,8 @@ def promote(args: argparse.Namespace) -> int:
         "health": health,
     }
     # Atomic switch: this is the only moment traffic can move.
-    write_state_atomic(state, new_state)
+    if not commit_candidate(state, new_state, proc):
+        return 4
     log("promoted", app=app, port=candidate_port, commit=release.commit,
         digest=release.digest, previous_port=new_state["previous_port"])
 
@@ -335,7 +358,8 @@ def rollback(args: argparse.Namespace) -> int:
         "rolled_back_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "health": health,
     })
-    write_state_atomic(state, new_state)
+    if not commit_candidate(state, new_state, proc):
+        return 4
     if not drain_origin(current, args.drain_grace):
         log("drain_unconfirmed", reason="origin_identity_or_pidfd_unavailable")
     log("rolled_back", app=app, port=candidate_port, commit=commit)
