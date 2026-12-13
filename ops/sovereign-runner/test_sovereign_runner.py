@@ -9,6 +9,7 @@ acceptance.
 from __future__ import annotations
 
 import hashlib
+import base64
 import importlib.util
 import hmac
 import json
@@ -333,6 +334,127 @@ class BrokerTests(unittest.TestCase):
         api.request.side_effect = OSError("synthetic network outage")
         with self.assertRaises(broker.BrokerError):
             broker.verify_app_main(api, self.commit)
+
+
+class ProvenanceTests(unittest.TestCase):
+    """Real Ed25519 signatures, synthetic role registry and API; no live keys."""
+    def setUp(self):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        spec = importlib.util.spec_from_file_location("broker_provenance", BROKER)
+        self.broker = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.broker)
+        self.private = [Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()]
+        self.ids = [hashlib.sha256(k.public_key().public_bytes(
+            Encoding.DER, PublicFormat.SubjectPublicKeyInfo)).hexdigest() for k in self.private]
+        self.hosts = ["fixture-producer", "fixture-verifier"]
+        self.registries = [self.registry(i) for i in range(2)]
+        self.request = {"repository": self.broker.REPOSITORY, "ref": "refs/heads/main",
+                        "sha": "a" * 40, "bundle_id": "a" * 40 + "-1-1",
+                        "bundle_sha256": "b" * 64}
+        subject = dict(self.request)
+        now = int(time.time()) - 1
+        self.producer = dict(subject, schema=self.broker.PRODUCER_SCHEMA,
+                             host=self.hosts[0], key_id=self.ids[0],
+                             completed_at=now, outcome="PASS")
+        self.verifier = dict(subject, schema=self.broker.VERIFIER_SCHEMA,
+                             host=self.hosts[1], key_id=self.ids[1],
+                             completed_at=now, outcome="PASS",
+                             checks={k: True for k in self.broker.REQUIRED_CHECKS})
+        self.envelopes = self.sign_pair()
+
+    def registry(self, i):
+        from cryptography.exceptions import InvalidSignature
+        registry = mock.Mock()
+        registry.keys = {self.ids[i]: self.private[i].public_key()}
+        registry.hosts = {self.ids[i]: self.hosts[i]}
+        registry.host_of.side_effect = registry.hosts.get
+        def verify(data, signature, key_id):
+            try:
+                registry.keys[key_id].verify(base64.b64decode(signature, validate=True), data)
+                return True
+            except (ValueError, KeyError, InvalidSignature):
+                return False
+        registry.verify.side_effect = verify
+        return registry
+
+    def sign(self, stmt, i):
+        # Encode independently of broker's helper to detect contract mismatch.
+        raw = json.dumps(stmt, sort_keys=True, separators=(",", ":"),
+                         ensure_ascii=False).encode()
+        return {"statement": dict(stmt),
+                "signature": base64.b64encode(self.private[i].sign(raw)).decode()}
+
+    def sign_pair(self):
+        producer = self.sign(self.producer, 0)
+        self.verifier["producer_envelope_sha256"] = self.broker._envelope_digest(producer)
+        verifier = self.sign(self.verifier, 1)
+        self.request["verification_receipt_sha256"] = self.broker._envelope_digest(verifier)
+        return {"producer": producer, "verifier": verifier}
+
+    def verify(self):
+        return self.broker.verify_provenance(self.request, self.envelopes, *self.registries)
+
+    def test_real_ed25519_dual_signatures_bind_release(self):
+        result = self.verify()
+        self.assertEqual(result["producer_key_id"], self.ids[0])
+        self.assertEqual(result["verifier_key_id"], self.ids[1])
+
+    def test_tampered_bundle_and_signature_are_rejected(self):
+        self.request["bundle_sha256"] = "c" * 64
+        with self.assertRaises(self.broker.BrokerError):
+            self.verify()
+        self.request["bundle_sha256"] = "b" * 64
+        self.envelopes["producer"]["signature"] = base64.b64encode(b"x" * 64).decode()
+        with self.assertRaises(self.broker.BrokerError):
+            self.verify()
+
+    def test_self_verification_and_overlapping_registries_are_rejected(self):
+        self.verifier["host"] = self.hosts[0]
+        self.envelopes = self.sign_pair()
+        with self.assertRaises(self.broker.BrokerError):
+            self.verify()
+        self.verifier["host"] = self.hosts[1]
+        self.envelopes = self.sign_pair()
+        self.registries[1].keys[self.ids[0]] = self.private[0].public_key()
+        with self.assertRaises(self.broker.BrokerError):
+            self.verify()
+
+    def test_failed_checks_and_wrong_countersignature_are_rejected(self):
+        self.verifier["checks"]["secret_scan"] = False
+        self.envelopes = self.sign_pair()
+        with self.assertRaises(self.broker.BrokerError):
+            self.verify()
+        self.verifier["checks"]["secret_scan"] = True
+        self.envelopes = self.sign_pair()
+        self.verifier["producer_envelope_sha256"] = "0" * 64
+        envelope = self.sign(self.verifier, 1)
+        self.envelopes["verifier"] = envelope
+        self.request["verification_receipt_sha256"] = self.broker._envelope_digest(envelope)
+        with self.assertRaises(self.broker.BrokerError):
+            self.verify()
+
+    def test_stale_provenance_and_unbound_verifier_digest_are_rejected(self):
+        self.request["verification_receipt_sha256"] = "0" * 64
+        with self.assertRaises(self.broker.BrokerError):
+            self.verify()
+        self.producer["completed_at"] = int(time.time()) - 7200
+        self.envelopes = self.sign_pair()
+        with self.assertRaises(self.broker.BrokerError):
+            self.verify()
+
+    def test_live_broker_rejects_missing_provenance_before_main_lookup(self):
+        key = b"synthetic-authorization-key-for-fixture"
+        request = dict(self.request, expires_at=int(time.time()) + 300)
+        raw = json.dumps(request, sort_keys=True, separators=(",", ":"),
+                         ensure_ascii=True).encode()
+        request["authorization"] = hmac.new(key, self.broker.AUTH_DOMAIN + raw,
+                                            hashlib.sha256).hexdigest()
+        api = mock.Mock()
+        with self.assertRaisesRegex(self.broker.BrokerError, "independently signed"):
+            self.broker.handle_request(request, Path("/unused"), Path("/unused"), "false",
+                                       authorization_key=key, state=Path("/unused"), app_api=api)
+        api.request.assert_not_called()
 
 
 class WorkerTests(unittest.TestCase):
