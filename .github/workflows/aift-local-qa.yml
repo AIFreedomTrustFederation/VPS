@@ -90,6 +90,10 @@
           "run": "/usr/bin/python3 -B ops/artifacts/test_cortex_transfer.py -v"
         },
         {
+          "name": "Verify Cortex local promotion and rollback integrity",
+          "run": "/usr/bin/python3 -B ops/cortex/test_promote.py -v"
+        },
+        {
           "name": "Verify checkout and execution SHA",
           "run": "set -euo pipefail\ntest -n \"${GITHUB_SHA:-}\"\nactual=\"$(git rev-parse HEAD)\"\nif [ \"$actual\" != \"$GITHUB_SHA\" ]; then\n  printf \"%s\\n\" \"Checkout SHA mismatch\" >&2\n  exit 1\nfi\nstatus=\"$(git status --porcelain --untracked-files=normal)\"\nif [ -n \"$status\" ]; then\n  printf \"%s\\n\" \"Checkout is dirty after QA (file names only):\" \"$status\" >&2\nfi\ntest -z \"$status\""
         }
