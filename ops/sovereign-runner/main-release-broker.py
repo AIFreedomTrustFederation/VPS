@@ -32,7 +32,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import stat
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import hmac
 import json
@@ -256,7 +256,7 @@ def _release_lock(state: Path):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             _fail("another release is in progress")
-        yield
+        yield fd
     finally:
         os.close(fd)
 
@@ -436,7 +436,7 @@ def _publish_environment(extra: dict[str, str] | None) -> dict[str, str]:
     return env
 
 
-def stage_verified_bundle(staging: Path, target: Path, commit: str, state: Path) -> dict:
+def stage_verified_bundle(staging: Path, target: Path, commit: str, state: Path, lock_fd: int) -> dict:
     """Fixed adapter to existing Cortex staging; no shell or route activation.
 
     The target and its ancestry must be trusted, separate from active origins.
@@ -451,16 +451,17 @@ def stage_verified_bundle(staging: Path, target: Path, commit: str, state: Path)
     if not report.is_file() or report.is_symlink() or report.stat().st_size > 8 * 1024 * 1024:
         _fail("missing or unsafe preflight report")
     report_hash = _sha256_file(report)
-    with _release_lock(target):
-        result = subprocess.run(
-            [sys.executable, "-I", "-B", str(script), str(staging), str(target), commit, report_hash],
-            env={"PATH": os.defpath, "LANG": "C.UTF-8"},
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, check=False, timeout=120,
-        )
-        expected = target / (commit + "-" + report_hash)
-        if result.returncode != 0 or result.stdout.strip() != str(expected) or not expected.is_dir() or expected.is_symlink():
-            _fail("Cortex staging rejected; reconcile before retry")
+    # Inherit the already held lock into the fixed child so parent death does
+    # not let another staging attempt proceed while that child is still writing.
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", str(script), str(staging), str(target), commit, report_hash],
+        env={"PATH": os.defpath, "LANG": "C.UTF-8"},
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        pass_fds=(lock_fd,), text=True, check=False, timeout=120,
+    )
+    expected = target / (commit + "-" + report_hash)
+    if result.returncode != 0 or result.stdout.strip() != str(expected) or not expected.is_dir() or expected.is_symlink():
+        _fail("Cortex staging rejected; reconcile before retry")
     return {"staged_path": str(expected), "preflight_sha256": report_hash,
             "outcome": "STAGED_NOT_PUBLISHED", "release_authorized": False}
 
@@ -526,13 +527,16 @@ def handle_request(
             _fail("staging cannot accept a publish command or publish credentials")
         if stage_store.resolve().is_relative_to(store.resolve()) or store.resolve().is_relative_to(stage_store.resolve()):
             _fail("staging and incoming bundle stores must not overlap")
+    elif not isinstance(publish_command, str) or not publish_command.strip():
+        _fail("fixture publish command must not be blank")
     main_tip = check_main()
     bundle, actual = verify_bundle(store, bundle_id, expected, digest_script)
 
     # Stage a fresh private copy.  The immutable store entry is never replaced
     # or executed in place.
     try:
-        with _release_lock(state), tempfile.TemporaryDirectory(prefix="aift-broker-") as tmp:
+        with _release_lock(state), (_release_lock(stage_store) if stage_store is not None
+                                    else nullcontext()) as stage_lock_fd, tempfile.TemporaryDirectory(prefix="aift-broker-") as tmp:
             staging = Path(tmp) / "bundle"
             shutil.copytree(bundle, staging, symlinks=True)
             staged_digest = _digest(digest_script, staging)
@@ -541,15 +545,17 @@ def handle_request(
             marker = staging / "commit.txt"
             if not marker.is_file() or marker.is_symlink() or marker.read_bytes() != (commit + "\n").encode():
                 _fail("bundle commit marker mismatch")
+            clean_env = _publish_environment(publish_env)
+            clean_env["HOME"] = tmp
+            # Network lookup can take longer than the remaining validity.
+            # Both locks are held before the final freshness check/reservation.
+            check_main()
             verify_authorization(request, authorization_key)
             if not fixture_mode:
                 provenance_summary = verify_provenance(request, provenance, producer_keys, verifier_keys)
-            check_main()
-            clean_env = _publish_environment(publish_env)
-            clean_env["HOME"] = tmp
             _reserve_release(state, commit, request)
             if stage_store is not None:
-                staged = stage_verified_bundle(staging, stage_store, commit, state)
+                staged = stage_verified_bundle(staging, stage_store, commit, state, stage_lock_fd)
                 receipt = {"schema": "aift.cortex.broker-stage-receipt.v1",
                            "repository": repository, "commit": commit,
                            "bundle_id": bundle_id, "bundle_sha256": expected,
@@ -765,8 +771,19 @@ def main(argv: list[str] | None = None) -> int:
         return 4
 
     if args.out:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        try:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            # A requested receipt copy must not replace prior evidence.
+            fd = os.open(args.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+        except OSError:
+            print(json.dumps({"event": "receipt_copy_failed_after_completed_attempt",
+                              "action": "recover completed receipt from stdout; do not retry"}),
+                  file=sys.stderr)
+            return 5
     return 0
 
 
