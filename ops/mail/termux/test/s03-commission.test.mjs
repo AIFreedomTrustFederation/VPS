@@ -1,4 +1,4 @@
-// S0.3 regression checks for commissioning integrity.
+// S0.3 / S0.9 regression checks for commissioning integrity.
 // These verify the source contract of aift-mail-commission-fiam.sh rather than
 // re-implementing its logic. They fail if the false-success paths return.
 import { test } from 'node:test';
@@ -13,13 +13,15 @@ const script = readFileSync(join(here, '../../scripts/aift-mail-commission-fiam.
 test('TLS socket response alone does not set LOCALLY_ACCEPTED', () => {
   assert.doesNotMatch(script, /openssl s_client.*LOCALLY_ACCEPTED/);
   assert.match(script, /verify_local_imap/);
-  assert.match(script, /IMAP auth \+ UIDPLUS/);
+  assert.match(script, /UIDPLUS/);
+  assert.match(script, /UIDVALIDITY/);
 });
 
 test('secret upload does not set PRODUCTION_COMMISSIONED or the verified variable', () => {
-  assert.doesNotMatch(script, /FIAM_INBOX_COMMISSIONED/);
-  assert.doesNotMatch(script, /PRODUCTION_COMMISSIONED/);
-  assert.match(script, /Verified flag deliberately left unset/);
+  // The script may read the flag; it must not set it to verified.
+  assert.doesNotMatch(script, /FIAM_INBOX_COMMISSIONED.*=.*verified/);
+  assert.doesNotMatch(script, /STATE="PRODUCTION_COMMISSIONED"/);
+  assert.match(script, /Verified flag left unset/);
 });
 
 test('loopback host is refused for production upload unless explicitly overridden', () => {
@@ -30,6 +32,7 @@ test('loopback host is refused for production upload unless explicitly overridde
 test('states are only advanced by the documented checks', () => {
   assert.match(script, /STATE="PREPARED"/);
   assert.match(script, /STATE="LOCALLY_ACCEPTED"/);
+  assert.match(script, /STATE="ISOLATED_PROTOCOL_ACCEPTED"/);
   // HOSTED and PRODUCTION are not claimed by this script
   assert.doesNotMatch(script, /STATE="HOSTED_ACCEPTED"/);
   assert.doesNotMatch(script, /STATE="PRODUCTION_COMMISSIONED"/);
@@ -40,4 +43,15 @@ test('Google is not the default SMTP probe', () => {
   assert.doesNotMatch(preflight, /gmail-smtp-in/);
   assert.doesNotMatch(preflight, /smtp\.gmail\.com/);
   assert.match(preflight, /not_configured/);
+});
+
+test('receipt validation rejects future dates and nonpositive UIDVALIDITY', () => {
+  assert.match(script, /if ft > now/);
+  assert.match(script, /uv <= 0/);
+  assert.match(script, /REQUIRED_CHECKS/);
+});
+
+test('port upload is fatal and partial secret upload is refused', () => {
+  assert.match(script, /PORT secret failed/);
+  assert.match(script, /commissioning flag cannot be reliably determined/);
 });
