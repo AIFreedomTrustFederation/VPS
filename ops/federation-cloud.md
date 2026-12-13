@@ -214,3 +214,56 @@ host blocker in section 7 still stands (no resolvable `vps.aifreedomtrust.com`,
 no recorded SSH user/IP, local terminal backend). Real isolation, worker
 enrollment, host restart, interrupted build and production acceptance require
 authorized VPS access; no paid service is activated.
+
+### 8.1 Security correction candidate (PR #76; not commissioned)
+
+The original section above describes the merged #75 baseline. PR #76 supersedes
+its execution assumptions, but is **not** live infrastructure.
+
+- `worker.py`: explicit job identity, contained relative paths, allowlisted
+  environment, non-root systemd service configuration, service-owned deadline
+  and cgroup kill policy. Fixture mode is not a sandbox. Workspaces are retained
+  if systemd stop cannot be confirmed; failed jobs do not export artifacts.
+  Receipts are owner-private, atomic and non-overwriting.
+- `main-release-broker.py`: publication is explicitly disabled unless the
+  operator supplies `--enable-publish`. A separate verifier authorization
+  key must authenticate the exact repository/ref/source SHA/bundle ID/bundle
+  SHA-256/verification receipt digest/expiry. The key is read from an
+  owner-private file, not argv. The broker holds an exclusive local release lock
+  and fsyncs a per-commit reservation before attempting publication. A failed
+  or interrupted attempt must be reconciled by an operator; do not delete
+  reservations automatically or interpret an absent receipt as proof that no
+  external effect occurred.
+- The live main lookup reuses the existing AIFT-OS Federation App client
+  (App 5861093) at reviewed source checkpoint
+  `4091519872a7f7a63def8ebe98d1ff50b5f1b48e`. The broker requires an
+  operator-managed, clean, pinned AIFT-OS checkout via `--aift-os-root` and
+  its existing owner-private PEM via `--app-key-file`. The client requests
+  the existing READ permission profile for Cortex only, verifies installation
+  and token scope, and the broker re-reads exact main before publish. It does
+  not grant the worker the PEM or a write token. Do not place the checkout,
+  PEM, authorization key, broker state or bundle store under build-controlled
+  paths.
+- `--fixture-mode --repo-url /absolute/local/test/repo` is for regression
+  tests only. Live mode rejects remote overrides; fixture mode rejects App and
+  publish credential files and emits an explicitly fixture-only receipt.
+  `--authorization-key-file` and `--state` are required in both modes.
+  The state directory must already exist and be owner-private.
+- Local QA explicitly runs `python3 -B -m unittest discover -s
+  ops/sovereign-runner -p 'test_sovereign_runner.py' -v`. App-ref tests use
+  a fake API, not live installation authentication. The 28-test predecessor
+  at `926e7d4c` passed both hosted workflows (49057642156 and 49057642219);
+  the App adapter increment adds three regression methods, and requires new
+  exact-head QA and independent review.
+
+The existing AIFT-OS evidence framework supports enrolled producer keys,
+distinct verifier signatures and append-only receipts. The current broker
+authorization HMAC binds an asserted verification receipt digest; it does
+**not** establish that the actual bundle was independently built, verified
+and countersigned. Integrating and commissioning that verifier/issuer, the
+existing App controller and Cortex PR #33 remains a release gate. A signed
+request alone, a local fixture receipt or a green source check does not
+authorize production. Do not register the privileged Cortex runner, enable
+publication, activate billing, or provision production secrets to this candidate
+until the security, physical host, exact bundle provenance, protected main,
+independent acceptance and operator authorization gates are met.
