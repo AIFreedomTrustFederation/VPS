@@ -107,7 +107,7 @@ def unit_command(args, account, unit):
     # The service manager parses ReadWritePaths as a list; fail closed rather
     # than accidentally granting writes to a different path. Requires v254+.
     cache = str(args.npm_cache)
-    require(not any(c.isspace() or c in '"\\:%' for c in cache),
+    require(not any(c == chr(39) or c.isspace() or c in '"\\:%' for c in cache),
             "unsupported character in verifier cache path")
     # No shell, no caller-selected executable, no secret environment.
     return [
