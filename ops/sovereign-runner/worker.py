@@ -7,9 +7,9 @@ the trusted release broker: untrusted build code never sees the broker, the
 immutable bundle store or Cloudflare credentials.
 
 Isolation modes:
-  auto   use systemd-run when available, then unshare -n when available; if a
-         required isolation cannot be established, fail closed.
-  on     require systemd-run and unshare -n; refuse to run without them.
+  auto   require the same systemd execution boundary as on; fail closed otherwise.
+  on     require systemd-run and unshare availability and a non-root worker;
+         actual host isolation must be independently commissioned.
   off    plain subprocess with rlimits only (explicit, documented, for local
          fixtures and debugging; never the default for untrusted builds).
 
@@ -51,6 +51,7 @@ DEFAULT_CPU_QUOTA = "100%"
 DEFAULT_MEMORY_MAX = "4G"
 DEFAULT_PIDS_MAX = 512
 LOG_MODE = 0o600
+JOB_ENV_ALLOWLIST = frozenset({"CI", "SOURCE_DATE_EPOCH"})
 
 
 class WorkerError(Exception):
@@ -76,6 +77,37 @@ def _sha256_file(path: Path) -> str:
 def _require_regular(path: Path, label: str) -> None:
     if path.is_symlink() or not path.is_file():
         _fail(f"{label} must be a regular file: {path}")
+
+
+def _contained(root: Path, relative: str) -> Path:
+    """Reject absolute paths, parent traversal and symlink components."""
+    path = Path(relative)
+    if path.is_absolute() or ".." in path.parts or "\x00" in relative:
+        _fail("path must remain within the assigned workspace")
+    if root.is_symlink() or not root.is_dir():
+        _fail("workspace root must be a real directory")
+    current = root
+    for part in path.parts:
+        current = current / part
+        if current.is_symlink():
+            _fail("symlink components are not permitted")
+    if not current.resolve().is_relative_to(root.resolve()):
+        _fail("path must remain within the assigned workspace")
+    return current
+
+
+def _job_environment(workspace: Path, supplied: dict[str, str] | None) -> dict[str, str]:
+    """Construct a fresh environment; do not inherit host credentials."""
+    result = {"PATH": os.defpath, "HOME": str(workspace),
+              "TMPDIR": str(workspace), "LANG": "C.UTF-8"}
+    if supplied is not None:
+        if not isinstance(supplied, dict) or any(
+            key not in JOB_ENV_ALLOWLIST or not isinstance(value, str) or "\x00" in value
+            for key, value in supplied.items()
+        ):
+            _fail("job environment contains an unauthorized variable or value")
+        result.update(supplied)
+    return result
 
 
 def _parse_limits(job: dict[str, Any]) -> tuple[str, str, int, float]:
@@ -133,6 +165,8 @@ def _systemd_command(
     cpu: str,
     memory: str,
     pids: int,
+    cwd: Path,
+    env: dict[str, str],
 ) -> list[str]:
     unit = f"aift-worker-{job_id}"
     return [
@@ -140,16 +174,22 @@ def _systemd_command(
         "--property", f"MemoryMax={memory}",
         "--property", f"CPUQuota={cpu}",
         "--property", f"TasksMax={pids}",
+        "--property", f"User={os.geteuid()}",
+        "--property", f"Group={os.getegid()}",
+        "--property", f"WorkingDirectory={cwd}",
+        "--property", "NoNewPrivileges=yes",
         "--property", "PrivateNetwork=yes",
         "--property", "ProtectSystem=strict",
         "--property", "PrivateTmp=yes",
         "--property", f"ReadWritePaths={workspace}",
         "--",
-        "/bin/bash", "-lc", command,
+        "/usr/bin/env", "-i", *[f"{k}={v}" for k, v in env.items()],
+        "/bin/bash", "--noprofile", "--norc", "-c", command,
     ]
 
 
 def _run_job(
+    job_id: str,
     command: str,
     workspace: Path,
     cwd_rel: str | None,
@@ -161,13 +201,8 @@ def _run_job(
     pids: int,
     log_path: Path,
 ) -> tuple[int, dict[str, Any]]:
-    run_env = os.environ.copy()
-    if env:
-        run_env.update({str(k): str(v) for k, v in env.items()})
-    # Drop the worker's own broker credentials if a caller exported them.
-    run_env.pop("AIFT_BROKER_SECRET", None)
-    run_env.pop("AIFT_BROKER_HOOK_SECRET", None)
-    cwd = workspace / cwd_rel if cwd_rel else workspace
+    run_env = _job_environment(workspace, env)
+    cwd = _contained(workspace, cwd_rel or ".")
     if not cwd.is_dir():
         _fail(f"job cwd does not exist: {cwd_rel!r}")
 
@@ -178,10 +213,11 @@ def _run_job(
 
     use_systemd = isolation in {"auto", "on"} and _systemd_available()
     use_unshare = isolation in {"auto", "on"} and _unshare_available()
-    if isolation == "on" and not (use_systemd and use_unshare):
-        _fail("isolation=on requires systemd-run and unshare -n")
-    if isolation == "auto" and not use_systemd and not use_unshare:
-        _fail("isolation=auto cannot establish systemd-run or unshare isolation")
+    if isolation != "off":
+        if not (use_systemd and use_unshare):
+            _fail("isolated execution requires systemd-run and unshare availability")
+        if os.geteuid() == 0:
+            _fail("isolated jobs must use a dedicated non-root worker account")
 
     if use_systemd:
         cmd = _systemd_command(
@@ -191,6 +227,8 @@ def _run_job(
             cpu=cpu,
             memory=memory,
             pids=pids,
+            cwd=cwd,
+            env=run_env,
         )
         # systemd-run --pipe captures stdout/stderr; unshare is not layered
         # because systemd-run already provides PrivateNetwork=yes.  If
@@ -203,16 +241,14 @@ def _run_job(
             )
         return result.returncode, {"executor": "systemd-run"}
 
-    # Plain fallback: unshare -n when requested and available.
-    cmd = ["/bin/bash", "-lc", command]
-    if use_unshare:
-        cmd = ["unshare", "-n", "--", "/bin/bash", "-lc", command]
+    # Explicit fixture mode only; not a security boundary.
+    cmd = ["/bin/bash", "--noprofile", "--norc", "-c", command]
     with log_path.open("ab") as log:
         result = subprocess.run(
             cmd, cwd=cwd, env=run_env, stdout=log, stderr=subprocess.STDOUT,
             text=True, timeout=timeout, preexec_fn=preexec, check=False,
         )
-    return result.returncode, {"executor": "unshare" if use_unshare else "subprocess"}
+    return result.returncode, {"executor": "subprocess"}
 
 
 def _copy_artifacts(
@@ -221,22 +257,35 @@ def _copy_artifacts(
     requested: list[str] | None,
 ) -> list[dict[str, Any]]:
     if requested is None:
-        paths = [p for p in workspace.rglob("*") if p.is_file() and not p.is_symlink()]
+        paths = []
+        for entry in workspace.rglob("*"):
+            path = _contained(workspace, entry.relative_to(workspace).as_posix())
+            if path.is_file():
+                paths.append(path)
+            elif not path.is_dir():
+                _fail("artifact tree contains a non-regular file")
     else:
         paths = []
         for rel in requested:
-            path = workspace / rel
+            path = _contained(workspace, rel)
             if path.is_symlink() or not path.is_file():
                 _fail(f"artifact is not a regular file: {rel}")
             paths.append(path)
     artifact_out.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if artifact_out.is_symlink():
+        _fail("artifact output root must not be a symlink")
     copied: list[dict[str, Any]] = []
     for path in sorted(paths, key=lambda p: p.as_posix()):
         rel = path.relative_to(workspace).as_posix()
-        target = artifact_out / rel
+        target = _contained(artifact_out, rel)
         target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        shutil.copy2(path, target)
-        os.chmod(target, 0o600)
+        target = _contained(artifact_out, rel)
+        # Never replace an existing artifact or follow the final symlink.
+        source_fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(source_fd, "rb") as source:
+            target_fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(target_fd, "wb") as destination:
+                shutil.copyfileobj(source, destination)
         copied.append({
             "path": rel,
             "sha256": _sha256_file(target),
@@ -253,6 +302,8 @@ def handle_job(job: dict[str, Any], workspace_root: Path, artifact_out: Path, re
     command = job.get("command")
     if not isinstance(job_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", job_id):
         _fail("job_id must be 1..128 chars of [A-Za-z0-9._-]")
+    if job_id in {".", ".."}:
+        _fail("job_id cannot designate the workspace root or parent")
     job_id_str = job_id
     if not isinstance(command, str) or not command.strip():
         _fail("command must be a non-empty string")
@@ -272,12 +323,14 @@ def handle_job(job: dict[str, Any], workspace_root: Path, artifact_out: Path, re
     workspace.mkdir(parents=True, mode=0o700)
     log_path = workspace_root / f"{job_id_str}.log"
     log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    log_path.touch(mode=LOG_MODE)
+    fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, LOG_MODE)
+    os.close(fd)
     started = _now()
     executor = "subprocess"
     exit_code: int | None = None
     try:
         exit_code, executor_info = _run_job(
+            job_id=job_id_str,
             command=command_str,
             workspace=workspace,
             cwd_rel=cwd_rel_str,
@@ -354,6 +407,9 @@ def handle_job(job: dict[str, Any], workspace_root: Path, artifact_out: Path, re
         return receipt
     except Exception as exc:  # noqa: BLE001
         _fail(f"worker failed: {type(exc).__name__}: {exc}")
+    finally:
+        if not keep_workspace:
+            shutil.rmtree(workspace, ignore_errors=True)
 
 
 def main(argv: list[str] | None = None) -> int:
