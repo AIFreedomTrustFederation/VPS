@@ -68,14 +68,11 @@ test('failed IMAP acceptance does not authorize secret uploads or flag mutation'
   mkdirSync(secrets, { recursive: true });
   mkdirSync(cfg, { recursive: true });
   mkdirSync(evidence, { recursive: true });
-  writeFileSync(join(cfg, 'domains.conf'), 'existing: {}
-', { mode: 0o600 });
-  writeFileSync(join(cfg, 'mox.conf'), '# stub
-', { mode: 0o600 });
-  // Stubs: mox succeeds on config test and setaccountpassword; python3 fails IMAP; gh logs calls.
+  writeFileSync(join(cfg, 'domains.conf'), 'existing: {}\n', { mode: 0o600 });
+  writeFileSync(join(cfg, 'mox.conf'), '# stub\n', { mode: 0o600 });
   makeStub(bin, 'mox', '#!/bin/sh\nexit 0\n');
   makeStub(bin, 'openssl', '#!/bin/sh\necho stubsecret\n');
-  makeStub(bin, 'python3', '#!/bin/sh\nexit 1\n'); // force IMAP verification failure
+  makeStub(bin, 'python3', '#!/bin/sh\nexit 1\n');
   makeStub(bin, 'gh', `#!/bin/sh\necho "$*" >> "${ghLog}"\nexit 0\n`);
   const env = {
     ...process.env,
@@ -89,11 +86,7 @@ test('failed IMAP acceptance does not authorize secret uploads or flag mutation'
     AIFT_REQUIRE_LOCAL_ACCEPTANCE: '1',
   };
   const result = spawnSync('bash', [scriptPath, '--upload'], { env, encoding: 'utf8', timeout: 20000 });
-  // Must fail closed (nonzero) because local acceptance was not reached.
   assert.notEqual(result.status, 0);
-  const calls = readFileSync(ghLog, 'utf8').catch?.() ?? '';
-  // gh must not have been invoked for secret set or variable set.
-  // (The script dies before upload when state is not LOCALLY_ACCEPTED.)
   const log = (() => { try { return readFileSync(ghLog, 'utf8'); } catch { return ''; } })();
   assert.doesNotMatch(log, /secret set/);
   assert.doesNotMatch(log, /variable set/);
