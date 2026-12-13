@@ -7,9 +7,9 @@ the trusted release broker: untrusted build code never sees the broker, the
 immutable bundle store or Cloudflare credentials.
 
 Isolation modes:
-  auto   use systemd-run when available, then unshare -n when available; if a
-         required isolation cannot be established, fail closed.
-  on     require systemd-run and unshare -n; refuse to run without them.
+  auto   require the same systemd execution boundary as on; fail closed otherwise.
+  on     require systemd-run and unshare availability and a non-root worker;
+         actual host isolation must be independently commissioned.
   off    plain subprocess with rlimits only (explicit, documented, for local
          fixtures and debugging; never the default for untrusted builds).
 
@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import resource
@@ -42,8 +43,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import stat
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, NoReturn, Callable
 
 SCHEMA = "aift.worker-receipt.v1"
 DEFAULT_TIMEOUT = 3600
@@ -51,10 +53,106 @@ DEFAULT_CPU_QUOTA = "100%"
 DEFAULT_MEMORY_MAX = "4G"
 DEFAULT_PIDS_MAX = 512
 LOG_MODE = 0o600
+JOB_ENV_ALLOWLIST = frozenset({"CI", "SOURCE_DATE_EPOCH"})
 
 
 class WorkerError(Exception):
     """A job was rejected or could not be isolated; no receipt was written."""
+
+
+class WorkerInterrupted(Exception):
+    """A shutdown signal interrupted execution."""
+
+
+class CleanupUnconfirmed(WorkerError):
+    """Do not remove a workspace when a systemd workload may still be active."""
+
+
+class Shutdown:
+    """CLI signal gate: after confirmed execution, finish one terminal outcome.
+
+    Signals during execution/stop still interrupt. Once finalization starts,
+    defer SIGINT/SIGTERM until the CLI returns its committed receipt outcome.
+    SIGKILL, host loss and I/O failures remain operator recovery cases.
+    """
+    def __init__(self):
+        self.finalizing = False
+
+    def begin_finalization(self):
+        self.finalizing = True
+
+    def interrupt(self, signum: int, frame: Any) -> None:
+        if not self.finalizing:
+            raise WorkerInterrupted(f"signal {signum}")
+
+
+def _write_receipt(path: Path, receipt: dict[str, Any]) -> None:
+    """Publish an owner-private receipt atomically, without replacing old evidence."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, temp = tempfile.mkstemp(prefix=".receipt-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(receipt, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(temp, path)
+        try:
+            dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError as exc:
+            raise CleanupUnconfirmed("receipt linked but durability unconfirmed; reconcile retained workspace") from exc
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
+def _stop_process_group(proc: subprocess.Popen) -> None:
+    # The fixture is not a sandbox; kill its process group even after the
+    # foreground shell has exited. Daemons that escape the group are outside
+    # this mode's guarantees. Production requires cgroup-level supervision.
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait(timeout=10)
+
+
+def _stop_systemd_unit(unit: str, env: dict[str, str]) -> None:
+    # A terminated systemd-run client is not proof that its service stopped.
+    # Refuse cleanup/receipt on uncertain stop, retaining workspace for recovery.
+    try:
+        result = subprocess.run(["systemctl", "stop", unit + ".service"],
+                                env=env, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=20, check=False)
+        if result.returncode != 0:
+            raise CleanupUnconfirmed("systemd stop was not confirmed; reconcile retained workspace")
+    except (OSError, subprocess.TimeoutExpired, WorkerInterrupted, KeyboardInterrupt) as exc:
+        raise CleanupUnconfirmed("systemd stop was not confirmed; reconcile retained workspace") from exc
+
+
+def _terminal_systemd_result(unit: str, env: dict[str, str]) -> str | None:
+    """Read a retained failed unit before stopping/collecting it."""
+    try:
+        result = subprocess.run(
+            ["systemctl", "show", unit + ".service",
+             "--property=LoadState,ActiveState,SubState,Result,MainPID,ControlPID"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, timeout=10, check=False,
+        )
+        if result.returncode != 0:
+            return None
+        fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+        if (fields.get("LoadState") != "loaded" or fields.get("ActiveState") not in {"failed", "inactive"}
+                or fields.get("MainPID") != "0" or fields.get("ControlPID") != "0"):
+            return None
+        outcome = fields.get("Result")
+        return outcome if outcome in {"timeout", "exit-code", "signal", "core-dump", "oom-kill",
+                                       "resources", "watchdog", "start-limit-hit", "protocol"} else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
 
 
 def _fail(message: str) -> NoReturn:
@@ -78,6 +176,37 @@ def _require_regular(path: Path, label: str) -> None:
         _fail(f"{label} must be a regular file: {path}")
 
 
+def _contained(root: Path, relative: str) -> Path:
+    """Reject absolute paths, parent traversal and symlink components."""
+    path = Path(relative)
+    if path.is_absolute() or ".." in path.parts or "\x00" in relative:
+        _fail("path must remain within the assigned workspace")
+    if root.is_symlink() or not root.is_dir():
+        _fail("workspace root must be a real directory")
+    current = root
+    for part in path.parts:
+        current = current / part
+        if current.is_symlink():
+            _fail("symlink components are not permitted")
+    if not current.resolve().is_relative_to(root.resolve()):
+        _fail("path must remain within the assigned workspace")
+    return current
+
+
+def _job_environment(workspace: Path, supplied: dict[str, str] | None) -> dict[str, str]:
+    """Construct a fresh environment; do not inherit host credentials."""
+    result = {"PATH": os.defpath, "HOME": str(workspace.resolve()),
+              "TMPDIR": str(workspace.resolve()), "LANG": "C.UTF-8"}
+    if supplied is not None:
+        if not isinstance(supplied, dict) or any(
+            key not in JOB_ENV_ALLOWLIST or not isinstance(value, str) or "\x00" in value
+            for key, value in supplied.items()
+        ):
+            _fail("job environment contains an unauthorized variable or value")
+        result.update(supplied)
+    return result
+
+
 def _parse_limits(job: dict[str, Any]) -> tuple[str, str, int, float]:
     cpu = str(job.get("cpu_quota", DEFAULT_CPU_QUOTA))
     memory = str(job.get("memory_max", DEFAULT_MEMORY_MAX))
@@ -89,7 +218,7 @@ def _parse_limits(job: dict[str, Any]) -> tuple[str, str, int, float]:
         _fail("memory_max must be a systemd size such as 2G")
     if pids < 1 or pids > 65536:
         _fail("pids_max must be 1..65536")
-    if timeout <= 0 or timeout > 86400:
+    if not math.isfinite(timeout) or timeout < 1 or timeout > 86400:
         _fail("timeout must be 1..86400 seconds")
     return cpu, memory, pids, timeout
 
@@ -133,23 +262,44 @@ def _systemd_command(
     cpu: str,
     memory: str,
     pids: int,
+    cwd: Path,
+    env: dict[str, str],
+    timeout: float,
 ) -> list[str]:
     unit = f"aift-worker-{job_id}"
     return [
-        "systemd-run", "--quiet", "--pipe", "--collect", "--unit", unit,
+        "systemd-run", "--quiet", "--pipe", "--wait", "--expand-environment=no", "--unit", unit,
+        "--property", f"RuntimeMaxSec={math.ceil(timeout)}s",
+        "--property", "TimeoutStopSec=5s",
+        "--property", "KillMode=control-group",
+        "--property", "SendSIGKILL=yes",
+        "--property", "Restart=no",
         "--property", f"MemoryMax={memory}",
         "--property", f"CPUQuota={cpu}",
         "--property", f"TasksMax={pids}",
+        "--property", f"User={os.geteuid()}",
+        "--property", f"Group={os.getegid()}",
+        "--property", f"WorkingDirectory={cwd}",
+        "--property", "NoNewPrivileges=yes",
         "--property", "PrivateNetwork=yes",
         "--property", "ProtectSystem=strict",
+        "--property", "ProtectHome=yes",
+        "--property", "PrivateDevices=yes",
+        "--property", "ProtectKernelTunables=yes",
+        "--property", "ProtectKernelModules=yes",
+        "--property", "ProtectControlGroups=yes",
+        "--property", "RestrictSUIDSGID=yes",
+        "--property", "CapabilityBoundingSet=",
         "--property", "PrivateTmp=yes",
         "--property", f"ReadWritePaths={workspace}",
         "--",
-        "/bin/bash", "-lc", command,
+        "/usr/bin/env", "-i", *[f"{k}={v}" for k, v in env.items()],
+        "/bin/bash", "--noprofile", "--norc", "-c", command,
     ]
 
 
 def _run_job(
+    job_id: str,
     command: str,
     workspace: Path,
     cwd_rel: str | None,
@@ -161,13 +311,8 @@ def _run_job(
     pids: int,
     log_path: Path,
 ) -> tuple[int, dict[str, Any]]:
-    run_env = os.environ.copy()
-    if env:
-        run_env.update({str(k): str(v) for k, v in env.items()})
-    # Drop the worker's own broker credentials if a caller exported them.
-    run_env.pop("AIFT_BROKER_SECRET", None)
-    run_env.pop("AIFT_BROKER_HOOK_SECRET", None)
-    cwd = workspace / cwd_rel if cwd_rel else workspace
+    run_env = _job_environment(workspace, env)
+    cwd = _contained(workspace, cwd_rel or ".")
     if not cwd.is_dir():
         _fail(f"job cwd does not exist: {cwd_rel!r}")
 
@@ -178,12 +323,18 @@ def _run_job(
 
     use_systemd = isolation in {"auto", "on"} and _systemd_available()
     use_unshare = isolation in {"auto", "on"} and _unshare_available()
-    if isolation == "on" and not (use_systemd and use_unshare):
-        _fail("isolation=on requires systemd-run and unshare -n")
-    if isolation == "auto" and not use_systemd and not use_unshare:
-        _fail("isolation=auto cannot establish systemd-run or unshare isolation")
+    if isolation != "off":
+        if not (use_systemd and use_unshare):
+            _fail("isolated execution requires systemd-run and unshare availability")
+        if os.geteuid() == 0:
+            _fail("isolated jobs must use a dedicated non-root worker account")
 
     if use_systemd:
+        # systemd property values are parsed; ambiguous paths are not accepted.
+        workspace = workspace.resolve()
+        cwd = cwd.resolve()
+        if any(c == chr(39) or c.isspace() or c in '"\\:%' for c in str(workspace) + str(cwd)):
+            _fail("isolated workspace path contains unsupported property characters")
         cmd = _systemd_command(
             job_id=job_id,
             workspace=workspace,
@@ -191,68 +342,147 @@ def _run_job(
             cpu=cpu,
             memory=memory,
             pids=pids,
+            cwd=cwd,
+            env=run_env,
+            timeout=timeout,
         )
-        # systemd-run --pipe captures stdout/stderr; unshare is not layered
-        # because systemd-run already provides PrivateNetwork=yes.  If
-        # unshare is available but systemd is not, isolation=auto falls back
-        # only when explicitly allowed by the caller's mode.
-        with log_path.open("ab") as log:
-            result = subprocess.run(
-                cmd, cwd=workspace, env=run_env, stdout=log, stderr=subprocess.STDOUT,
-                text=True, timeout=timeout, preexec_fn=preexec, check=False,
-            )
+        # The service deadline and cgroup kill policy survive client loss.
+        # PrivateTmp/ProtectHome require a commissioned dedicated workspace
+        # outside hidden home/tmp mounts, e.g. under /var/lib on the worker.
+        try:
+            with log_path.open("ab") as log:
+                result = subprocess.run(
+                    cmd, cwd=workspace, env=run_env, stdout=log, stderr=subprocess.STDOUT,
+                    text=True, timeout=timeout + 15, check=False,
+                )
+        except (subprocess.TimeoutExpired, WorkerInterrupted, KeyboardInterrupt, OSError):
+            _stop_systemd_unit(f"aift-worker-{job_id}", run_env)
+            raise
+        # The job ID is reserved by its exclusive log before launch. A nonzero
+        # wait-client result alone cannot prove this service has stopped.
+        if result.returncode != 0:
+            unit = f"aift-worker-{job_id}"
+            # Failed units are retained by default (no --collect) so Result
+            # remains observable. Stop even if observation is interrupted.
+            try:
+                outcome = _terminal_systemd_result(unit, run_env)
+            finally:
+                _stop_systemd_unit(unit, run_env)
+            if outcome is None:
+                raise CleanupUnconfirmed("terminal systemd result unconfirmed; reconcile retained workspace")
+            if outcome == "timeout":
+                raise subprocess.TimeoutExpired(cmd, timeout)
         return result.returncode, {"executor": "systemd-run"}
 
-    # Plain fallback: unshare -n when requested and available.
-    cmd = ["/bin/bash", "-lc", command]
-    if use_unshare:
-        cmd = ["unshare", "-n", "--", "/bin/bash", "-lc", command]
+    # Explicit fixture mode only; not a security boundary.
+    cmd = ["/bin/bash", "--noprofile", "--norc", "-c", command]
     with log_path.open("ab") as log:
-        result = subprocess.run(
+        proc = subprocess.Popen(
             cmd, cwd=cwd, env=run_env, stdout=log, stderr=subprocess.STDOUT,
-            text=True, timeout=timeout, preexec_fn=preexec, check=False,
+            text=True, start_new_session=True, preexec_fn=preexec,
         )
-    return result.returncode, {"executor": "unshare" if use_unshare else "subprocess"}
+        try:
+            code = proc.wait(timeout=timeout)
+        finally:
+            _stop_process_group(proc)
+    return code, {"executor": "subprocess"}
 
 
 def _copy_artifacts(
     workspace: Path,
     artifact_out: Path,
     requested: list[str] | None,
+    receipt_out: Path | None = None,
 ) -> list[dict[str, Any]]:
     if requested is None:
-        paths = [p for p in workspace.rglob("*") if p.is_file() and not p.is_symlink()]
+        paths = []
+        for entry in workspace.rglob("*"):
+            path = _contained(workspace, entry.relative_to(workspace).as_posix())
+            if path.is_file():
+                paths.append(path)
+            elif not path.is_dir():
+                _fail("artifact tree contains a non-regular file")
     else:
         paths = []
         for rel in requested:
-            path = workspace / rel
+            path = _contained(workspace, rel)
             if path.is_symlink() or not path.is_file():
                 _fail(f"artifact is not a regular file: {rel}")
             paths.append(path)
     artifact_out.mkdir(parents=True, exist_ok=True, mode=0o700)
-    copied: list[dict[str, Any]] = []
+    if artifact_out.is_symlink():
+        _fail("artifact output root must not be a symlink")
+    if artifact_out.stat().st_uid != os.geteuid() or artifact_out.stat().st_mode & 0o022:
+        _fail("artifact output must be operator-owned and not writable by other users")
+    planned = []
+    seen = set()
     for path in sorted(paths, key=lambda p: p.as_posix()):
         rel = path.relative_to(workspace).as_posix()
-        target = artifact_out / rel
-        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        shutil.copy2(path, target)
-        os.chmod(target, 0o600)
-        copied.append({
-            "path": rel,
-            "sha256": _sha256_file(target),
-            "size": target.stat().st_size,
-        })
+        if rel in seen:
+            _fail("duplicate artifact path")
+        seen.add(rel)
+        target = _contained(artifact_out, rel)
+        if receipt_out is not None:
+            resolved, receipt = target.resolve(), receipt_out.resolve()
+            if resolved == receipt or resolved.is_relative_to(receipt) or receipt.is_relative_to(resolved):
+                _fail("artifact path conflicts with terminal receipt")
+        if os.path.lexists(target):
+            _fail("artifact output already exists")
+        planned.append((path, rel, target))
+    copied: list[dict[str, Any]] = []
+    created = []
+    # Copy all bytes privately before publishing any no-replace links.
+    # Output ancestry and isolation from other writers must be commissioned.
+    with tempfile.TemporaryDirectory(prefix=".artifact-stage-", dir=artifact_out) as temp:
+        stage = Path(temp)
+        for i, (path, rel, target) in enumerate(planned):
+            source_fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(source_fd, "rb") as source:
+                if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                    _fail("artifact source is not a regular file")
+                item = stage / str(i)
+                with item.open("xb") as destination:
+                    os.fchmod(destination.fileno(), 0o600)
+                    shutil.copyfileobj(source, destination)
+                    destination.flush()
+                    os.fsync(destination.fileno())
+            copied.append({"path": rel, "sha256": _sha256_file(item),
+                           "size": item.stat().st_size})
+        try:
+            for i, (path, rel, target) in enumerate(planned):
+                target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                target = _contained(artifact_out, rel)
+                item = stage / str(i)
+                info = item.stat()
+                # Register intended link before creation; rollback only our inode.
+                created.append((target, info.st_dev, info.st_ino))
+                os.link(item, target, follow_symlinks=False)
+        except BaseException:
+            try:
+                for target, dev, ino in reversed(created):
+                    try:
+                        info = target.lstat()
+                    except FileNotFoundError:
+                        continue
+                    if (info.st_dev, info.st_ino) == (dev, ino):
+                        target.unlink()
+            except (OSError, WorkerInterrupted, KeyboardInterrupt) as exc:
+                raise CleanupUnconfirmed("artifact rollback unconfirmed; reconcile retained workspace") from exc
+            raise
     return copied
 
 
 def handle_job(job: dict[str, Any], workspace_root: Path, artifact_out: Path, receipt_out: Path,
-               keep_workspace: bool, isolation: str) -> dict[str, Any]:
+               keep_workspace: bool, isolation: str,
+               begin_finalization: Callable[[], None] = lambda: None) -> dict[str, Any]:
     if not isinstance(job, dict):
         _fail("job must be a JSON object")
     job_id = job.get("job_id")
     command = job.get("command")
     if not isinstance(job_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", job_id):
         _fail("job_id must be 1..128 chars of [A-Za-z0-9._-]")
+    if job_id in {".", ".."}:
+        _fail("job_id cannot designate the workspace root or parent")
     job_id_str = job_id
     if not isinstance(command, str) or not command.strip():
         _fail("command must be a non-empty string")
@@ -266,18 +496,26 @@ def handle_job(job: dict[str, Any], workspace_root: Path, artifact_out: Path, re
         _fail("cwd must be a string or omitted")
     cwd_rel_str = cwd_rel
     cpu, memory, pids, timeout = _parse_limits(job)
+    if receipt_out.exists() or receipt_out.is_symlink():
+        _fail("receipt already exists; refusing to replace execution evidence")
+    workspace_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if workspace_root.is_symlink() or workspace_root.stat().st_mode & 0o077:
+        _fail("workspace root must be owner-private")
     workspace = workspace_root / job_id_str
     if workspace.exists():
         _fail(f"workspace already exists: {workspace}")
-    workspace.mkdir(parents=True, mode=0o700)
+    # Reserve the job identity before starting; retained log prevents silent replay.
     log_path = workspace_root / f"{job_id_str}.log"
-    log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    log_path.touch(mode=LOG_MODE)
+    fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, LOG_MODE)
+    os.close(fd)
+    workspace.mkdir(mode=0o700)
     started = _now()
-    executor = "subprocess"
+    executor = "subprocess" if isolation == "off" else "systemd-run"
     exit_code: int | None = None
+    retain_for_recovery = False
     try:
         exit_code, executor_info = _run_job(
+            job_id=job_id_str,
             command=command_str,
             workspace=workspace,
             cwd_rel=cwd_rel_str,
@@ -289,8 +527,12 @@ def handle_job(job: dict[str, Any], workspace_root: Path, artifact_out: Path, re
             pids=pids,
             log_path=log_path,
         )
+        # The workload has returned (or its stop has been confirmed).
+        # Defer CLI signals across export, receipt commit, cleanup and reporting.
+        begin_finalization()
         executor = executor_info.get("executor", "subprocess")
-        artifacts = _copy_artifacts(workspace, artifact_out, artifact_paths)
+        # Failed jobs do not export artifacts to the accepted output area.
+        artifacts = _copy_artifacts(workspace, artifact_out, artifact_paths, receipt_out) if exit_code == 0 else []
         if exit_code != 0:
             receipt = {
                 "schema": SCHEMA,
@@ -321,20 +563,18 @@ def handle_job(job: dict[str, Any], workspace_root: Path, artifact_out: Path, re
                 "artifacts": artifacts,
                 "note": "Build job completed in an ephemeral workspace; this receipt is not production acceptance.",
             }
-        receipt_out.parent.mkdir(parents=True, exist_ok=True)
-        receipt_out.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        os.chmod(receipt_out, 0o600)
-        if not keep_workspace:
-            shutil.rmtree(workspace, ignore_errors=True)
+        _write_receipt(receipt_out, receipt)
         return receipt
-    except WorkerError:
-        # A rejected job or failed isolation: do not leave a receipt that could
-        # be mistaken for success.
+    except CleanupUnconfirmed:
+        retain_for_recovery = True
         raise
-    except subprocess.TimeoutExpired:
+    except WorkerError:
+        raise
+    except (subprocess.TimeoutExpired, WorkerInterrupted, KeyboardInterrupt) as exc:
+        begin_finalization()
         receipt = {
             "schema": SCHEMA,
-            "event": "TIMEOUT",
+            "event": "TIMEOUT" if isinstance(exc, subprocess.TimeoutExpired) else "INTERRUPTED",
             "job_id": job_id,
             "exit_code": None,
             "executor": executor,
@@ -344,16 +584,19 @@ def handle_job(job: dict[str, Any], workspace_root: Path, artifact_out: Path, re
             "log": str(log_path),
             "log_sha256": _sha256_file(log_path),
             "artifacts": [],
-            "note": "Job timed out; no active promotion or production acceptance.",
+            "note": "Job timed out or was interrupted; no active promotion or production acceptance.",
         }
-        receipt_out.parent.mkdir(parents=True, exist_ok=True)
-        receipt_out.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        os.chmod(receipt_out, 0o600)
-        if not keep_workspace:
-            shutil.rmtree(workspace, ignore_errors=True)
+        try:
+            _write_receipt(receipt_out, receipt)
+        except CleanupUnconfirmed:
+            retain_for_recovery = True
+            raise
         return receipt
     except Exception as exc:  # noqa: BLE001
         _fail(f"worker failed: {type(exc).__name__}: {exc}")
+    finally:
+        if not keep_workspace and not retain_for_recovery:
+            shutil.rmtree(workspace, ignore_errors=True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -367,6 +610,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--isolation", choices=["auto", "on", "off"], default="auto")
     parser.add_argument("--keep-workspace", action="store_true")
     args = parser.parse_args(argv)
+    shutdown = Shutdown()
+    signal.signal(signal.SIGTERM, shutdown.interrupt)
+    signal.signal(signal.SIGINT, shutdown.interrupt)
 
     try:
         _require_regular(args.job, "job file")
@@ -378,6 +624,7 @@ def main(argv: list[str] | None = None) -> int:
             receipt_out=args.receipt,
             keep_workspace=args.keep_workspace,
             isolation=args.isolation,
+            begin_finalization=shutdown.begin_finalization,
         )
     except WorkerError as exc:
         print(json.dumps({"event": "worker_rejected", "error": str(exc)}))
@@ -385,7 +632,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001
         print(json.dumps({"event": "worker_rejected", "error": f"internal error: {type(exc).__name__}"}))
         return 4
-    print(json.dumps({"event": "WORKER_DONE", "job_id": receipt.get("job_id"),
+    print(json.dumps({"kind": "WORKER_DONE", "job_id": receipt.get("job_id"),
                      "event": receipt.get("event"), "receipt": str(args.receipt)}))
     return 0 if receipt.get("event") == "SUCCEEDED" else 1
 
