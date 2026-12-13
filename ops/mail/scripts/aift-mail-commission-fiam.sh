@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# AIFT Sovereign Mail S0.8 — private FIAM acceptance mailbox commissioning.
+# AIFT Sovereign Mail S0.13 — private FIAM acceptance mailbox commissioning.
 # Idempotent. Only advances states on actual checks and matching receipts.
 # Canonical acceptance is ops/mail/scripts/aift-mail-s05-acceptance.sh
 # (AIFT_QA_REF must be the exact candidate SHA).
@@ -14,6 +14,7 @@
 #
 # Never prints credentials. Never uploads loopback unless AIFT_ALLOW_LOOPBACK_UPLOAD=1.
 # Never mutates secrets when the commissioning flag cannot be reliably determined.
+# On any secret upload failure the verified flag is left unset so a retry is safe.
 # Explicitly targets AIFreedomTrustFederation/www.aifreedomtrust.com.
 # Fails closed. Public SMTP remains gated.
 #
@@ -119,13 +120,14 @@ fi
 STATE="PREPARED"
 say "STATE: $STATE (config and password set)"
 
-# --- bind to executed S0.5 receipt (exports before the validator) ------------
+# --- bind to executed S0.5 receipt; compare hashes against trusted artifacts ---
 EVIDENCE_DIR="${AIFT_MAIL_EVIDENCE_DIR:-$HOME/.aift-mail-evidence}"
 export CANDIDATE
 export EVIDENCE_DIR
+export AIFT_MOX_BIN
 if [[ -d "$EVIDENCE_DIR" ]]; then
   if python3 - <<'PY'; then
-import json, os, sys, pathlib, datetime
+import hashlib, json, os, sys, pathlib, datetime
 ref = os.environ["CANDIDATE"]
 d = pathlib.Path(os.environ["EVIDENCE_DIR"])
 max_age_hours = int(os.environ.get("AIFT_RECEIPT_MAX_AGE_HOURS", "168"))
@@ -142,6 +144,23 @@ REQUIRED_CHECKS = {
     "Untrusted certificate rejected",
     "Incorrect credentials rejected",
 }
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+# Trusted artifacts, when present in the working tree or via AIFT overrides.
+trusted = {}
+template = os.environ.get("AIFT_TRUSTED_DOMAIN_TEMPLATE")
+if template and os.path.isfile(template):
+    trusted["candidateDomainTemplateSha256"] = sha256(template)
+harness = os.environ.get("AIFT_TRUSTED_HARNESS")
+if harness and os.path.isfile(harness):
+    trusted["harnessSha256"] = sha256(harness)
+moxbin = os.environ.get("AIFT_MOX_BIN")
+if moxbin and os.path.isfile(moxbin):
+    trusted["moxBinarySha256"] = sha256(moxbin)
 for p in sorted(d.glob("s05-*.json"), reverse=True):
     try:
         r = json.loads(p.read_text())
@@ -155,25 +174,29 @@ for p in sorted(d.glob("s05-*.json"), reverse=True):
         continue
     if r.get("passedChecks", 0) < 40:
         continue
-    # Hashes must be present and non-empty.
     if not (r.get("candidateDomainTemplateSha256") and r.get("harnessSha256") and r.get("moxBinarySha256")):
         continue
-    # UIDVALIDITY must be positive integer.
+    # When trusted artifacts are available, the receipt hashes must match them.
+    mismatch = False
+    for key, expected in trusted.items():
+        if r.get(key) != expected:
+            mismatch = True
+            break
+    if mismatch:
+        continue
     uv = r.get("uidValidity")
     if not isinstance(uv, int) or uv <= 0:
         continue
-    # Required check identities must be present and PASS.
     checks = {c.get("name"): c.get("status") for c in r.get("checks", []) if isinstance(c, dict)}
     if not all(checks.get(name) == "PASS" for name in REQUIRED_CHECKS):
         continue
-    # Freshness: finishedAt must be parseable, not in the future, and within max age.
     finished = r.get("finishedAt")
     if not finished:
         continue
     try:
         ft = datetime.datetime.fromisoformat(finished.replace("Z", "+00:00"))
         if ft > now:
-            continue  # reject future dates
+            continue
         age = (now - ft).total_seconds() / 3600
         if age > max_age_hours:
             continue
@@ -184,7 +207,7 @@ for p in sorted(d.glob("s05-*.json"), reverse=True):
 sys.exit(1)
 PY
     STATE="ISOLATED_PROTOCOL_ACCEPTED"
-    say "STATE: $STATE (matching fresh S0.5 receipt with hashes, required checks and positive UIDVALIDITY for $CANDIDATE)"
+    say "STATE: $STATE (matching fresh S0.5 receipt; hashes match available trusted artifacts; required checks and positive UIDVALIDITY for $CANDIDATE)"
   else
     say "No matching fresh isolated-protocol receipt for $CANDIDATE; remaining at PREPARED"
   fi
@@ -236,6 +259,8 @@ else
 fi
 
 # --- upload only after LOCALLY_ACCEPTED; fail closed if flag cannot be read --
+# Any failure leaves the verified flag unset. A subsequent successful run can retry
+# because the script refuses to replace secrets only when the flag is already verified.
 if [[ "$UPLOAD" -eq 1 ]]; then
   if [[ "$STATE" != "LOCALLY_ACCEPTED" ]]; then
     die "refusing --upload: not LOCALLY_ACCEPTED"
@@ -253,13 +278,15 @@ if [[ "$UPLOAD" -eq 1 ]]; then
       die "refusing to upload loopback host to production environment"
     fi
   fi
-  gh secret set FIAM_INBOX_IMAP_HOST --env "$ENV_NAME" --repo "$REPO" --body "$HOST" || die "HOST secret failed"
-  gh secret set FIAM_INBOX_IMAP_USER --env "$ENV_NAME" --repo "$REPO" --body "$FIAM_ACCOUNT" || die "USER secret failed"
-  gh secret set FIAM_INBOX_IMAP_PASSWORD --env "$ENV_NAME" --repo "$REPO" <"$SECRETS_DIR/fiam-imap-password" || die "PASSWORD secret failed"
-  gh secret set FIAM_ACCEPTANCE_ADDRESSES --env "$ENV_NAME" --repo "$REPO" --body "$ADDRESSES" || die "ADDRESSES secret failed"
-  # Port upload is fatal; partial success is refused.
-  gh secret set FIAM_INBOX_IMAP_PORT --env "$ENV_NAME" --repo "$REPO" --body "$IMAP_PORT" || die "PORT secret failed"
+  # Partial upload recovery: any failure aborts before the verified flag is set.
+  # The operator may re-run --upload after correcting the failure; the flag remains unset.
+  gh secret set FIAM_INBOX_IMAP_HOST --env "$ENV_NAME" --repo "$REPO" --body "$HOST" || die "HOST secret failed; verified flag left unset"
+  gh secret set FIAM_INBOX_IMAP_USER --env "$ENV_NAME" --repo "$REPO" --body "$FIAM_ACCOUNT" || die "USER secret failed; verified flag left unset"
+  gh secret set FIAM_INBOX_IMAP_PASSWORD --env "$ENV_NAME" --repo "$REPO" <"$SECRETS_DIR/fiam-imap-password" || die "PASSWORD secret failed; verified flag left unset"
+  gh secret set FIAM_ACCEPTANCE_ADDRESSES --env "$ENV_NAME" --repo "$REPO" --body "$ADDRESSES" || die "ADDRESSES secret failed; verified flag left unset"
+  gh secret set FIAM_INBOX_IMAP_PORT --env "$ENV_NAME" --repo "$REPO" --body "$IMAP_PORT" || die "PORT secret failed; verified flag left unset"
   say "Secrets uploaded to $REPO $ENV_NAME. Verified flag left unset."
+  say "Partial-upload recovery: any failure above left the verified flag unset; re-run --upload after correction."
 fi
 
 if [[ "${AIFT_REQUIRE_LOCAL_ACCEPTANCE:-}" == "1" && "$STATE" != "LOCALLY_ACCEPTED" ]]; then
