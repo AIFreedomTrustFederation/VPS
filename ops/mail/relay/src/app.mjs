@@ -9,6 +9,7 @@
 //   GET  /healthz              liveness + non-sensitive state
 import { randomBytes, timingSafeEqual, createHash, randomUUID } from 'node:crypto';
 import { signStorageReceipt } from './native-receipt.mjs';
+import { LeaseError } from './native-lease.mjs';
 import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -73,9 +74,10 @@ function reply(res, status, body) {
 }
 
 export function createRelay({
-  config, store, mox, logger, mailbox = null, outbox = null, deliverJob = null, now = () => Date.now(),
+  config, store, mox, logger, mailbox = null, outbox = null, deliverJob = null, leaseAuthority = null, now = () => Date.now(),
   killSwitchFile = config.killSwitchFile, nativeSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 }) {
+  if (config.requireLeases && (!leaseAuthority || ((config.nativeRoutes || []).length && (!outbox || !deliverJob)))) throw new Error('strict lease runtime unavailable');
   const isDisabled = () => config.disabled === true || Boolean(killSwitchFile && existsSync(killSwitchFile));
 
   async function handleSend(req, res, reqId) {
@@ -255,6 +257,18 @@ export function createRelay({
 
   // Inbound native delivery: the same signed envelope and policy as the gateway
   // path, persisted to the recipient's mailbox instead of handed to Mox.
+  async function handleLease(req, res) {
+    if (!config.requireLeases || !leaseAuthority) throw new HttpError(404, 'not_found');
+    if (isDisabled()) throw new HttpError(503, 'relay_disabled');
+    if (!String(req.headers['content-type'] || '').toLowerCase().startsWith('application/json')) throw new HttpError(415, 'content_type');
+    const raw = await readBody(req, 4096);
+    let request;
+    try { request = JSON.parse(raw.toString('utf8')); } catch { throw new HttpError(400, 'body_not_json'); }
+    if (isDisabled()) throw new HttpError(503, 'relay_disabled');
+    try { return reply(res, 200, leaseAuthority.issue(request)); }
+    catch (err) { if (err instanceof LeaseError) throw new HttpError(err.status, err.reason); throw err; }
+  }
+
   async function handleDeliver(req, res, reqId) {
     const started = now();
     if (isDisabled()) { store.bump('rejected_disabled'); throw new HttpError(503, 'relay_disabled'); }
@@ -291,8 +305,9 @@ export function createRelay({
       store.bump('rejected_replay');
       store.save();
       logger.log('deliver', { reqId, result: 'duplicate', id: logicalId });
-      return reply(res, 409, { error: 'replay', ...receipt(), delivery: 'native', stored: true });
+      return { status: 409, body: { error: 'replay', ...receipt(), delivery: 'native', stored: true } };
     };
+    const storeDelivery = () => {
     // A nonce alone is never evidence of storage. Only acknowledge a matching
     // readable mailbox record. Missing or corrupt records fail closed.
     if (store.seenNonce(nonce, now())) {
@@ -307,7 +322,23 @@ export function createRelay({
     store.bump('native_delivered');
     store.save();
     logger.log('deliver', { reqId, result: 'accepted', id: logicalId, ms: now() - started });
-    return reply(res, 202, { status: 'accepted', ...receipt(), delivery: 'native', stored: true });
+    return { status: 202, body: { status: 'accepted', ...receipt(), delivery: 'native', stored: true } };
+    };
+    // In strict mode neither replay acknowledgments nor new writes can bypass
+    // the receiver's current, authenticated fence. Commit authority before HTTP response.
+    let result;
+    if (config.requireLeases) {
+      const encoded = req.headers['x-aift-lease'];
+      const proof = req.headers['x-aift-lease-proof'];
+      if (typeof encoded !== 'string' || encoded.length > 4096 || !/^[A-Za-z0-9_-]+$/.test(encoded)) throw new HttpError(401, 'lease_required');
+      let grant;
+      try { grant = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')); } catch { throw new HttpError(401, 'lease_required'); }
+      try { result = leaseAuthority.use(grant, proof, { id: logicalId, wireId }, storeDelivery); }
+      catch (err) { if (err instanceof LeaseError) throw new HttpError(err.status, err.reason); throw err; }
+    } else {
+      result = storeDelivery();
+    }
+    return reply(res, result.status, result.body);
   }
 
   function handleMailbox(req, res) {
@@ -354,6 +385,7 @@ export function createRelay({
     const path = String(req.url || '').split('?')[0];
     try {
       if (path === '/v1/send' && req.method === 'POST') return await handleSend(req, res, reqId);
+      if (path === '/v1/lease' && req.method === 'POST') return await handleLease(req, res);
       if (path === '/v1/deliver' && req.method === 'POST') return await handleDeliver(req, res, reqId);
       if (path === '/internal/mox-webhook' && req.method === 'POST') return await handleHook(req, res, reqId);
       if (path === '/v1/mailbox' && req.method === 'GET') return handleMailbox(req, res);
