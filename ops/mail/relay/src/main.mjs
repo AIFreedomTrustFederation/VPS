@@ -1,4 +1,6 @@
 import { createServer } from 'node:http';
+import { join } from 'node:path';
+import { LeaseAuthority } from './native-lease.mjs';
 import { loadConfig } from './config.mjs';
 import { RelayStore } from './store.mjs';
 import { MailboxStore } from './mailbox.mjs';
@@ -27,8 +29,13 @@ const outbox = config.outboxDir ? new NativeOutbox({
   retentionMs: config.outboxRetentionMs,
   now: () => Date.now(),
 }) : null;
-const deliverJob = (envelope, meta) => deliverOutboxJob(envelope, meta, { routes: config.nativeRoutes });
-const relay = createRelay({ config, store, mox, logger, mailbox, outbox, deliverJob });
+const leaseAuthority = config.requireLeases ? new LeaseAuthority({
+  path: join(config.stateDir, 'native-lease.sqlite'), nodeId: config.receiptNodeId,
+  privateKey: config.receiptPrivateKey, peers: config.leasePeers,
+}) : null;
+const leaseIdentity = config.requireLeases ? { nodeId: config.receiptNodeId, privateKey: config.receiptPrivateKey } : null;
+const deliverJob = (envelope, meta) => deliverOutboxJob(envelope, meta, { routes: config.nativeRoutes, leaseIdentity, enabled: () => !relay.isDisabled() });
+const relay = createRelay({ config, store, mox, logger, mailbox, outbox, deliverJob, leaseAuthority });
 const server = createServer(relay.handler);
 server.requestTimeout = 15000;
 server.headersTimeout = 10000;
