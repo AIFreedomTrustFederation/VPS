@@ -1,8 +1,7 @@
 // Native node-to-node delivery: signs the same envelope the gateway sends and
-// POSTs it to a receiving relay's /v1/deliver. A 409 replay from the receiver
-// is treated as success (the message is already present), so an unanswered
-// retry the receiver did persist is not reported as a failed send.
-import { createHmac } from 'node:crypto';
+// POSTs it to a receiving relay's /v1/deliver. Only a message-bound storage
+// acknowledgment counts as success; a generic replay rejection never does.
+import { createHash } from 'node:crypto';
 import { computeV1 } from './signature.mjs';
 
 export class NativeDeliveryError extends Error {
@@ -36,6 +35,7 @@ export async function deliverNative({
 } = {}) {
   if (!route) throw new NativeDeliveryError('no_route');
   const body = JSON.stringify({ from: route.from, to: message.to, subject: message.subject, text: message.text });
+  const expectedId = createHash('sha256').update(body).digest('hex');
   let lastError;
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     const timestamp = Math.floor(now() / 1000);
@@ -46,16 +46,17 @@ export async function deliverNative({
         headers: { 'content-type': 'application/json', 'x-aift-signature': header },
         body,
         signal: AbortSignal.timeout(timeoutMs),
+        redirect: 'error',
       });
-      if (res.status === 202) {
+      if (res.status === 202 || res.status === 409) {
         const json = await res.json().catch(() => ({}));
-        return { ok: true, duplicate: false, id: json.id || null };
-      }
-      if (res.status === 409) {
-        const json = await res.json().catch(() => ({}));
-        if (json.error === 'replay') return { ok: true, duplicate: true, id: json.id || null };
-        lastError = new NativeDeliveryError('rejected', 409);
+        const matching = json?.id === expectedId && json?.stored === true && json?.delivery === 'native';
+        const accepted = res.status === 202 && json?.status === 'accepted';
+        const duplicate = res.status === 409 && json?.error === 'replay';
+        if (matching && (accepted || duplicate)) return { ok: true, duplicate, id: expectedId };
+        lastError = new NativeDeliveryError('unverified_storage_receipt', res.status);
       } else {
+        await res.arrayBuffer().catch(() => {});
         lastError = new NativeDeliveryError(`upstream_${res.status}`, res.status);
       }
     } catch (err) {
