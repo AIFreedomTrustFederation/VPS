@@ -4,9 +4,9 @@
 // Privacy: recipients are stored ONLY as keyed hashes (HMAC-SHA256 with a local
 // key, so the file cannot be reversed with a dictionary of addresses). No
 // subject, text, link or address is ever written here.
-import { createHmac } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, chmodSync } from 'node:fs';
-import { join } from 'node:path';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, openSync, closeSync, fsyncSync, unlinkSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 
 export const HOUR_MS = 60 * 60 * 1000;
 export const DAY_MS = 24 * HOUR_MS;
@@ -14,7 +14,7 @@ export const REPLAY_TTL_MS = 10 * 60 * 1000;
 export const PENDING_KEEP_MS = 72 * HOUR_MS;
 
 export function emptyState() {
-  return { version: 1, replay: {}, recipients: {}, daily: {}, suppression: {}, pending: {}, counters: {} };
+  return { version: 1, replay: {}, recipients: {}, daily: {}, suppression: {}, pending: {}, counters: {}, nativeAdmissions: {} };
 }
 
 export class RelayStore {
@@ -39,10 +39,45 @@ export class RelayStore {
   save() {
     if (!this.file) return;
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
-    const tmp = `${this.file}.tmp`;
-    writeFileSync(tmp, JSON.stringify(this.state), { mode: 0o600 });
-    chmodSync(tmp, 0o600);
-    renameSync(tmp, this.file);
+    const tmp = `${this.file}.${randomBytes(12).toString('hex')}.tmp`;
+    let fd;
+    try {
+      fd = openSync(tmp,'wx',0o600);
+      writeFileSync(fd, JSON.stringify(this.state)); fsyncSync(fd);
+      closeSync(fd); fd = undefined;
+      renameSync(tmp, this.file);
+      for (const dir of [this.dir, dirname(this.dir)]) {
+        const d = openSync(dir,'r'); try { fsyncSync(d); } finally { closeSync(d); }
+      }
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+      try { unlinkSync(tmp); } catch (err) { if (err.code !== 'ENOENT') throw err; }
+    }
+  }
+
+  // Single relay process owns this state file. A charged reservation is
+  // persisted before queue creation; signed retries resume its original ID.
+  admissionKey(requestId) {
+    return createHmac('sha256',this.hashKey).update('native-admission-id:v1:').update(requestId).digest('hex');
+  }
+  admissionDigest(raw, route) {
+    return createHmac('sha256',this.hashKey).update('native-admission-body:v1:').update(JSON.stringify([route.url,route.from ?? null,route.receiptNodeId ?? null])).update('\0').update(raw).digest('hex');
+  }
+  nativeAdmission(key) { return this.state.nativeAdmissions[key] || null; }
+  reserveNativeAdmission({key,digest,expiresAt,rcpt,nonce,nowMs}) {
+    if (this.nativeAdmission(key)) throw new Error('admission already exists');
+    if (Object.keys(this.state.nativeAdmissions).length >= 10000) throw new Error('admission capacity');
+    const record = {id:randomUUID(),digest,expiresAt,admitted:false};
+    this.state.nativeAdmissions[key] = record;
+    this.rememberNonce(nonce,nowMs);
+    this.recordSend(rcpt,nowMs);
+    this.save();
+    return record;
+  }
+  markNativeAdmitted(key) {
+    const record = this.nativeAdmission(key);
+    if (!record) throw new Error('admission missing');
+    record.admitted = true; this.save();
   }
 
   bump(name, by = 1) {
@@ -97,6 +132,7 @@ export class RelayStore {
   // Drop expired replay entries, old recipient history, old day totals and
   // stale pending records. Returns nothing; caller saves.
   prune(nowMs) {
+    for (const [k, a] of Object.entries(this.state.nativeAdmissions)) if (a.expiresAt <= nowMs - DAY_MS) delete this.state.nativeAdmissions[k];
     for (const [k, exp] of Object.entries(this.state.replay)) if (exp <= nowMs) delete this.state.replay[k];
     for (const [k, list] of Object.entries(this.state.recipients)) {
       const kept = list.filter((t) => t > nowMs - DAY_MS);

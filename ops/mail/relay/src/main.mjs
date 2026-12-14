@@ -1,4 +1,6 @@
 import { createServer } from 'node:http';
+import { join } from 'node:path';
+import { LeaseAuthority } from './native-lease.mjs';
 import { loadConfig } from './config.mjs';
 import { RelayStore } from './store.mjs';
 import { MailboxStore } from './mailbox.mjs';
@@ -18,7 +20,7 @@ try {
   process.exit(78);
 }
 const store = new RelayStore({ dir: config.stateDir, hashKey: config.hashKey });
-const mailbox = new MailboxStore({ dir: config.mailboxDir, retentionMs: config.mailboxRetentionMs });
+const mailbox = new MailboxStore({ dir: config.mailboxDir, retentionMs: config.mailboxRetentionMs, key: config.mailboxKey });
 const mox = new MoxClient(config.mox);
 const outbox = config.outboxDir ? new NativeOutbox({
   dir: config.outboxDir,
@@ -27,8 +29,13 @@ const outbox = config.outboxDir ? new NativeOutbox({
   retentionMs: config.outboxRetentionMs,
   now: () => Date.now(),
 }) : null;
-const deliverJob = (envelope, meta) => deliverOutboxJob(envelope, meta, { routes: config.nativeRoutes });
-const relay = createRelay({ config, store, mox, logger, mailbox, outbox, deliverJob });
+const leaseAuthority = config.requireLeases ? new LeaseAuthority({
+  path: join(config.stateDir, 'native-lease.sqlite'), nodeId: config.receiptNodeId,
+  privateKey: config.receiptPrivateKey, peers: config.leasePeers,
+}) : null;
+const leaseIdentity = config.requireLeases ? { nodeId: config.receiptNodeId, privateKey: config.receiptPrivateKey } : null;
+const deliverJob = (envelope, meta) => deliverOutboxJob(envelope, meta, { routes: config.nativeRoutes, leaseIdentity, enabled: () => !relay.isDisabled() });
+const relay = createRelay({ config, store, mox, logger, mailbox, outbox, deliverJob, leaseAuthority });
 const server = createServer(relay.handler);
 server.requestTimeout = 15000;
 server.headersTimeout = 10000;
@@ -48,7 +55,7 @@ timer.unref();
 let outboxTimer = null;
 let cleanupTimer = null;
 if (outbox) {
-  const drain = () => outbox.drainOnce({ deliver: deliverJob, maxJobs: 10 }).catch((err) => logger.log('outbox_drain_error', { message: String(err?.message || err).slice(0, 200) }));
+  const drain = () => outbox.drainOnce({ deliver: deliverJob, maxJobs: 10, enabled: () => !relay.isDisabled() }).catch((err) => logger.log('outbox_drain_error', { message: String(err?.message || err).slice(0, 200) }));
   drain();
   outboxTimer = setInterval(drain, config.outboxIntervalMs);
   cleanupTimer = setInterval(() => {

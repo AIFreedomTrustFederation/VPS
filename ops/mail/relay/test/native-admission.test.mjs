@@ -1,0 +1,26 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtempSync,rmSync,readFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {RelayStore} from '../src/store.mjs';
+test('charged reservation survives restart without persisting message content',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'aift-admission-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const hashKey='fixture-only-1234567890123456789012345', nowMs=1000000;
+  let store=new RelayStore({dir,hashKey});
+  const key=store.admissionKey('test-request'), raw=Buffer.from('private message content');
+  const route={url:'https://node.example.test',from:'test@example.test'};
+  const digest=store.admissionDigest(raw,route);
+  const rcpt=store.recipientHash('recipient@example.test');
+  const record=store.reserveNativeAdmission({key,digest,expiresAt:nowMs+2700000,rcpt,nonce:'fixture-nonce',nowMs});
+  store=new RelayStore({dir,hashKey});
+  assert.deepEqual(store.nativeAdmission(key),record); assert.equal(store.sentToday(nowMs),1);
+  assert.equal(store.seenNonce('fixture-nonce',nowMs),true);
+  assert.throws(()=>store.reserveNativeAdmission({key,digest,expiresAt:record.expiresAt,rcpt,nonce:'other',nowMs}),/already exists/);
+  store.markNativeAdmitted(key);
+  store=new RelayStore({dir,hashKey});
+  assert.equal(store.nativeAdmission(key).admitted,true); assert.equal(store.sentToday(nowMs),1);
+  assert.ok(!readFileSync(join(dir,'relay-state.json'),'utf8').includes(raw.toString()));
+  assert.notEqual(store.admissionDigest(raw,{...route,url:'https://other.example.test'}),digest);
+});

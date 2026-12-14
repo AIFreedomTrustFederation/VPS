@@ -8,6 +8,8 @@
 //   GET  /v1/mailbox/ui-main.js viewer browser wiring (no message data)
 //   GET  /healthz              liveness + non-sensitive state
 import { randomBytes, timingSafeEqual, createHash, randomUUID } from 'node:crypto';
+import { signStorageReceipt } from './native-receipt.mjs';
+import { LeaseError } from './native-lease.mjs';
 import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -72,9 +74,10 @@ function reply(res, status, body) {
 }
 
 export function createRelay({
-  config, store, mox, logger, mailbox = null, outbox = null, deliverJob = null, now = () => Date.now(),
+  config, store, mox, logger, mailbox = null, outbox = null, deliverJob = null, leaseAuthority = null, now = () => Date.now(),
   killSwitchFile = config.killSwitchFile, nativeSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 }) {
+  if (config.requireLeases && (!leaseAuthority || ((config.nativeRoutes || []).length && (!outbox || !deliverJob)))) throw new Error('strict lease runtime unavailable');
   const isDisabled = () => config.disabled === true || Boolean(killSwitchFile && existsSync(killSwitchFile));
 
   async function handleSend(req, res, reqId) {
@@ -94,20 +97,55 @@ export function createRelay({
       if (err instanceof SignatureError) { store.bump('rejected_signature'); throw new HttpError(401, err.reason); }
       throw err;
     }
-    if (store.seenNonce(nonce, now())) { store.bump('rejected_replay'); throw new HttpError(409, 'replay'); }
+    const replay = store.seenNonce(nonce, now());
 
     let payload;
     try { payload = JSON.parse(raw.toString('utf8')); } catch { store.bump('rejected_policy'); throw new HttpError(400, 'body_not_json'); }
     let message;
     try {
-      message = validateMessage(payload, { sender: config.sender, base: config.base });
+      message = validateMessage(payload, { sender: config.sender, base: config.base, allowAdmissionId: true });
     } catch (err) {
       if (err instanceof PolicyViolation) { store.bump('rejected_policy'); throw new HttpError(422, err.reason); }
       throw err;
     }
 
+    if (isDisabled()) throw new HttpError(503, 'relay_disabled');
     const rcpt = store.recipientHash(message.to);
     const rcptShort = rcpt.slice(0, 12);
+    if (payload.requestId !== undefined) {
+      const route = matchNativeRoute(config.nativeRoutes || [], message.to);
+      if (!route || !outbox || !deliverJob) throw new HttpError(422, 'admission_requires_native_queue');
+      const expiresAt = payload.requestCreatedAt + MESSAGE_EXPIRY_MS;
+      if (payload.requestCreatedAt > now() + 60_000 || expiresAt <= now()) throw new HttpError(409, 'admission_expired');
+      const key = store.admissionKey(payload.requestId), digest = store.admissionDigest(raw, route);
+      let reservation = store.nativeAdmission(key);
+      if (reservation && reservation.digest !== digest) throw new HttpError(409, 'admission_conflict');
+      if (store.isSuppressed(rcpt)) return reply(res, 202, {status:'accepted',id:reqId});
+      if (!reservation) {
+        if (replay) throw new HttpError(409, 'replay');
+        const limited = recipientDecision(store.recentSends(rcpt, now()), now());
+        if (limited) throw new HttpError(429, limited);
+        if (store.sentToday(now()) >= dailyCap(now(), {warmupStart:config.warmupStart,steadyCap:config.steadyDailyCap})) throw new HttpError(429, 'daily_cap');
+        reservation = store.reserveNativeAdmission({key,digest,expiresAt,rcpt,nonce,nowMs:now()});
+      }
+      // Re-save before creating a job, including after an earlier failed fsync.
+      store.save();
+      const id = reservation.id;
+      let job = outbox.get(id);
+      if (!job) {
+        if (reservation.admitted) throw new HttpError(409, 'admission_record_unavailable');
+        try { job = outbox.enqueue({id,from:route.from || config.sender.raw,to:message.to,subject:message.subject,text:message.text,expiresAt:reservation.expiresAt}); }
+        catch { throw new HttpError(503, 'outbox_unavailable'); }
+      }
+      store.markNativeAdmitted(key);
+      if (job.state === 'queued') {
+        try { await outbox.drainOnce({deliver:deliverJob,onlyId:id,maxJobs:1,enabled:()=>!isDisabled()}); } catch { /* leave durable retry */ }
+      }
+      const current = outbox.get(id);
+      if (!current) throw new HttpError(409, 'admission_record_unavailable');
+      return reply(res,202,{status:'accepted',id,wireId:job.wireId,delivery:current.state==='delivered'?'native':current.state==='expired'?'expired':'pending'});
+    }
+    if (replay) { store.bump('rejected_replay'); throw new HttpError(409, 'replay'); }
     // Remember the signature before any await so a concurrent duplicate is refused.
     store.rememberNonce(nonce, now());
 
@@ -158,7 +196,7 @@ export function createRelay({
         }
         let delivered = false;
         try {
-          const outcome = await outbox.drainOnce({ deliver: deliverJob, onlyId: id, maxJobs: 1 });
+          const outcome = await outbox.drainOnce({ deliver: deliverJob, onlyId: id, maxJobs: 1, enabled: () => !isDisabled() });
           delivered = outcome.delivered === 1;
         } catch {
           delivered = false;
@@ -180,6 +218,7 @@ export function createRelay({
           route: { ...route, from: route.from || config.sender.raw },
           message: { to: message.to, subject: message.subject, text: message.text },
           sleep: nativeSleep,
+          enabled: () => !isDisabled(),
           now,
         });
         store.bump(out.duplicate ? 'native_duplicate' : 'native_delivered');
@@ -199,6 +238,7 @@ export function createRelay({
     store.recordSend(rcpt, now());
     store.save();
 
+    if (isDisabled()) throw new HttpError(503, 'relay_disabled');
     let queueMsgId;
     try {
       ({ queueMsgId } = await mox.send({ from: config.sender, to: message.to, subject: message.subject, text: message.text, relayId: reqId }));
@@ -251,6 +291,18 @@ export function createRelay({
 
   // Inbound native delivery: the same signed envelope and policy as the gateway
   // path, persisted to the recipient's mailbox instead of handed to Mox.
+  async function handleLease(req, res) {
+    if (!config.requireLeases || !leaseAuthority) throw new HttpError(404, 'not_found');
+    if (isDisabled()) throw new HttpError(503, 'relay_disabled');
+    if (!String(req.headers['content-type'] || '').toLowerCase().startsWith('application/json')) throw new HttpError(415, 'content_type');
+    const raw = await readBody(req, 4096);
+    let request;
+    try { request = JSON.parse(raw.toString('utf8')); } catch { throw new HttpError(400, 'body_not_json'); }
+    if (isDisabled()) throw new HttpError(503, 'relay_disabled');
+    try { return reply(res, 200, leaseAuthority.issue(request)); }
+    catch (err) { if (err instanceof LeaseError) throw new HttpError(err.status, err.reason); throw err; }
+  }
+
   async function handleDeliver(req, res, reqId) {
     const started = now();
     if (isDisabled()) { store.bump('rejected_disabled'); throw new HttpError(503, 'relay_disabled'); }
@@ -268,11 +320,12 @@ export function createRelay({
     try { payload = JSON.parse(raw.toString('utf8')); } catch { store.bump('rejected_policy'); throw new HttpError(400, 'body_not_json'); }
     let message;
     try {
-      message = validateMessage(payload, { sender: config.sender, base: config.base });
+      message = validateMessage(payload, { sender: config.sender, base: config.base, allowNativeId: true });
     } catch (err) {
       if (err instanceof PolicyViolation) { store.bump('rejected_policy'); throw new HttpError(422, err.reason); }
       throw err;
     }
+    if (isDisabled()) throw new HttpError(503, 'relay_disabled');
     const wireId = createHash('sha256').update(raw).digest('hex');
     const logicalId = typeof payload.id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(payload.id) ? payload.id : wireId;
     const record = { id: logicalId, wireId, from: payload.from, to: message.to, subject: message.subject, text: message.text, receivedAt: now(), bytes: raw.length };
@@ -280,13 +333,15 @@ export function createRelay({
       const saved = mailbox.get(logicalId);
       return Boolean(saved && ['id', 'wireId', 'from', 'to', 'subject', 'text', 'bytes'].every((key) => saved[key] === record[key]));
     };
-    const receipt = () => ({ id: logicalId, wireId, node: String(req.headers.host || ''), auth: 'hmac-v1' });
+    const receipt = () => ({ id: logicalId, wireId, node: String(req.headers.host || ''), auth: 'hmac-v1',
+      ...(config.receiptPrivateKey ? signStorageReceipt({ id: logicalId, wireId, recipient: message.to, nodeId: config.receiptNodeId, privateKey: config.receiptPrivateKey }) : {}) });
     const duplicateReceipt = () => {
       store.bump('rejected_replay');
       store.save();
       logger.log('deliver', { reqId, result: 'duplicate', id: logicalId });
-      return reply(res, 409, { error: 'replay', ...receipt(), delivery: 'native', stored: true });
+      return { status: 409, body: { error: 'replay', ...receipt(), delivery: 'native', stored: true } };
     };
+    const storeDelivery = () => {
     // A nonce alone is never evidence of storage. Only acknowledge a matching
     // readable mailbox record. Missing or corrupt records fail closed.
     if (store.seenNonce(nonce, now())) {
@@ -301,7 +356,23 @@ export function createRelay({
     store.bump('native_delivered');
     store.save();
     logger.log('deliver', { reqId, result: 'accepted', id: logicalId, ms: now() - started });
-    return reply(res, 202, { status: 'accepted', ...receipt(), delivery: 'native', stored: true });
+    return { status: 202, body: { status: 'accepted', ...receipt(), delivery: 'native', stored: true } };
+    };
+    // In strict mode neither replay acknowledgments nor new writes can bypass
+    // the receiver's current, authenticated fence. Commit authority before HTTP response.
+    let result;
+    if (config.requireLeases) {
+      const encoded = req.headers['x-aift-lease'];
+      const proof = req.headers['x-aift-lease-proof'];
+      if (typeof encoded !== 'string' || encoded.length > 4096 || !/^[A-Za-z0-9_-]+$/.test(encoded)) throw new HttpError(401, 'lease_required');
+      let grant;
+      try { grant = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')); } catch { throw new HttpError(401, 'lease_required'); }
+      try { result = leaseAuthority.use(grant, proof, { id: logicalId, wireId }, storeDelivery); }
+      catch (err) { if (err instanceof LeaseError) throw new HttpError(err.status, err.reason); throw err; }
+    } else {
+      result = storeDelivery();
+    }
+    return reply(res, result.status, result.body);
   }
 
   function handleMailbox(req, res) {
@@ -348,6 +419,7 @@ export function createRelay({
     const path = String(req.url || '').split('?')[0];
     try {
       if (path === '/v1/send' && req.method === 'POST') return await handleSend(req, res, reqId);
+      if (path === '/v1/lease' && req.method === 'POST') return await handleLease(req, res);
       if (path === '/v1/deliver' && req.method === 'POST') return await handleDeliver(req, res, reqId);
       if (path === '/internal/mox-webhook' && req.method === 'POST') return await handleHook(req, res, reqId);
       if (path === '/v1/mailbox' && req.method === 'GET') return handleMailbox(req, res);
