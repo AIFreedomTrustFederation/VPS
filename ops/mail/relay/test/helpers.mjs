@@ -1,5 +1,9 @@
 import { createServer } from 'node:http';
 import { randomBytes } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { signWebhook } from './fixtures/gateway/email.mjs';
 import { RelayStore } from '../src/store.mjs';
 import { MailboxStore } from '../src/mailbox.mjs';
 import { MoxClient } from '../src/mox-client.mjs';
@@ -27,6 +31,52 @@ export function testConfig(overrides = {}) {
     nativeRoutes: [],
     ...overrides,
   };
+}
+
+export const B_SECRET = 'test-hmac-secret-0123456789abcdef-bbbbb';
+export const MB_TOKEN = 'mailbox-token-0123456789abcdef0123456789';
+export const B_DOMAIN = 'node-b.aift.test';
+
+export function postSigned(url, body, { t = Math.floor(Date.now() / 1000), secret = SECRET, path = '/v1/send' } = {}) {
+  const raw = JSON.stringify(body);
+  const sig = signWebhook(secret, t, raw);
+  return fetch(`${url}${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-aift-signature': sig },
+    body: raw,
+  }).then(async (res) => ({ status: res.status, json: await res.json(), sig, raw }));
+}
+
+export async function startPair({ clock, bConfig = {}, killSwitchFile = null } = {}) {
+  const dirA = mkdtempSync(join(tmpdir(), 'relay-a-'));
+  const dirB = mkdtempSync(join(tmpdir(), 'relay-b-'));
+  const mox = await startFakeMox();
+  const bKill = killSwitchFile ? join(dirB, killSwitchFile) : null;
+  const b = await startRelay({
+    moxUrl: mox.url,
+    stateDir: dirB,
+    clock,
+    config: testConfig({ hmacSecrets: [B_SECRET], mailboxToken: MB_TOKEN, ...(bKill ? { killSwitchFile: bKill } : {}), ...bConfig }),
+  });
+  const a = await startRelay({
+    moxUrl: mox.url,
+    stateDir: dirA,
+    clock,
+    config: testConfig({
+      nativeRoutes: [{ domain: B_DOMAIN, url: b.url, secret: B_SECRET, from: FROM }],
+    }),
+  });
+  const pair = {
+    dirA, dirB, mox, a, b, killFile: bKill,
+    async close() {
+      await close(this.a.server, this.b.server, this.mox.server);
+      rmSync(this.dirA, { recursive: true, force: true });
+      rmSync(this.dirB, { recursive: true, force: true });
+      rmSync(`${this.dirA}-mailbox`, { recursive: true, force: true });
+      rmSync(`${this.dirB}-mailbox`, { recursive: true, force: true });
+    },
+  };
+  return pair;
 }
 
 export function listen(handler, port = 0) {

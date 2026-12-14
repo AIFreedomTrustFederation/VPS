@@ -4,56 +4,10 @@ import { mkdtempSync, rmSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FetchEmailSender, signWebhook, verificationLink } from './fixtures/gateway/email.mjs';
-import { startRelay, startFakeMox, testConfig, close, token, gatewayText, fakeClock, FROM, BASE, SECRET } from './helpers.mjs';
-
-const MB_TOKEN = 'mailbox-token-0123456789abcdef0123456789';
-const B_SECRET = 'test-hmac-secret-0123456789abcdef-bbbbb';
-const B_DOMAIN = 'node-b.aift.test';
+import { startRelay, testConfig, close, token, gatewayText, fakeClock, FROM, BASE, SECRET, B_SECRET, MB_TOKEN, B_DOMAIN, postSigned, startPair } from './helpers.mjs';
 
 function payload(to = `zechariah@${B_DOMAIN}`, link = verificationLink(BASE, token())) {
   return { from: FROM, to, subject: 'Native delivery test', text: gatewayText(link) };
-}
-
-async function postSigned(url, body, { t = Math.floor(Date.now() / 1000), secret = SECRET, path = '/v1/send' } = {}) {
-  const raw = JSON.stringify(body);
-  const sig = signWebhook(secret, t, raw);
-  const res = await fetch(`${url}${path}`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-aift-signature': sig },
-    body: raw,
-  });
-  return { status: res.status, json: await res.json(), sig, raw };
-}
-
-async function startPair({ clock } = {}) {
-  const dirA = mkdtempSync(join(tmpdir(), 'relay-a-'));
-  const dirB = mkdtempSync(join(tmpdir(), 'relay-b-'));
-  const mox = await startFakeMox();
-  const b = await startRelay({
-    moxUrl: mox.url,
-    stateDir: dirB,
-    clock,
-    config: testConfig({ hmacSecrets: [B_SECRET], mailboxToken: MB_TOKEN }),
-  });
-  const a = await startRelay({
-    moxUrl: mox.url,
-    stateDir: dirA,
-    clock,
-    config: testConfig({
-      nativeRoutes: [{ domain: B_DOMAIN, url: b.url, secret: B_SECRET, from: FROM }],
-    }),
-  });
-  const pair = {
-    dirA, dirB, mox, a, b,
-    async close() {
-      await close(this.a.server, this.b.server, this.mox.server);
-      rmSync(this.dirA, { recursive: true, force: true });
-      rmSync(this.dirB, { recursive: true, force: true });
-      rmSync(`${this.dirA}-mailbox`, { recursive: true, force: true });
-      rmSync(`${this.dirB}-mailbox`, { recursive: true, force: true });
-    },
-  };
-  return pair;
 }
 
 test('native delivery: gateway -> node A -> node B mailbox, no SMTP handoff, relay state stays body-free', async () => {
