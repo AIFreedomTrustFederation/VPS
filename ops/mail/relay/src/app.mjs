@@ -272,7 +272,7 @@ export function createRelay({
     try { payload = JSON.parse(raw.toString('utf8')); } catch { store.bump('rejected_policy'); throw new HttpError(400, 'body_not_json'); }
     let message;
     try {
-      message = validateMessage(payload, { sender: config.sender, base: config.base });
+      message = validateMessage(payload, { sender: config.sender, base: config.base, allowNativeId: true });
     } catch (err) {
       if (err instanceof PolicyViolation) { store.bump('rejected_policy'); throw new HttpError(422, err.reason); }
       throw err;

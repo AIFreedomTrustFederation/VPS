@@ -50,3 +50,12 @@ test('parity: the accepted message is normalised and the rejected ones carry a r
   assert.equal(outcome(worker, good).ok.to, RECIPIENT);
   for (const name of Object.keys(cases)) if (name !== 'good') assert.ok(outcome(worker, cases[name]).err, name);
 });
+
+test('native envelope identity is opt-in; gateway policy remains closed to extra fields', () => {
+  const id = 'aabbccdd-1234-4abc-8def-123456789abc';
+  for (const mod of [worker, relay]) {
+    assert.throws(() => mod.validateMessage({...good,id},{sender,base}), e=>e.reason==='unexpected_field');
+    assert.deepEqual(mod.validateMessage({...good,id},{sender,base,allowNativeId:true}), outcome(mod,good).ok);
+    assert.throws(() => mod.validateMessage({...good,id:'bad'},{sender,base,allowNativeId:true}), e=>e.reason==='message_id_invalid');
+  }
+});

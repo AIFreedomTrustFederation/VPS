@@ -185,8 +185,14 @@ test('live process owns drain exclusively; SIGKILL releases lock without stealin
   const [data] = await Promise.race([once(child.stdout, 'data'), exited.then(() => { throw new Error('worker exited before lock'); })]);
   assert.match(String(data), /locked/);
   // A second connection in this process must not disturb the other process.
-  assert.equal((await q.drainOnce({ deliver: async () => assert.fail('concurrent delivery') })).locked, true);
-  assert.equal((await f.reopen().drainOnce({ deliver: async () => assert.fail('concurrent delivery') })).locked, true);
+  // Advance beyond the child's persisted backoff: a broken lock must not
+  // appear to pass merely because no record is eligible for delivery yet.
+  f.advance(1000);
+  let concurrentCalls = 0;
+  const rejectConcurrent = async () => { concurrentCalls++; throw new Error('concurrent delivery'); };
+  assert.equal((await q.drainOnce({ deliver: rejectConcurrent })).locked, true);
+  assert.equal((await f.reopen().drainOnce({ deliver: rejectConcurrent })).locked, true);
+  assert.equal(concurrentCalls,0);
   const other = q.enqueue({ ...f.message, subject: 'admitted during transport' });
   child.kill('SIGKILL');
   await exited;

@@ -32,10 +32,15 @@ function acquireLock(dir, name, waitMs = 0) {
   const db = new DatabaseSync(path);
   try {
     db.exec('PRAGMA busy_timeout = ' + waitMs);
+    // Materialize a real database and acquire a write transaction on an
+    // actual page. An empty SQLite inode is not a portable lock primitive.
+    db.exec('CREATE TABLE IF NOT EXISTS coordination (id INTEGER PRIMARY KEY CHECK(id=1), epoch INTEGER NOT NULL)');
     db.exec('BEGIN IMMEDIATE');
+    db.exec('INSERT INTO coordination(id,epoch) VALUES (1,1) ON CONFLICT(id) DO UPDATE SET epoch=epoch+1');
   } catch (err) {
     db.close();
-    if (err.errcode === 5 || err.errcode === 6) return null;
+    const primary = Number(err.errcode) & 0xff;
+    if (primary === 5 || primary === 6) return null;
     throw err;
   }
   return () => { try { db.exec('ROLLBACK'); } finally { db.close(); } };
