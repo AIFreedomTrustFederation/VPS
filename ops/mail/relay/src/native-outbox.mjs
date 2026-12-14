@@ -21,8 +21,12 @@ const MAX_DRAIN_MS = 10 * 60 * 1000;
 // These are coordination files only; message bytes stay in encrypted records.
 function acquireLock(dir, name, waitMs = 0) {
   const path = join(dir, name);
-  const fd = openSync(path, constants.O_CREAT | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
-  closeSync(fd);
+  // Never open/close an existing SQLite inode outside SQLite: POSIX may
+  // release this process's active advisory locks on an unrelated close.
+  try {
+    const fd = openSync(path, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
+    closeSync(fd);
+  } catch (err) { if (err.code !== 'EEXIST') throw err; }
   const st = lstatSync(path);
   if (!st.isFile() || (st.mode & 0o077)) throw new Error('outbox coordination file must be private');
   const db = new DatabaseSync(path);
