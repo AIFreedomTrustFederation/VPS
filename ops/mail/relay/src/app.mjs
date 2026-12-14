@@ -1,6 +1,8 @@
 // HTTP surface of the relay.
 //   POST /v1/send              signed message from the Federation gateway
+//   POST /v1/deliver           signed native delivery from another Federation node
 //   POST /internal/mox-webhook outgoing-delivery events from the local Mox
+//   GET  /v1/mailbox           authenticated recipient mailbox view
 //   GET  /healthz              liveness + non-sensitive state
 import { randomBytes, timingSafeEqual, createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -8,6 +10,7 @@ import { verifySignature, SignatureError } from './signature.mjs';
 import { validateMessage, PolicyViolation } from './policy.mjs';
 import { recipientDecision, dailyCap } from './limits.mjs';
 import { MoxError } from './mox-client.mjs';
+import { deliverNative, matchNativeRoute, NativeDeliveryError } from './native-delivery.mjs';
 
 export const MAX_SEND_BODY_BYTES = 16 * 1024;
 export const MAX_HOOK_BODY_BYTES = 64 * 1024;
@@ -50,7 +53,10 @@ function reply(res, status, body) {
   res.end(json);
 }
 
-export function createRelay({ config, store, mox, logger, now = () => Date.now(), killSwitchFile = config.killSwitchFile }) {
+export function createRelay({
+  config, store, mox, logger, mailbox = null, now = () => Date.now(),
+  killSwitchFile = config.killSwitchFile, nativeSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+}) {
   const isDisabled = () => config.disabled === true || Boolean(killSwitchFile && existsSync(killSwitchFile));
 
   async function handleSend(req, res, reqId) {
@@ -108,6 +114,33 @@ export function createRelay({ config, store, mox, logger, now = () => Date.now()
       logger.log('send', { reqId, result: 'rejected', reason: 'daily_cap', cap, rcpt: rcptShort });
       throw new HttpError(429, 'daily_cap');
     }
+    // Native node-to-node recipients never fall back to the local Mox: an
+    // unreachable mailbox node is a hard failure, not a silent SMTP detour.
+    const route = matchNativeRoute(config.nativeRoutes || [], message.to);
+    if (route) {
+      // Reserve the slot before the handoff; a failed handoff still counts, which
+      // errs on the side of sending less.
+      store.recordSend(rcpt, now());
+      store.save();
+      try {
+        const out = await deliverNative({
+          route: { ...route, from: route.from || config.sender.raw },
+          message: { to: message.to, subject: message.subject, text: message.text },
+          sleep: nativeSleep,
+          now,
+        });
+        store.bump(out.duplicate ? 'native_duplicate' : 'native_delivered');
+        store.save();
+        logger.log('send', { reqId, result: out.duplicate ? 'native_duplicate' : 'native_delivered', delivery: 'native', id: out.id, ms: now() - started });
+        return reply(res, 202, { status: 'accepted', id: out.id || reqId, delivery: 'native' });
+      } catch (err) {
+        store.bump('handoff_failed');
+        store.save();
+        const reason = err instanceof NativeDeliveryError ? `native_${err.status}` : 'native_error';
+        logger.log('send', { reqId, result: 'handoff_failed', reason, ms: now() - started });
+        throw new HttpError(502, 'upstream_unavailable');
+      }
+    }
     // Reserve the slot before the handoff; a failed handoff still counts, which
     // errs on the side of sending less.
     store.recordSend(rcpt, now());
@@ -163,6 +196,55 @@ export function createRelay({ config, store, mox, logger, now = () => Date.now()
     return reply(res, 200, { status: 'ok' });
   }
 
+  // Inbound native delivery: the same signed envelope and policy as the gateway
+  // path, persisted to the recipient's mailbox instead of handed to Mox.
+  async function handleDeliver(req, res, reqId) {
+    const started = now();
+    if (!mailbox || !mailbox.enabled) { store.bump('rejected_no_mailbox'); store.save(); throw new HttpError(503, 'mailbox_unavailable'); }
+    if (!String(req.headers['content-type'] || '').toLowerCase().startsWith('application/json')) throw new HttpError(415, 'content_type');
+    const raw = await readBody(req, MAX_SEND_BODY_BYTES);
+    let nonce;
+    try {
+      ({ nonce } = verifySignature({ header: req.headers['x-aift-signature'], rawBody: raw, secrets: config.hmacSecrets, nowMs: now() }));
+    } catch (err) {
+      if (err instanceof SignatureError) { store.bump('rejected_signature'); throw new HttpError(401, err.reason); }
+      throw err;
+    }
+    if (store.seenNonce(nonce, now())) { store.bump('rejected_replay'); throw new HttpError(409, 'replay'); }
+    let payload;
+    try { payload = JSON.parse(raw.toString('utf8')); } catch { store.bump('rejected_policy'); throw new HttpError(400, 'body_not_json'); }
+    let message;
+    try {
+      message = validateMessage(payload, { sender: config.sender, base: config.base });
+    } catch (err) {
+      if (err instanceof PolicyViolation) { store.bump('rejected_policy'); throw new HttpError(422, err.reason); }
+      throw err;
+    }
+    // Remember the signature before the durable write so a concurrent duplicate is refused.
+    store.rememberNonce(nonce, now());
+    const id = createHash('sha256').update(raw).digest('hex');
+    const record = { id, from: payload.from, to: message.to, subject: message.subject, text: message.text, receivedAt: now(), bytes: raw.length };
+    const result = mailbox.put(id, record);
+    store.save();
+    if (result.duplicate) {
+      store.bump('rejected_replay');
+      logger.log('deliver', { reqId, result: 'duplicate', id });
+      throw new HttpError(409, 'replay');
+    }
+    store.bump('native_delivered');
+    logger.log('deliver', { reqId, result: 'accepted', id, ms: now() - started });
+    return reply(res, 202, { status: 'accepted', id, delivery: 'native' });
+  }
+
+  function handleMailbox(req, res) {
+    if (!mailbox || !mailbox.enabled || !config.mailboxToken) throw new HttpError(404, 'not_found');
+    const auth = String(req.headers.authorization || '');
+    if (!safeEqual(auth, `Bearer ${config.mailboxToken}`)) throw new HttpError(401, 'mailbox_auth');
+    const url = new URL(req.url || '/', 'http://localhost');
+    const messages = mailbox.list(Number(url.searchParams.get('limit') || 50));
+    return reply(res, 200, { status: 'ok', count: messages.length, messages });
+  }
+
   function handleHealth(res) {
     const cap = dailyCap(now(), { warmupStart: config.warmupStart, steadyCap: config.steadyDailyCap });
     return reply(res, 200, {
@@ -171,6 +253,8 @@ export function createRelay({ config, store, mox, logger, now = () => Date.now()
       sentToday: store.sentToday(now()),
       dailyCap: cap,
       suppressed: Object.keys(store.state.suppression).length,
+      mailbox: mailbox ? mailbox.enabled : false,
+      nativeRoutes: (config.nativeRoutes || []).length,
       counters: store.state.counters,
     });
   }
@@ -196,7 +280,9 @@ export function createRelay({ config, store, mox, logger, now = () => Date.now()
     const path = String(req.url || '').split('?')[0];
     try {
       if (path === '/v1/send' && req.method === 'POST') return await handleSend(req, res, reqId);
+      if (path === '/v1/deliver' && req.method === 'POST') return await handleDeliver(req, res, reqId);
       if (path === '/internal/mox-webhook' && req.method === 'POST') return await handleHook(req, res, reqId);
+      if (path === '/v1/mailbox' && req.method === 'GET') return handleMailbox(req, res);
       if (path === '/healthz' && req.method === 'GET') return handleHealth(res);
       throw new HttpError(404, 'not_found');
     } catch (err) {

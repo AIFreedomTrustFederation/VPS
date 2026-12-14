@@ -2,6 +2,7 @@
 // read from a file under the mounted secrets directory (never from the
 // environment, never from Compose files, never logged).
 import { readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import { normalizeBaseUrl, parseFrom } from './policy.mjs';
 
 function readSecretFile(path, { required = true, label }) {
@@ -16,6 +17,43 @@ function readSecretFile(path, { required = true, label }) {
   return value;
 }
 
+function readNativeRoutes(path, env, defaultFrom) {
+  if (!path) return [];
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(path, 'utf8'));
+  } catch (err) {
+    throw new Error(`MAIL_NATIVE_ROUTES_FILE is not valid JSON: ${String(err?.message || err).slice(0, 120)}`);
+  }
+  if (!Array.isArray(parsed)) throw new Error('MAIL_NATIVE_ROUTES_FILE must contain a JSON array');
+  return parsed.map((route, index) => {
+    const label = `native route ${index}`;
+    if (!route || typeof route !== 'object') throw new Error(`${label} must be an object`);
+    const { domain, url, secretFile, from } = route;
+    if (typeof domain !== 'string' || !domain.trim()) throw new Error(`${label} needs a domain`);
+    if (typeof url !== 'string' || !url) throw new Error(`${label} needs a url`);
+    if (!secretFile) throw new Error(`${label} needs a secretFile`);
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(url);
+    } catch {
+      throw new Error(`${label} url is not a URL`);
+    }
+    if (parsedUrl.protocol !== 'https:' && env.MAIL_NATIVE_ALLOW_HTTP !== '1') {
+      throw new Error(`${label} url must be https (loopback http requires MAIL_NATIVE_ALLOW_HTTP=1)`);
+    }
+    if (parsedUrl.username || parsedUrl.password) throw new Error(`${label} url must not contain credentials`);
+    let end = parsedUrl.pathname.length;
+    while (end > 0 && parsedUrl.pathname[end - 1] === '/') end -= 1;
+    return {
+      domain: domain.trim().toLowerCase(),
+      url: `${parsedUrl.origin}${parsedUrl.pathname.slice(0, end)}`,
+      secret: readSecretFile(secretFile, { label: `${label} secret` }),
+      from: typeof from === 'string' && from ? from : defaultFrom,
+    };
+  });
+}
+
 export function loadConfig(env = process.env) {
   if (!env.MAIL_FROM) throw new Error('MAIL_FROM is required');
   if (!env.MAIL_PUBLIC_BASE_URL) throw new Error('MAIL_PUBLIC_BASE_URL is required');
@@ -28,10 +66,13 @@ export function loadConfig(env = process.env) {
   if (warmupStart && !/^\d{4}-\d{2}-\d{2}$/.test(warmupStart)) throw new Error('MAIL_WARMUP_START must be YYYY-MM-DD');
   const steadyDailyCap = Number(env.MAIL_DAILY_CAP_MAX || 1000);
   if (!Number.isInteger(steadyDailyCap) || steadyDailyCap < 0) throw new Error('MAIL_DAILY_CAP_MAX must be a non-negative integer');
+  const stateDir = env.MAIL_RELAY_STATE_DIR || '/var/lib/aift-mail-relay';
+  const retentionDays = Number(env.MAIL_MAILBOX_RETENTION_DAYS ?? 30);
+  if (!Number.isFinite(retentionDays) || retentionDays < 0) throw new Error('MAIL_MAILBOX_RETENTION_DAYS must be a non-negative number');
   return {
     listenHost: env.MAIL_RELAY_LISTEN_HOST || '127.0.0.1',
     port: Number(env.MAIL_RELAY_PORT || 8787),
-    stateDir: env.MAIL_RELAY_STATE_DIR || '/var/lib/aift-mail-relay',
+    stateDir,
     killSwitchFile: env.MAIL_RELAY_KILL_FILE || '/var/lib/aift-mail-relay/KILL',
     disabled: env.MAIL_RELAY_DISABLED === '1',
     sender,
@@ -45,6 +86,10 @@ export function loadConfig(env = process.env) {
       login: env.MOX_WEBAPI_LOGIN || sender.address,
       password: readSecretFile(env.MOX_WEBAPI_PASSWORD_FILE, { label: 'MOX_WEBAPI_PASSWORD' }),
     },
+    nativeRoutes: readNativeRoutes(env.MAIL_NATIVE_ROUTES_FILE, env, sender.raw),
+    mailboxToken: readSecretFile(env.MAIL_MAILBOX_TOKEN_FILE, { required: false, label: 'MAIL_MAILBOX_TOKEN' }),
+    mailboxDir: env.MAIL_MAILBOX_DIR || '/var/lib/aift-mailbox',
+    mailboxRetentionMs: retentionDays * 24 * 60 * 60 * 1000,
     warmupStart,
     steadyDailyCap,
   };
