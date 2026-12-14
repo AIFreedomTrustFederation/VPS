@@ -7,7 +7,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync
 import { join } from 'node:path';
 
 const DEFAULT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
-const ID_RE = /^[0-9a-f]{64}$/;
+const ID_RE = /^[0-9a-f]{64}$|^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export class MailboxStore {
   // dir: null => memory only (tests). retentionMs: prune older messages.

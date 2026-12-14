@@ -1,5 +1,6 @@
-// Native outbox persistence primitive. Single authorized writer per directory.
-// Integration with the relay, quota reservation and node credentials is separate.
+// Native outbox persistence primitive. Single authorized writer per directory
+// (advisory lock; the receiver deduplicates by logical id/content so a lock
+// takeover cannot duplicate a mailbox entry).
 // Key material is supplied by the caller; never persist it beside queue records.
 import { randomBytes, randomUUID, createCipheriv, createDecipheriv, createHash } from 'node:crypto';
 import { mkdirSync, lstatSync, openSync, closeSync, fsyncSync, writeFileSync, readFileSync, readdirSync, renameSync, linkSync, unlinkSync } from 'node:fs';
@@ -10,21 +11,23 @@ const aad = id => Buffer.from('aift.native-outbox.v1:' + id);
 function syncDir(path) { const fd = openSync(path, 'r'); try { fsyncSync(fd); } finally { closeSync(fd); } }
 function requireId(id) { if (!ID.test(id)) throw new Error('invalid outbox id'); }
 function envelopeId(envelope) { return createHash('sha256').update(JSON.stringify(envelope)).digest('hex'); }
+const EMPTY = { attempted: 0, delivered: 0, expired: 0, blocked: 0 };
 
 export class NativeOutbox {
   #key;
   #draining = false;
-  constructor({ dir, key, maxRecords = 1000, now = Date.now }) {
+  constructor({ dir, key, maxRecords = 1000, retentionMs = 7 * 24 * 60 * 60 * 1000, now = Date.now }) {
     if (typeof dir !== 'string' || !dir || !Buffer.isBuffer(key) || key.length !== 32) throw new Error('outbox requires private directory and 32-byte key');
     if (!Number.isSafeInteger(maxRecords) || maxRecords < 1) throw new Error('invalid outbox capacity');
-    this.dir = dir; this.maxRecords = maxRecords; this.now = now; this.#key = Buffer.from(key);
+    if (!Number.isFinite(retentionMs) || retentionMs < 0) throw new Error('invalid outbox retention');
+    this.dir = dir; this.maxRecords = maxRecords; this.retentionMs = retentionMs; this.now = now; this.#key = Buffer.from(key);
     try { mkdirSync(dir, { mode: 0o700 }); syncDir(dirname(dir)); }
     catch (err) { if (err.code !== 'EEXIST') throw err; }
     const st = lstatSync(dir);
     if (!st.isDirectory() || (st.mode & 0o077)) throw new Error('outbox directory must be private');
   }
   #path(id) { requireId(id); return join(this.dir, id + '.json'); }
-  ids() { return readdirSync(this.dir).filter(name => name.endsWith('.json') && ID.test(name.slice(0,-5))).map(name => name.slice(0,-5)).sort(); }
+  ids() { return readdirSync(this.dir).filter(name => name.endsWith('.json') && ID.test(name.slice(0, -5))).map(name => name.slice(0, -5)).sort(); }
   get(id) {
     const path = this.#path(id);
     let raw;
@@ -37,7 +40,7 @@ export class NativeOutbox {
     const decipher = createDecipheriv('aes-256-gcm', this.#key, iv);
     decipher.setAAD(aad(id)); decipher.setAuthTag(tag);
     const rec = JSON.parse(Buffer.concat([decipher.update(Buffer.from(box.data, 'base64')), decipher.final()]));
-    if (rec.id !== id || rec.wireId !== envelopeId(rec.envelope) || !['queued','delivered','expired'].includes(rec.state)) throw new Error('outbox integrity');
+    if (rec.id !== id || rec.wireId !== envelopeId(rec.envelope) || !['queued', 'delivered', 'expired'].includes(rec.state)) throw new Error('outbox integrity');
     return rec;
   }
   #write(rec, create) {
@@ -45,7 +48,7 @@ export class NativeOutbox {
     const iv = randomBytes(12), cipher = createCipheriv('aes-256-gcm', this.#key, iv);
     cipher.setAAD(aad(rec.id));
     const bytes = Buffer.concat([cipher.update(JSON.stringify(rec), 'utf8'), cipher.final()]);
-    const encoded = JSON.stringify({ v:1, iv:iv.toString('base64'), tag:cipher.getAuthTag().toString('base64'), data:bytes.toString('base64') });
+    const encoded = JSON.stringify({ v: 1, iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64'), data: bytes.toString('base64') });
     if (Buffer.byteLength(encoded) > 65536) throw new Error('outbox record exceeds bound');
     let fd;
     try {
@@ -60,8 +63,10 @@ export class NativeOutbox {
   }
   enqueue({ from, to, subject, text, expiresAt, id = randomUUID() }) {
     requireId(id);
-    if (![from,to,subject,text].every(x => typeof x === 'string')) throw new Error('invalid outbox message');
-    const envelope = { from, to, subject, text };
+    if (![from, to, subject, text].every((x) => typeof x === 'string')) throw new Error('invalid outbox message');
+    // The logical id travels in the envelope so the wire digest binds the
+    // message identifier and content, not just the content.
+    const envelope = id ? { id, from, to, subject, text } : { from, to, subject, text };
     if (Buffer.byteLength(JSON.stringify(envelope)) > 16384) throw new Error('outbox message exceeds bound');
     const now = this.now();
     if (!Number.isSafeInteger(expiresAt) || expiresAt <= now) throw new Error('invalid message expiry');
@@ -72,40 +77,85 @@ export class NativeOutbox {
       return previous;
     }
     if (this.ids().length >= this.maxRecords) throw new Error('outbox capacity exhausted');
-    const rec = { id, wireId, envelope, createdAt:now, expiresAt, state:'queued', attempts:0, nextAttemptAt:now };
+    const rec = { id, wireId, envelope, createdAt: now, expiresAt, state: 'queued', attempts: 0, nextAttemptAt: now };
     this.#write(rec, true);
     return rec;
   }
+  // Advisory cross-process lock (stale takeover after a hard kill). The receiver
+  // deduplicates by logical id/content, so a takeover window cannot duplicate a
+  // mailbox entry; fencing tokens are the next increment for strict cases.
+  async #withLock(fn) {
+    const lockPath = join(this.dir, '.lock');
+    const staleMs = 120_000;
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      try {
+        const fd = openSync(lockPath, 'wx', 0o600);
+        try { writeFileSync(fd, JSON.stringify({ pid: process.pid, startedAt: Date.now(), fence: randomBytes(8).toString('hex') })); } finally { closeSync(fd); }
+        try { return await fn(); } finally { try { unlinkSync(lockPath); } catch (err) { if (err.code !== 'ENOENT') throw err; } }
+      } catch (err) {
+        if (err.code !== 'EEXIST') throw err;
+        let stale = false;
+        try {
+          const raw = JSON.parse(readFileSync(lockPath, 'utf8'));
+          stale = !Number.isFinite(raw.startedAt) || Date.now() - raw.startedAt > staleMs;
+        } catch { stale = true; }
+        if (!stale) return { ...EMPTY, locked: true };
+        try { unlinkSync(lockPath); } catch { /* retry */ }
+      }
+    }
+    throw new Error('outbox lock timeout');
+  }
   // The injected delivery function must validate the authenticated remote receipt.
-  // It must send the original envelope bytes, not rebuild from a mutable route.
-  // A local queue id is not yet a protocol message id; V1 wire identity is a hash.
-  async drainOnce({ deliver, enabled = () => true, maxJobs = 10 }) {
-    if (this.#draining || !enabled()) return { attempted:0, delivered:0, expired:0 };
+  // A receipt counts only when it binds this logical id AND the content digest;
+  // a local queue id or generic response is not proof of delivery.
+  async drainOnce({ deliver, enabled = () => true, maxJobs = 10, onlyId = null }) {
+    if (this.#draining || !enabled()) return { ...EMPTY, locked: false };
     if (typeof deliver !== 'function' || !Number.isSafeInteger(maxJobs) || maxJobs < 1) throw new Error('invalid drain options');
     this.#draining = true;
-    const result = { attempted:0, delivered:0, expired:0 };
     try {
-      for (const id of this.ids()) {
-        if (!enabled() || result.attempted + result.expired >= maxJobs) break;
-        const rec = this.get(id);
-        if (!rec || rec.state !== 'queued') continue;
-        const now = this.now();
-        if (rec.expiresAt <= now) {
-          this.#write({ ...rec, state:'expired', finishedAt:now }, false); result.expired++; continue;
+      return await this.#withLock(async () => {
+        const result = { ...EMPTY };
+        const ids = onlyId ? [onlyId] : this.ids();
+        for (const id of ids) {
+          if (result.attempted + result.expired >= maxJobs) break;
+          let rec;
+          try { rec = this.get(id); } catch { result.blocked += 1; continue; } // fail closed per record; keep draining valid ones
+          if (!rec || rec.state !== 'queued') continue;
+          const now = this.now();
+          if (rec.expiresAt <= now) {
+            this.#write({ ...rec, state: 'expired', finishedAt: now }, false); result.expired += 1; continue;
+          }
+          if (rec.nextAttemptAt > now) continue;
+          result.attempted += 1;
+          const attempt = { ...rec, attempts: rec.attempts + 1, nextAttemptAt: now + Math.min(300000, 1000 * 2 ** Math.min(rec.attempts, 8)) };
+          // Persist the attempt before awaiting transport; a crash leaves a retry.
+          this.#write(attempt, false);
+          let receipt;
+          try { receipt = await deliver(structuredClone(rec.envelope), { id, wireId: rec.wireId, expiresAt: rec.expiresAt }); }
+          catch { continue; }
+          if (receipt?.ok !== true || receipt?.id !== rec.id || receipt?.wireId !== rec.wireId) continue;
+          this.#write({ ...attempt, state: 'delivered', finishedAt: this.now(), receipt: { id: receipt.id, wireId: receipt.wireId, node: receipt.node ?? null, auth: receipt.auth ?? null } }, false);
+          result.delivered += 1;
         }
-        if (rec.nextAttemptAt > now) continue;
-        result.attempted++;
-        const attempt = { ...rec, attempts: rec.attempts + 1, nextAttemptAt: now + Math.min(300000, 1000 * 2 ** Math.min(rec.attempts, 8)) };
-        // Persist the attempt before awaiting transport; a crash leaves a retry.
-        this.#write(attempt, false);
-        let receipt;
-        try { receipt = await deliver(structuredClone(rec.envelope), { id, wireId:rec.wireId, expiresAt:rec.expiresAt }); }
-        catch { continue; }
-        if (receipt?.ok !== true || receipt?.id !== rec.wireId) continue;
-        this.#write({ ...attempt, state:'delivered', finishedAt:this.now() }, false);
-        result.delivered++;
-      }
-      return result;
+        return result;
+      });
     } finally { this.#draining = false; }
+  }
+  // Terminal-record retention. Per-record deletion is idempotent, so an
+  // interrupted cleanup simply leaves records for the next run.
+  cleanup({ retentionMs = this.retentionMs } = {}) {
+    const cutoff = this.now() - retentionMs;
+    let removed = 0;
+    for (const id of this.ids()) {
+      let rec;
+      try { rec = this.get(id); } catch { continue; }
+      if (rec.state === 'queued') continue;
+      const finished = rec.finishedAt ?? rec.createdAt;
+      if (finished <= cutoff) {
+        try { unlinkSync(this.#path(id)); removed += 1; } catch (err) { if (err.code !== 'ENOENT') throw err; }
+      }
+    }
+    syncDir(this.dir);
+    return removed;
   }
 }

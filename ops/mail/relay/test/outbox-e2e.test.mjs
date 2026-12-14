@@ -1,0 +1,217 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, readdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createServer } from 'node:http';
+import { randomBytes } from 'node:crypto';
+import { verificationLink, signWebhook } from './fixtures/gateway/email.mjs';
+import { NativeOutbox } from '../src/native-outbox.mjs';
+
+const MAIN = fileURLToPath(new URL('../src/main.mjs', import.meta.url));
+const FROM = 'AI Freedom Trust Federation <no-reply@mail.aifreedomtrust.com>';
+const BASE = 'https://booksmith.aifreedomtrust.com';
+const A_SECRET = 'e2e-a-secret-0123456789abcdef0123456789';
+const B_SECRET = 'e2e-b-secret-0123456789abcdef0123456789';
+const HASH_KEY = 'e2e-hash-key-0123456789abcdef0123456789';
+const MB_TOKEN = 'e2e-mailbox-token-0123456789abcdef0123';
+const DOMAIN = 'node-b.aift.test';
+const RECIPIENT = `zechariah@${DOMAIN}`;
+
+function secretFile(dir, name, value) {
+  const path = join(dir, name);
+  writeFileSync(path, value, { mode: 0o600 });
+  return path;
+}
+
+async function freePort() {
+  const server = createServer();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  await new Promise((resolve) => server.close(resolve));
+  return port;
+}
+
+async function waitFor(url, timeoutMs, logs = []) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(url);
+      if (res.ok) return;
+    } catch { /* not up yet */ }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error(`timed out waiting for ${url}; logs:\n${logs.join('')}`);
+}
+
+function spawnRelay(env) {
+  const child = spawn(process.execPath, [MAIN], { env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const logs = [];
+  child.stdout.on('data', (d) => logs.push(String(d)));
+  child.stderr.on('data', (d) => logs.push(String(d)));
+  return {
+    child,
+    logs,
+    url: `http://127.0.0.1:${env.MAIL_RELAY_PORT}`,
+    stop: (signal = 'SIGTERM') => new Promise((resolve) => {
+      child.once('exit', resolve);
+      child.kill(signal);
+      setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* already gone */ } resolve(); }, 3000);
+    }),
+  };
+}
+
+function relayEnv({ dir, port, hmacSecret, mailboxToken, mailboxDir, routesFile, outbox = null }) {
+  const env = {
+    MAIL_FROM: FROM,
+    MAIL_PUBLIC_BASE_URL: BASE,
+    MAIL_RELAY_HMAC_SECRET_FILE: secretFile(dir, 'hmac-secret', hmacSecret),
+    MAIL_RELAY_HASH_KEY_FILE: secretFile(dir, 'hash-key', HASH_KEY),
+    MAIL_RELAY_PORT: String(port),
+    MAIL_RELAY_STATE_DIR: dir,
+    MOX_WEBAPI_URL: 'http://127.0.0.1:9/webapi/v0/',
+    MOX_WEBAPI_PASSWORD_FILE: secretFile(dir, 'mox-password', 'mox-password-0123456789abcdef0123456789'),
+    MOX_WEBHOOK_TOKEN_FILE: secretFile(dir, 'webhook-token', 'webhook-token-0123456789abcdef0123456789'),
+  };
+  if (mailboxToken) env.MAIL_MAILBOX_TOKEN_FILE = secretFile(dir, 'mailbox-token', mailboxToken);
+  if (mailboxDir) env.MAIL_MAILBOX_DIR = mailboxDir;
+  if (routesFile) { env.MAIL_NATIVE_ROUTES_FILE = routesFile; env.MAIL_NATIVE_ALLOW_HTTP = '1'; }
+  if (outbox) {
+    env.MAIL_OUTBOX_DIR = outbox.dir;
+    env.MAIL_OUTBOX_KEY_FILE = outbox.keyFile;
+    env.MAIL_OUTBOX_INTERVAL_MS = '250';
+  }
+  return env;
+}
+
+async function sendSigned(url, secret, body) {
+  const raw = JSON.stringify(body);
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-aift-signature': signWebhook(secret, Math.floor(Date.now() / 1000), raw) },
+    body: raw,
+  });
+  return { status: res.status, json: await res.json() };
+}
+
+test('AetherPost V3: encrypted outbox interruption recovery with stable identity and single delivery', { timeout: 90000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'aetherpost-v3-'));
+  const dirA = join(root, 'a');
+  const dirB = join(root, 'b');
+  mkdirSync(dirA);
+  mkdirSync(dirB);
+  const outboxDir = join(root, 'a-outbox');
+  const outboxKey = randomBytes(32);
+  const outboxKeyFile = join(root, 'outbox-key');
+  writeFileSync(outboxKeyFile, outboxKey, { mode: 0o600 });
+
+  const portB = await freePort();
+  const routesFile = join(root, 'routes.json');
+  writeFileSync(routesFile, JSON.stringify([{
+    domain: DOMAIN,
+    url: `http://127.0.0.1:${portB}`,
+    secretFile: secretFile(dirB, 'b-hmac-secret', B_SECRET),
+    from: FROM,
+  }]), { mode: 0o600 });
+
+  let a;
+  let b;
+  const startB = async () => {
+    b = spawnRelay(relayEnv({ dir: dirB, port: portB, hmacSecret: B_SECRET, mailboxToken: MB_TOKEN, mailboxDir: join(root, 'b-mailbox') }));
+    await waitFor(`${b.url}/healthz`, 10000, b.logs);
+  };
+  const startA = async () => {
+    const portA = await freePort();
+    a = spawnRelay(relayEnv({
+      dir: dirA, port: portA, hmacSecret: A_SECRET,
+      routesFile,
+      mailboxDir: join(root, 'a-mailbox'),
+      outbox: { dir: outboxDir, keyFile: outboxKeyFile },
+    }));
+    await waitFor(`${a.url}/healthz`, 10000, a.logs);
+    return a.url;
+  };
+
+  const link = verificationLink(BASE, 'v3-token-0123456789abcdef');
+  const message = { to: RECIPIENT, subject: 'V3 durable recovery', text: `Original message\\n\\nOpen ${link}\\n\\nAIFT` };
+
+  try {
+    // A with the encrypted outbox, B stopped: the send must persist and stay pending.
+    const aUrl = await startA();
+    const sent = await sendSigned(`${aUrl}/v1/send`, A_SECRET, { from: FROM, ...message });
+    assert.equal(sent.status, 202);
+    assert.equal(sent.json.delivery, 'pending');
+    assert.equal(sent.json.status, 'accepted');
+    const id = sent.json.id;
+    assert.match(id, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
+    assert.equal(sent.json.wireId === undefined, false);
+    assert.match(sent.json.wireId, /^[0-9a-f]{64}$/);
+
+    // The queue record is encrypted and contains no plaintext.
+    const q = new NativeOutbox({ dir: outboxDir, key: outboxKey });
+    const queued = q.get(id);
+    assert.ok(queued);
+    assert.equal(queued.state, 'queued');
+    assert.equal(queued.envelope.id, id);
+    assert.equal(queued.envelope.from, FROM);
+    assert.equal(queued.envelope.to, RECIPIENT);
+    assert.equal(queued.envelope.subject, message.subject);
+    assert.equal(queued.envelope.text, message.text);
+    for (const file of readdirSync(outboxDir).filter((f) => f.endsWith('.json'))) {
+      const disk = readFileSync(join(outboxDir, file), 'utf8');
+      assert.ok(!disk.includes(message.text));
+      assert.ok(!disk.includes(message.subject));
+    }
+
+    // Terminate the sending process; restart it with the same storage; the queue record survives.
+    await a.stop('SIGKILL');
+    const aUrl2 = await startA();
+    const afterRestart = new NativeOutbox({ dir: outboxDir, key: outboxKey }).get(id);
+    assert.ok(afterRestart);
+    assert.equal(afterRestart.state, 'queued');
+    assert.deepEqual(afterRestart.envelope, queued.envelope);
+
+    // Restart the receiving node; the scheduled worker automatically delivers the original.
+    await startB();
+    const deadline = Date.now() + 15000;
+    let mailbox = null;
+    while (Date.now() < deadline) {
+      const res = await fetch(`${b.url}/v1/mailbox`, { headers: { authorization: `Bearer ${MB_TOKEN}` } });
+      mailbox = await res.json();
+      if (mailbox.count >= 1) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(mailbox.count, 1, 'exactly one logical mailbox entry');
+    const stored = mailbox.messages[0];
+    assert.equal(stored.id, id);
+    assert.equal(stored.from, FROM);
+    assert.equal(stored.to, RECIPIENT);
+    assert.equal(stored.subject, message.subject);
+    assert.equal(stored.text, message.text);
+
+    // The durable terminal state carries the authenticated receipt bound to the original id/digest/node/auth.
+    const terminal = new NativeOutbox({ dir: outboxDir, key: outboxKey }).get(id);
+    assert.equal(terminal.state, 'delivered');
+    assert.equal(terminal.receipt.id, id);
+    assert.equal(terminal.receipt.wireId, sent.json.wireId);
+    assert.equal(terminal.receipt.node, `127.0.0.1:${portB}`);
+    assert.equal(terminal.receipt.auth, 'hmac-v1');
+
+    // Restart both processes; the completed message must not be redelivered.
+    await a.stop('SIGKILL');
+    await b.stop('SIGKILL');
+    await startA();
+    await startB();
+    await new Promise((r) => setTimeout(r, 1500));
+    const afterBoth = await (await fetch(`${b.url}/v1/mailbox`, { headers: { authorization: `Bearer ${MB_TOKEN}` } })).json();
+    assert.equal(afterBoth.count, 1, 'no redelivery after both processes restart');
+    const terminalAgain = new NativeOutbox({ dir: outboxDir, key: outboxKey }).get(id);
+    assert.equal(terminalAgain.state, 'delivered');
+  } finally {
+    if (a) await a.stop('SIGTERM');
+    if (b) await b.stop('SIGTERM');
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -87,8 +87,9 @@ export function isAllowedLink(link, base) {
 // payload: parsed JSON from the gateway. Returns the normalised message.
 export function validateMessage(payload, { sender, base }) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new PolicyViolation('body_not_object');
-  const allowed = new Set(['from', 'to', 'subject', 'text']);
+  const allowed = new Set(['from', 'to', 'subject', 'text', 'id']);
   for (const key of Object.keys(payload)) if (!allowed.has(key)) throw new PolicyViolation('unexpected_field');
+  if (payload.id !== undefined && (typeof payload.id !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(payload.id))) throw new PolicyViolation('message_id_invalid');
   // Exactly one recipient: a single string address, no lists.
   if (typeof payload.to !== 'string' || /[,;\s]/.test(payload.to.trim())) throw new PolicyViolation('recipient_not_single');
   const to = normalizeRecipient(payload.to);

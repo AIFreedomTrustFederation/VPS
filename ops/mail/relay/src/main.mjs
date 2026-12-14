@@ -5,6 +5,8 @@ import { MailboxStore } from './mailbox.mjs';
 import { MoxClient } from './mox-client.mjs';
 import { createLogger } from './logger.mjs';
 import { createRelay } from './app.mjs';
+import { NativeOutbox } from './native-outbox.mjs';
+import { deliverOutboxJob } from './native-delivery.mjs';
 
 const logger = createLogger();
 let config;
@@ -18,7 +20,15 @@ try {
 const store = new RelayStore({ dir: config.stateDir, hashKey: config.hashKey });
 const mailbox = new MailboxStore({ dir: config.mailboxDir, retentionMs: config.mailboxRetentionMs });
 const mox = new MoxClient(config.mox);
-const relay = createRelay({ config, store, mox, logger, mailbox });
+const outbox = config.outboxDir ? new NativeOutbox({
+  dir: config.outboxDir,
+  key: config.outboxKey,
+  maxRecords: config.outboxMaxRecords,
+  retentionMs: config.outboxRetentionMs,
+  now: () => Date.now(),
+}) : null;
+const deliverJob = (envelope, meta) => deliverOutboxJob(envelope, meta, { routes: config.nativeRoutes });
+const relay = createRelay({ config, store, mox, logger, mailbox, outbox, deliverJob });
 const server = createServer(relay.handler);
 server.requestTimeout = 15000;
 server.headersTimeout = 10000;
@@ -35,9 +45,23 @@ const timer = setInterval(() => {
   mailbox.prune();
 }, 60 * 1000);
 timer.unref();
+let outboxTimer = null;
+let cleanupTimer = null;
+if (outbox) {
+  const drain = () => outbox.drainOnce({ deliver: deliverJob, maxJobs: 10 }).catch((err) => logger.log('outbox_drain_error', { message: String(err?.message || err).slice(0, 200) }));
+  drain();
+  outboxTimer = setInterval(drain, config.outboxIntervalMs);
+  cleanupTimer = setInterval(() => {
+    try { outbox.cleanup(); } catch (err) { logger.log('outbox_cleanup_error', { message: String(err?.message || err).slice(0, 200) }); }
+  }, 60 * 1000);
+  outboxTimer.unref();
+  cleanupTimer.unref();
+}
 for (const sig of ['SIGTERM', 'SIGINT']) {
   process.on(sig, () => {
     clearInterval(timer);
+    if (outboxTimer) clearInterval(outboxTimer);
+    if (cleanupTimer) clearInterval(cleanupTimer);
     server.close(() => { store.save(); process.exit(0); });
     setTimeout(() => process.exit(0), 5000).unref();
   });

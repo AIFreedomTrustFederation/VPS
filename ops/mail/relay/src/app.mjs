@@ -7,7 +7,7 @@
 //   GET  /v1/mailbox/ui.js     viewer render/fetch module (no message data)
 //   GET  /v1/mailbox/ui-main.js viewer browser wiring (no message data)
 //   GET  /healthz              liveness + non-sensitive state
-import { randomBytes, timingSafeEqual, createHash } from 'node:crypto';
+import { randomBytes, timingSafeEqual, createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -72,7 +72,7 @@ function reply(res, status, body) {
 }
 
 export function createRelay({
-  config, store, mox, logger, mailbox = null, now = () => Date.now(),
+  config, store, mox, logger, mailbox = null, outbox = null, deliverJob = null, now = () => Date.now(),
   killSwitchFile = config.killSwitchFile, nativeSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 }) {
   const isDisabled = () => config.disabled === true || Boolean(killSwitchFile && existsSync(killSwitchFile));
@@ -140,6 +140,41 @@ export function createRelay({
       // errs on the side of sending less.
       store.recordSend(rcpt, now());
       store.save();
+      if (outbox && deliverJob) {
+        // Native V2: persistent logical id, encrypted durable queue, pending
+        // state and automatic scheduled retry. The envelope carries the id so
+        // a retry reuses the original identifier and content.
+        const id = randomUUID();
+        const envelope = { id, from: route.from || config.sender.raw, to: message.to, subject: message.subject, text: message.text };
+        const expiresAt = now() + 45 * 60 * 1000;
+        let job;
+        try {
+          job = outbox.enqueue({ ...envelope, expiresAt, id });
+        } catch (err) {
+          store.bump('outbox_rejected');
+          store.save();
+          logger.log('send', { reqId, result: 'outbox_rejected', reason: String(err?.message || err).slice(0, 120) });
+          throw new HttpError(503, 'outbox_unavailable');
+        }
+        let delivered = false;
+        try {
+          const outcome = await outbox.drainOnce({ deliver: deliverJob, onlyId: id, maxJobs: 1 });
+          delivered = outcome.delivered === 1;
+        } catch {
+          delivered = false;
+        }
+        const stored = outbox.get(id);
+        if (stored?.state === 'delivered') {
+          store.bump('outbox_delivered');
+          store.save();
+          logger.log('send', { reqId, result: 'outbox_delivered', id, delivery: 'native', ms: now() - started });
+          return reply(res, 202, { status: 'accepted', id, wireId: job.wireId, delivery: 'native' });
+        }
+        store.bump('outbox_queued');
+        store.save();
+        logger.log('send', { reqId, result: 'outbox_queued', id, delivery: 'native', pending: true, ms: now() - started });
+        return reply(res, 202, { status: 'accepted', id, wireId: job.wireId, delivery: 'pending' });
+      }
       try {
         const out = await deliverNative({
           route: { ...route, from: route.from || config.sender.raw },
@@ -238,17 +273,19 @@ export function createRelay({
       if (err instanceof PolicyViolation) { store.bump('rejected_policy'); throw new HttpError(422, err.reason); }
       throw err;
     }
-    const id = createHash('sha256').update(raw).digest('hex');
-    const record = { id, from: payload.from, to: message.to, subject: message.subject, text: message.text, receivedAt: now(), bytes: raw.length };
+    const wireId = createHash('sha256').update(raw).digest('hex');
+    const logicalId = typeof payload.id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(payload.id) ? payload.id : wireId;
+    const record = { id: logicalId, wireId, from: payload.from, to: message.to, subject: message.subject, text: message.text, receivedAt: now(), bytes: raw.length };
     const storedMatches = () => {
-      const saved = mailbox.get(id);
-      return Boolean(saved && ['id', 'from', 'to', 'subject', 'text', 'bytes'].every((key) => saved[key] === record[key]));
+      const saved = mailbox.get(logicalId);
+      return Boolean(saved && ['id', 'wireId', 'from', 'to', 'subject', 'text', 'bytes'].every((key) => saved[key] === record[key]));
     };
+    const receipt = () => ({ id: logicalId, wireId, node: String(req.headers.host || ''), auth: 'hmac-v1' });
     const duplicateReceipt = () => {
       store.bump('rejected_replay');
       store.save();
-      logger.log('deliver', { reqId, result: 'duplicate', id });
-      return reply(res, 409, { error: 'replay', id, delivery: 'native', stored: true });
+      logger.log('deliver', { reqId, result: 'duplicate', id: logicalId });
+      return reply(res, 409, { error: 'replay', ...receipt(), delivery: 'native', stored: true });
     };
     // A nonce alone is never evidence of storage. Only acknowledge a matching
     // readable mailbox record. Missing or corrupt records fail closed.
@@ -257,14 +294,14 @@ export function createRelay({
       store.bump('rejected_replay');
       throw new HttpError(409, 'replay');
     }
-    const result = mailbox.put(id, record);
+    const result = mailbox.put(logicalId, record);
     if (!storedMatches()) throw new HttpError(503, 'mailbox_integrity');
     store.rememberNonce(nonce, now());
     if (result.duplicate) return duplicateReceipt();
     store.bump('native_delivered');
     store.save();
-    logger.log('deliver', { reqId, result: 'accepted', id, ms: now() - started });
-    return reply(res, 202, { status: 'accepted', id, delivery: 'native', stored: true });
+    logger.log('deliver', { reqId, result: 'accepted', id: logicalId, ms: now() - started });
+    return reply(res, 202, { status: 'accepted', ...receipt(), delivery: 'native', stored: true });
   }
 
   function handleMailbox(req, res) {

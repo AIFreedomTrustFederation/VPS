@@ -66,3 +66,43 @@ export async function deliverNative({
   }
   throw lastError;
 }
+
+// Delivery of a queued native job. The receipt must bind the logical message id,
+// the content digest of the exact bytes sent, the receiving endpoint and the
+// authentication context; a generic or mismatched receipt never counts as
+// delivered. 409 replay with a matching record is a duplicate success.
+function boundReceipt(json, meta, route) {
+  if (json?.stored !== true || json?.delivery !== 'native') return false;
+  if (json.id !== meta.id || json.wireId !== meta.wireId) return false;
+  let host;
+  try { host = new URL(route.url).host; } catch { return false; }
+  return json.node === host && json.auth === 'hmac-v1';
+}
+
+export async function deliverOutboxJob(envelope, meta, { routes = [], fetchImpl = globalThis.fetch, timeoutMs = 5000, now = () => Date.now() } = {}) {
+  const route = matchNativeRoute(routes, envelope.to);
+  if (!route) return { ok: false, error: 'no_route' };
+  const body = JSON.stringify(envelope);
+  const timestamp = Math.floor(now() / 1000);
+  const header = signNative(route.secret, timestamp, body);
+  let res;
+  try {
+    res = await fetchImpl(`${route.url}/v1/deliver`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-aift-signature': header },
+      body,
+      signal: AbortSignal.timeout(timeoutMs),
+      redirect: 'error',
+    });
+  } catch {
+    return { ok: false, error: 'unreachable' };
+  }
+  const json = await res.json().catch(() => ({}));
+  if (res.status === 409 && json.error === 'replay') {
+    return boundReceipt(json, meta, route) ? { ok: true, id: json.id, wireId: json.wireId, node: json.node, auth: json.auth } : { ok: false, error: 'unverified_receipt' };
+  }
+  if (res.status !== 202) return { ok: false, error: `upstream_${res.status}` };
+  return boundReceipt(json, meta, route)
+    ? { ok: true, id: json.id, wireId: json.wireId, node: json.node, auth: json.auth }
+    : { ok: false, error: 'unverified_receipt' };
+}

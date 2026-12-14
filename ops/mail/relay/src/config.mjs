@@ -54,6 +54,24 @@ function readNativeRoutes(path, env, defaultFrom) {
   });
 }
 
+function readOutboxKeyFile(path) {
+  if (!path) return null;
+  const st = statSync(path);
+  if ((st.mode & 0o077) !== 0) throw new Error('MAIL_OUTBOX_KEY_FILE must not be group/world accessible (chmod 0600)');
+  const raw = readFileSync(path);
+  let key = raw.length === 32 ? raw : null;
+  if (!key) {
+    const text = raw.toString('utf8').trim();
+    if (/^[0-9a-f]{64}$/i.test(text)) key = Buffer.from(text, 'hex');
+    else if (/^[A-Za-z0-9+/]{43}=?$/.test(text)) {
+      const decoded = Buffer.from(text, 'base64');
+      if (decoded.length === 32) key = decoded;
+    }
+  }
+  if (!key || key.length !== 32) throw new Error('MAIL_OUTBOX_KEY_FILE must contain a 32-byte key');
+  return key;
+}
+
 export function loadConfig(env = process.env) {
   if (!env.MAIL_FROM) throw new Error('MAIL_FROM is required');
   if (!env.MAIL_PUBLIC_BASE_URL) throw new Error('MAIL_PUBLIC_BASE_URL is required');
@@ -69,6 +87,17 @@ export function loadConfig(env = process.env) {
   const stateDir = env.MAIL_RELAY_STATE_DIR || '/var/lib/aift-mail-relay';
   const retentionDays = Number(env.MAIL_MAILBOX_RETENTION_DAYS ?? 30);
   if (!Number.isFinite(retentionDays) || retentionDays < 0) throw new Error('MAIL_MAILBOX_RETENTION_DAYS must be a non-negative number');
+  const outboxDir = env.MAIL_OUTBOX_DIR || null;
+  const outboxKeyFile = env.MAIL_OUTBOX_KEY_FILE || null;
+  if (outboxDir && !outboxKeyFile) throw new Error('MAIL_OUTBOX_KEY_FILE is required when MAIL_OUTBOX_DIR is set');
+  if (outboxKeyFile && !outboxDir) throw new Error('MAIL_OUTBOX_DIR is required when MAIL_OUTBOX_KEY_FILE is set');
+  const outboxMaxRecords = Number(env.MAIL_OUTBOX_MAX_RECORDS || 1000);
+  if (!Number.isSafeInteger(outboxMaxRecords) || outboxMaxRecords < 1) throw new Error('MAIL_OUTBOX_MAX_RECORDS must be a positive integer');
+  const outboxRetentionDays = Number(env.MAIL_OUTBOX_RETENTION_DAYS ?? 7);
+  if (!Number.isFinite(outboxRetentionDays) || outboxRetentionDays < 0) throw new Error('MAIL_OUTBOX_RETENTION_DAYS must be a non-negative number');
+  const outboxIntervalMs = Number(env.MAIL_OUTBOX_INTERVAL_MS || 2000);
+  if (!Number.isSafeInteger(outboxIntervalMs) || outboxIntervalMs < 250) throw new Error('MAIL_OUTBOX_INTERVAL_MS must be an integer >= 250');
+  const outboxKey = readOutboxKeyFile(outboxDir ? outboxKeyFile : null);
   return {
     listenHost: env.MAIL_RELAY_LISTEN_HOST || '127.0.0.1',
     port: Number(env.MAIL_RELAY_PORT || 8787),
@@ -92,5 +121,10 @@ export function loadConfig(env = process.env) {
     mailboxRetentionMs: retentionDays * 24 * 60 * 60 * 1000,
     warmupStart,
     steadyDailyCap,
+    outboxDir,
+    outboxKey,
+    outboxMaxRecords,
+    outboxRetentionMs: outboxRetentionDays * 24 * 60 * 60 * 1000,
+    outboxIntervalMs,
   };
 }
