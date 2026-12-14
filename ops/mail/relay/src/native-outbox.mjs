@@ -1,9 +1,10 @@
-// Native outbox persistence primitive. Single authorized writer per directory
-// (advisory lock; the receiver deduplicates by logical id/content so a lock
-// takeover cannot duplicate a mailbox entry).
+// Native outbox persistence primitive. Local-filesystem coordination uses
+// SQLite's OS-backed writer locks; no timestamp-based lock stealing.
 // Key material is supplied by the caller; never persist it beside queue records.
 import { randomBytes, randomUUID, createCipheriv, createDecipheriv, createHash } from 'node:crypto';
-import { mkdirSync, lstatSync, openSync, closeSync, fsyncSync, writeFileSync, readFileSync, readdirSync, renameSync, linkSync, unlinkSync } from 'node:fs';
+import { mkdirSync, lstatSync, openSync, closeSync, fsyncSync, writeFileSync, readFileSync, readdirSync, renameSync, linkSync, unlinkSync, constants } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { performance } from 'node:perf_hooks';
 import { join, dirname } from 'node:path';
 
 const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -12,6 +13,30 @@ function syncDir(path) { const fd = openSync(path, 'r'); try { fsyncSync(fd); } 
 function requireId(id) { if (!ID.test(id)) throw new Error('invalid outbox id'); }
 function envelopeId(envelope) { return createHash('sha256').update(JSON.stringify(envelope)).digest('hex'); }
 const EMPTY = { attempted: 0, delivered: 0, expired: 0, blocked: 0 };
+const MAX_DRAIN_MS = 10 * 60 * 1000;
+
+// No lock-file unlink, stale timestamp, PID reuse, or takeover race. SQLite
+// releases the OS lock when the connection closes or the process dies.
+// Separate databases let admission proceed while a transport is in flight.
+// These are coordination files only; message bytes stay in encrypted records.
+function acquireLock(dir, name, waitMs = 0) {
+  const path = join(dir, name);
+  const fd = openSync(path, constants.O_CREAT | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
+  closeSync(fd);
+  const st = lstatSync(path);
+  if (!st.isFile() || (st.mode & 0o077)) throw new Error('outbox coordination file must be private');
+  const db = new DatabaseSync(path);
+  try {
+    db.exec('PRAGMA busy_timeout = ' + waitMs);
+    db.exec('BEGIN IMMEDIATE');
+  } catch (err) {
+    db.close();
+    if (err.errcode === 5 || err.errcode === 6) return null;
+    throw err;
+  }
+  return () => { try { db.exec('ROLLBACK'); } finally { db.close(); } };
+}
+
 
 export class NativeOutbox {
   #key;
@@ -25,6 +50,10 @@ export class NativeOutbox {
     catch (err) { if (err.code !== 'EEXIST') throw err; }
     const st = lstatSync(dir);
     if (!st.isDirectory() || (st.mode & 0o077)) throw new Error('outbox directory must be private');
+    // Mixed old/new writers are unsupported. Stop the old relay and inspect
+    // any legacy lock before removing it during the offline upgrade.
+    try { lstatSync(join(dir, '.lock')); throw new Error('legacy outbox lock requires offline migration'); }
+    catch (err) { if (err.code !== 'ENOENT') throw err; }
   }
   #path(id) { requireId(id); return join(this.dir, id + '.json'); }
   ids() { return readdirSync(this.dir).filter(name => name.endsWith('.json') && ID.test(name.slice(0, -5))).map(name => name.slice(0, -5)).sort(); }
@@ -71,39 +100,29 @@ export class NativeOutbox {
     const now = this.now();
     if (!Number.isSafeInteger(expiresAt) || expiresAt <= now) throw new Error('invalid message expiry');
     const wireId = envelopeId(envelope);
-    const previous = this.get(id);
-    if (previous) {
-      if (previous.wireId !== wireId || previous.expiresAt !== expiresAt) throw new Error('outbox id conflict');
-      return previous;
-    }
-    if (this.ids().length >= this.maxRecords) throw new Error('outbox capacity exhausted');
-    const rec = { id, wireId, envelope, createdAt: now, expiresAt, state: 'queued', attempts: 0, nextAttemptAt: now };
-    this.#write(rec, true);
-    return rec;
-  }
-  // Advisory cross-process lock (stale takeover after a hard kill). The receiver
-  // deduplicates by logical id/content, so a takeover window cannot duplicate a
-  // mailbox entry; fencing tokens are the next increment for strict cases.
-  async #withLock(fn) {
-    const lockPath = join(this.dir, '.lock');
-    const staleMs = 120_000;
-    for (let attempt = 0; attempt < 50; attempt += 1) {
-      try {
-        const fd = openSync(lockPath, 'wx', 0o600);
-        try { writeFileSync(fd, JSON.stringify({ pid: process.pid, startedAt: Date.now(), fence: randomBytes(8).toString('hex') })); } finally { closeSync(fd); }
-        try { return await fn(); } finally { try { unlinkSync(lockPath); } catch (err) { if (err.code !== 'ENOENT') throw err; } }
-      } catch (err) {
-        if (err.code !== 'EEXIST') throw err;
-        let stale = false;
-        try {
-          const raw = JSON.parse(readFileSync(lockPath, 'utf8'));
-          stale = !Number.isFinite(raw.startedAt) || Date.now() - raw.startedAt > staleMs;
-        } catch { stale = true; }
-        if (!stale) return { ...EMPTY, locked: true };
-        try { unlinkSync(lockPath); } catch { /* retry */ }
+    return this.#withMutation(() => {
+      const previous = this.get(id);
+      if (previous) {
+        if (previous.wireId !== wireId || previous.expiresAt !== expiresAt) throw new Error('outbox id conflict');
+        return previous;
       }
-    }
-    throw new Error('outbox lock timeout');
+      if (this.ids().length >= this.maxRecords) throw new Error('outbox capacity exhausted');
+      const rec = { id, wireId, envelope, createdAt: now, expiresAt, state: 'queued', attempts: 0, nextAttemptAt: now };
+      this.#write(rec, true);
+      return rec;
+    });
+  }
+  #withMutation(fn) {
+    const release = acquireLock(this.dir, '.admission.sqlite', 1000);
+    if (!release) throw new Error('outbox admission busy');
+    try { return fn(); } finally { release(); }
+  }
+  async #withLock(fn) {
+    const release = acquireLock(this.dir, '.drain.sqlite');
+    if (!release) return { ...EMPTY, locked: true };
+    const deadline = performance.now() + MAX_DRAIN_MS;
+    try { return await fn(() => performance.now() < deadline); }
+    finally { release(); }
   }
   // The injected delivery function must validate the authenticated remote receipt.
   // A receipt counts only when it binds this logical id AND the content digest;
@@ -113,11 +132,11 @@ export class NativeOutbox {
     if (typeof deliver !== 'function' || !Number.isSafeInteger(maxJobs) || maxJobs < 1) throw new Error('invalid drain options');
     this.#draining = true;
     try {
-      return await this.#withLock(async () => {
+      return await this.#withLock(async (withinLease) => {
         const result = { ...EMPTY };
         const ids = onlyId ? [onlyId] : this.ids();
         for (const id of ids) {
-          if (!enabled()) break;
+          if (!enabled() || !withinLease()) break;
           if (result.attempted + result.expired >= maxJobs) break;
           let rec;
           try { rec = this.get(id); } catch { result.blocked += 1; continue; } // fail closed per record; keep draining valid ones
@@ -127,16 +146,17 @@ export class NativeOutbox {
             this.#write({ ...rec, state: 'expired', finishedAt: now }, false); result.expired += 1; continue;
           }
           if (rec.nextAttemptAt > now) continue;
-          if (!enabled()) break;
+          if (!enabled() || !withinLease()) break;
           const attempt = { ...rec, attempts: rec.attempts + 1, nextAttemptAt: now + Math.min(300000, 1000 * 2 ** Math.min(rec.attempts, 8)) };
           // Persist the attempt before awaiting transport; a crash leaves a retry.
           this.#write(attempt, false);
           // Already in-flight delivery may finish; do not start another after disablement.
-          if (!enabled()) break;
+          if (!enabled() || !withinLease()) break;
           result.attempted += 1;
           let receipt;
           try { receipt = await deliver(structuredClone(rec.envelope), { id, wireId: rec.wireId, expiresAt: rec.expiresAt }); }
           catch { continue; }
+          if (!withinLease()) break;
           if (receipt?.ok !== true || receipt?.id !== rec.id || receipt?.wireId !== rec.wireId) continue;
           this.#write({ ...attempt, state: 'delivered', finishedAt: this.now(), receipt: { id: receipt.id, wireId: receipt.wireId, node: receipt.node ?? null, auth: receipt.auth ?? null, ...(receipt.receiptVersion === 1 ? {receiptVersion:1,nodeId:receipt.nodeId,recipient:receipt.recipient,signature:receipt.signature} : {}) } }, false);
           result.delivered += 1;
@@ -148,18 +168,21 @@ export class NativeOutbox {
   // Terminal-record retention. Per-record deletion is idempotent, so an
   // interrupted cleanup simply leaves records for the next run.
   cleanup({ retentionMs = this.retentionMs } = {}) {
-    const cutoff = this.now() - retentionMs;
-    let removed = 0;
-    for (const id of this.ids()) {
-      let rec;
-      try { rec = this.get(id); } catch { continue; }
-      if (rec.state === 'queued') continue;
-      const finished = rec.finishedAt ?? rec.createdAt;
-      if (finished <= cutoff) {
-        try { unlinkSync(this.#path(id)); removed += 1; } catch (err) { if (err.code !== 'ENOENT') throw err; }
+    if (!Number.isFinite(retentionMs) || retentionMs < 0) throw new Error('invalid outbox retention');
+    return this.#withMutation(() => {
+      const cutoff = this.now() - retentionMs;
+      let removed = 0;
+      for (const id of this.ids()) {
+        let rec;
+        try { rec = this.get(id); } catch { continue; }
+        if (rec.state === 'queued') continue;
+        const finished = rec.finishedAt ?? rec.createdAt;
+        if (finished <= cutoff) {
+          try { unlinkSync(this.#path(id)); removed += 1; } catch (err) { if (err.code !== 'ENOENT') throw err; }
+        }
       }
-    }
-    syncDir(this.dir);
-    return removed;
+      syncDir(this.dir);
+      return removed;
+    });
   }
 }
