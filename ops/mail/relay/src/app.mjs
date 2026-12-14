@@ -218,6 +218,7 @@ export function createRelay({
   // path, persisted to the recipient's mailbox instead of handed to Mox.
   async function handleDeliver(req, res, reqId) {
     const started = now();
+    if (isDisabled()) { store.bump('rejected_disabled'); throw new HttpError(503, 'relay_disabled'); }
     if (!mailbox || !mailbox.enabled) { store.bump('rejected_no_mailbox'); store.save(); throw new HttpError(503, 'mailbox_unavailable'); }
     if (!String(req.headers['content-type'] || '').toLowerCase().startsWith('application/json')) throw new HttpError(415, 'content_type');
     const raw = await readBody(req, MAX_SEND_BODY_BYTES);
@@ -228,7 +229,6 @@ export function createRelay({
       if (err instanceof SignatureError) { store.bump('rejected_signature'); throw new HttpError(401, err.reason); }
       throw err;
     }
-    if (store.seenNonce(nonce, now())) { store.bump('rejected_replay'); throw new HttpError(409, 'replay'); }
     let payload;
     try { payload = JSON.parse(raw.toString('utf8')); } catch { store.bump('rejected_policy'); throw new HttpError(400, 'body_not_json'); }
     let message;
@@ -238,20 +238,33 @@ export function createRelay({
       if (err instanceof PolicyViolation) { store.bump('rejected_policy'); throw new HttpError(422, err.reason); }
       throw err;
     }
-    // Remember the signature before the durable write so a concurrent duplicate is refused.
-    store.rememberNonce(nonce, now());
     const id = createHash('sha256').update(raw).digest('hex');
     const record = { id, from: payload.from, to: message.to, subject: message.subject, text: message.text, receivedAt: now(), bytes: raw.length };
-    const result = mailbox.put(id, record);
-    store.save();
-    if (result.duplicate) {
+    const storedMatches = () => {
+      const saved = mailbox.get(id);
+      return Boolean(saved && ['id', 'from', 'to', 'subject', 'text', 'bytes'].every((key) => saved[key] === record[key]));
+    };
+    const duplicateReceipt = () => {
       store.bump('rejected_replay');
+      store.save();
       logger.log('deliver', { reqId, result: 'duplicate', id });
+      return reply(res, 409, { error: 'replay', id, delivery: 'native', stored: true });
+    };
+    // A nonce alone is never evidence of storage. Only acknowledge a matching
+    // readable mailbox record. Missing or corrupt records fail closed.
+    if (store.seenNonce(nonce, now())) {
+      if (storedMatches()) return duplicateReceipt();
+      store.bump('rejected_replay');
       throw new HttpError(409, 'replay');
     }
+    const result = mailbox.put(id, record);
+    if (!storedMatches()) throw new HttpError(503, 'mailbox_integrity');
+    store.rememberNonce(nonce, now());
+    if (result.duplicate) return duplicateReceipt();
     store.bump('native_delivered');
+    store.save();
     logger.log('deliver', { reqId, result: 'accepted', id, ms: now() - started });
-    return reply(res, 202, { status: 'accepted', id, delivery: 'native' });
+    return reply(res, 202, { status: 'accepted', id, delivery: 'native', stored: true });
   }
 
   function handleMailbox(req, res) {
