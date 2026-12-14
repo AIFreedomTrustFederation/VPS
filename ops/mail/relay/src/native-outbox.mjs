@@ -138,7 +138,7 @@ export class NativeOutbox {
           try { receipt = await deliver(structuredClone(rec.envelope), { id, wireId: rec.wireId, expiresAt: rec.expiresAt }); }
           catch { continue; }
           if (receipt?.ok !== true || receipt?.id !== rec.id || receipt?.wireId !== rec.wireId) continue;
-          this.#write({ ...attempt, state: 'delivered', finishedAt: this.now(), receipt: { id: receipt.id, wireId: receipt.wireId, node: receipt.node ?? null, auth: receipt.auth ?? null } }, false);
+          this.#write({ ...attempt, state: 'delivered', finishedAt: this.now(), receipt: { id: receipt.id, wireId: receipt.wireId, node: receipt.node ?? null, auth: receipt.auth ?? null, ...(receipt.receiptVersion === 1 ? {receiptVersion:1,nodeId:receipt.nodeId,recipient:receipt.recipient,signature:receipt.signature} : {}) } }, false);
           result.delivered += 1;
         }
         return result;

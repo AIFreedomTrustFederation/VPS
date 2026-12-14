@@ -2,6 +2,8 @@
 // read from a file under the mounted secrets directory (never from the
 // environment, never from Compose files, never logged).
 import { readFileSync, statSync } from 'node:fs';
+import { createPrivateKey, createPublicKey } from 'node:crypto';
+import { validNodeId } from './native-receipt.mjs';
 import { join } from 'node:path';
 import { normalizeBaseUrl, parseFrom } from './policy.mjs';
 
@@ -29,7 +31,12 @@ function readNativeRoutes(path, env, defaultFrom) {
   return parsed.map((route, index) => {
     const label = `native route ${index}`;
     if (!route || typeof route !== 'object') throw new Error(`${label} must be an object`);
-    const { domain, url, secretFile, from } = route;
+    const { domain, url, secretFile, from, receiptNodeId, receiptPublicKeyFile } = route;
+    const pinned = receiptNodeId !== undefined || receiptPublicKeyFile !== undefined;
+    if (pinned && (!validNodeId(receiptNodeId) || typeof receiptPublicKeyFile !== 'string' || !receiptPublicKeyFile)) throw new Error(`${label} invalid receipt identity pin`);
+    if (env.MAIL_NATIVE_REQUIRE_SIGNED_RECEIPTS === '1' && !pinned) throw new Error(`${label} signed receipt pin required`);
+    const receiptPublicKey = pinned ? createPublicKey(readFileSync(receiptPublicKeyFile)) : null;
+    if (pinned && receiptPublicKey.asymmetricKeyType !== 'ed25519') throw new Error(`${label} receipt key must be Ed25519`);
     if (typeof domain !== 'string' || !domain.trim()) throw new Error(`${label} needs a domain`);
     if (typeof url !== 'string' || !url) throw new Error(`${label} needs a url`);
     if (!secretFile) throw new Error(`${label} needs a secretFile`);
@@ -52,6 +59,8 @@ function readNativeRoutes(path, env, defaultFrom) {
       url: `${parsedUrl.origin}${parsedUrl.pathname.slice(0, end)}`,
       secret: readSecretFile(secretFile, { label: `${label} secret` }),
       from: typeof from === 'string' && from ? from : defaultFrom,
+      receiptNodeId: pinned ? receiptNodeId : null,
+      receiptPublicKey,
     };
   });
 }
@@ -100,6 +109,17 @@ export function loadConfig(env = process.env) {
   const outboxIntervalMs = Number(env.MAIL_OUTBOX_INTERVAL_MS || 2000);
   if (!Number.isSafeInteger(outboxIntervalMs) || outboxIntervalMs < 250) throw new Error('MAIL_OUTBOX_INTERVAL_MS must be an integer >= 250');
   const outboxKey = readOutboxKeyFile(outboxDir ? outboxKeyFile : null);
+  const receiptNodeId = env.MAIL_NATIVE_NODE_ID || null;
+  const receiptKeyFile = env.MAIL_NATIVE_RECEIPT_KEY_FILE || null;
+  if (Boolean(receiptNodeId) !== Boolean(receiptKeyFile) || (receiptNodeId && !validNodeId(receiptNodeId))) throw new Error('invalid native receipt identity configuration');
+  if (env.MAIL_NATIVE_REQUIRE_SIGNED_RECEIPTS === '1' && !receiptKeyFile) throw new Error('native receipt signing key required');
+  let receiptPrivateKey = null;
+  if (receiptKeyFile) {
+    const st = statSync(receiptKeyFile);
+    if (!st.isFile() || (st.mode & 0o077)) throw new Error('native receipt key must be a private file');
+    receiptPrivateKey = createPrivateKey(readFileSync(receiptKeyFile));
+    if (receiptPrivateKey.asymmetricKeyType !== 'ed25519') throw new Error('native receipt key must be Ed25519');
+  }
   return {
     listenHost: env.MAIL_RELAY_LISTEN_HOST || '127.0.0.1',
     port: Number(env.MAIL_RELAY_PORT || 8787),
@@ -118,6 +138,7 @@ export function loadConfig(env = process.env) {
       password: readSecretFile(env.MOX_WEBAPI_PASSWORD_FILE, { label: 'MOX_WEBAPI_PASSWORD' }),
     },
     nativeRoutes: readNativeRoutes(env.MAIL_NATIVE_ROUTES_FILE, env, sender.raw),
+    receiptNodeId, receiptPrivateKey,
     mailboxToken: readSecretFile(env.MAIL_MAILBOX_TOKEN_FILE, { required: false, label: 'MAIL_MAILBOX_TOKEN' }),
     mailboxDir: env.MAIL_MAILBOX_DIR || '/var/lib/aift-mailbox',
     mailboxKey: readOutboxKeyFile(env.MAIL_MAILBOX_KEY_FILE, 'MAIL_MAILBOX_KEY_FILE'),

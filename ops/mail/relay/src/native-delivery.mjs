@@ -3,6 +3,7 @@
 // acknowledgment counts as success; a generic replay rejection never does.
 import { createHash } from 'node:crypto';
 import { computeV1 } from './signature.mjs';
+import { verifyStorageReceipt } from './native-receipt.mjs';
 
 export class NativeDeliveryError extends Error {
   constructor(reason, status = 502) {
@@ -52,7 +53,8 @@ export async function deliverNative({
       });
       if (res.status === 202 || res.status === 409) {
         const json = await res.json().catch(() => ({}));
-        const matching = json?.id === expectedId && json?.stored === true && json?.delivery === 'native';
+        const matching = json?.id === expectedId && json?.stored === true && json?.delivery === 'native' &&
+          (!route.receiptPublicKey || verifyStorageReceipt(json, {id:expectedId, wireId:expectedId, recipient:message.to, nodeId:route.receiptNodeId, publicKey:route.receiptPublicKey}));
         const accepted = res.status === 202 && json?.status === 'accepted';
         const duplicate = res.status === 409 && json?.error === 'replay';
         if (matching && (accepted || duplicate)) return { ok: true, duplicate, id: expectedId };
@@ -73,9 +75,10 @@ export async function deliverNative({
 // the content digest of the exact bytes sent, the receiving endpoint and the
 // authentication context; a generic or mismatched receipt never counts as
 // delivered. 409 replay with a matching record is a duplicate success.
-function boundReceipt(json, meta, route) {
+function boundReceipt(json, meta, route, recipient) {
   if (json?.stored !== true || json?.delivery !== 'native') return false;
   if (json.id !== meta.id || json.wireId !== meta.wireId) return false;
+  if (route.receiptPublicKey) return verifyStorageReceipt(json,{id:meta.id,wireId:meta.wireId,recipient,nodeId:route.receiptNodeId,publicKey:route.receiptPublicKey});
   let host;
   try { host = new URL(route.url).host; } catch { return false; }
   return json.node === host && json.auth === 'hmac-v1';
@@ -101,10 +104,10 @@ export async function deliverOutboxJob(envelope, meta, { routes = [], fetchImpl 
   }
   const json = await res.json().catch(() => ({}));
   if (res.status === 409 && json.error === 'replay') {
-    return boundReceipt(json, meta, route) ? { ok: true, id: json.id, wireId: json.wireId, node: json.node, auth: json.auth } : { ok: false, error: 'unverified_receipt' };
+    return boundReceipt(json, meta, route, envelope.to) ? { ok: true, id: json.id, wireId: json.wireId, node: json.node, auth: json.auth, ...(route.receiptPublicKey ? {receiptVersion:json.receiptVersion,nodeId:json.nodeId,recipient:json.recipient,signature:json.signature} : {}) } : { ok: false, error: 'unverified_receipt' };
   }
   if (res.status !== 202) return { ok: false, error: `upstream_${res.status}` };
-  return boundReceipt(json, meta, route)
-    ? { ok: true, id: json.id, wireId: json.wireId, node: json.node, auth: json.auth }
+  return boundReceipt(json, meta, route, envelope.to)
+    ? { ok: true, id: json.id, wireId: json.wireId, node: json.node, auth: json.auth, ...(route.receiptPublicKey ? {receiptVersion:json.receiptVersion,nodeId:json.nodeId,recipient:json.recipient,signature:json.signature} : {}) }
     : { ok: false, error: 'unverified_receipt' };
 }

@@ -8,6 +8,7 @@
 //   GET  /v1/mailbox/ui-main.js viewer browser wiring (no message data)
 //   GET  /healthz              liveness + non-sensitive state
 import { randomBytes, timingSafeEqual, createHash, randomUUID } from 'node:crypto';
+import { signStorageReceipt } from './native-receipt.mjs';
 import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -284,7 +285,8 @@ export function createRelay({
       const saved = mailbox.get(logicalId);
       return Boolean(saved && ['id', 'wireId', 'from', 'to', 'subject', 'text', 'bytes'].every((key) => saved[key] === record[key]));
     };
-    const receipt = () => ({ id: logicalId, wireId, node: String(req.headers.host || ''), auth: 'hmac-v1' });
+    const receipt = () => ({ id: logicalId, wireId, node: String(req.headers.host || ''), auth: 'hmac-v1',
+      ...(config.receiptPrivateKey ? signStorageReceipt({ id: logicalId, wireId, recipient: message.to, nodeId: config.receiptNodeId, privateKey: config.receiptPrivateKey }) : {}) });
     const duplicateReceipt = () => {
       store.bump('rejected_replay');
       store.save();
