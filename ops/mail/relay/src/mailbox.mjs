@@ -2,9 +2,14 @@
 // must display them); the relay state file stays metadata-only. Files are keyed
 // by SHA-256 of the exact delivered body, so a retry or replay of the same
 // bytes collides instead of duplicating the message.
-import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { createHash, randomBytes } from 'node:crypto';
+import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+
+function syncPath(path) {
+  const fd = openSync(path, 'r');
+  try { fsyncSync(fd); } finally { closeSync(fd); }
+}
 
 const DEFAULT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const ID_RE = /^[0-9a-f]{64}$|^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -15,7 +20,10 @@ export class MailboxStore {
     this.dir = dir ? String(dir) : null;
     this.retentionMs = retentionMs;
     this.now = now;
-    if (this.dir) mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+    if (this.dir) {
+      mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+      syncPath(dirname(this.dir));
+    }
   }
 
   get enabled() {
@@ -31,12 +39,28 @@ export class MailboxStore {
     if (!this.enabled) throw new Error('mailbox not configured');
     if (!ID_RE.test(id)) throw new Error('invalid mailbox id');
     const file = join(this.dir, `${id}.json`);
-    if (existsSync(file)) return { duplicate: true, id };
-    const tmp = `${file}.tmp`;
-    writeFileSync(tmp, JSON.stringify(message), { mode: 0o600 });
-    chmodSync(tmp, 0o600);
-    renameSync(tmp, file);
-    return { duplicate: false, id };
+    // Commit without clobbering a competing writer; sync before acknowledgment.
+    const tmp = `${file}.${randomBytes(12).toString('hex')}.tmp`;
+    let fd;
+    let duplicate = false;
+    try {
+      fd = openSync(tmp, 'wx', 0o600);
+      writeFileSync(fd, JSON.stringify(message));
+      fsyncSync(fd);
+      closeSync(fd); fd = undefined;
+      try { linkSync(tmp, file); }
+      catch (err) {
+        if (err.code !== 'EEXIST') throw err;
+        duplicate = true;
+        syncPath(file);
+      }
+      unlinkSync(tmp);
+      syncPath(this.dir);
+      return { duplicate, id };
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+      try { unlinkSync(tmp); } catch (err) { if (err.code !== 'ENOENT') throw err; }
+    }
   }
 
   list(limit = 50) {
@@ -82,6 +106,7 @@ export class MailboxStore {
         // Skip unreadable entries.
       }
     }
+    if (removed) syncPath(this.dir);
     return removed;
   }
 }

@@ -148,3 +148,17 @@ test('concurrent drains are serialized by the outbox lock', async t => {
   assert.equal(a.locked || b.locked, true);
   assert.equal(f.reopen().get(job.id).state, 'delivered');
 });
+
+test('disablement between queued jobs prevents next transport', async t => {
+  const f = setup(t), q = f.reopen();
+  q.enqueue(f.message); q.enqueue({ ...f.message, subject: 'second job' });
+  let enabled = true, calls = 0;
+  const result = await q.drainOnce({ enabled: () => enabled, deliver: async (envelope, meta) => {
+    calls++; enabled = false; return accept(envelope, meta);
+  } });
+  assert.equal(calls, 1);
+  assert.equal(result.delivered, 1);
+  assert.equal(q.ids().map(id => q.get(id)).filter(x => x.state === 'queued').length, 1);
+  assert.equal((await q.drainOnce({ enabled: () => false, deliver: accept })).attempted, 0);
+  assert.equal((await q.drainOnce({ enabled: () => true, deliver: accept })).delivered, 1);
+});

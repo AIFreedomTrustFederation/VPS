@@ -71,6 +71,7 @@ function relayEnv({ dir, port, hmacSecret, mailboxToken, mailboxDir, routesFile,
     MAIL_RELAY_HASH_KEY_FILE: secretFile(dir, 'hash-key', HASH_KEY),
     MAIL_RELAY_PORT: String(port),
     MAIL_RELAY_STATE_DIR: dir,
+    MAIL_RELAY_KILL_FILE: join(dir, 'KILL'),
     MOX_WEBAPI_URL: 'http://127.0.0.1:9/webapi/v0/',
     MOX_WEBAPI_PASSWORD_FILE: secretFile(dir, 'mox-password', 'mox-password-0123456789abcdef0123456789'),
     MOX_WEBHOOK_TOKEN_FILE: secretFile(dir, 'webhook-token', 'webhook-token-0123456789abcdef0123456789'),
@@ -167,7 +168,9 @@ test('AetherPost V3: encrypted outbox interruption recovery with stable identity
 
     // Terminate the sending process; restart it with the same storage; the queue record survives.
     await a.stop('SIGKILL');
-    const aUrl2 = await startA();
+    const kill = join(dirA, 'KILL');
+    writeFileSync(kill, 'disabled');
+    await startA();
     const afterRestart = new NativeOutbox({ dir: outboxDir, key: outboxKey }).get(id);
     assert.ok(afterRestart);
     assert.equal(afterRestart.state, 'queued');
@@ -175,6 +178,11 @@ test('AetherPost V3: encrypted outbox interruption recovery with stable identity
 
     // Restart the receiving node; the scheduled worker automatically delivers the original.
     await startB();
+    await new Promise(r => setTimeout(r, 1500));
+    const stopped = await (await fetch(`${b.url}/v1/mailbox`, { headers: { authorization: `Bearer ${MB_TOKEN}` } })).json();
+    assert.equal(stopped.count, 0, 'disabled startup/scheduler must not deliver');
+    assert.equal(new NativeOutbox({ dir: outboxDir, key: outboxKey }).get(id).state, 'queued');
+    rmSync(kill);
     const deadline = Date.now() + 15000;
     let mailbox = null;
     while (Date.now() < deadline) {

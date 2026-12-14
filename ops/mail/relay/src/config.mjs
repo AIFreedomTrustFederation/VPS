@@ -39,7 +39,9 @@ function readNativeRoutes(path, env, defaultFrom) {
     } catch {
       throw new Error(`${label} url is not a URL`);
     }
-    if (parsedUrl.protocol !== 'https:' && env.MAIL_NATIVE_ALLOW_HTTP !== '1') {
+    const loopbackHttp = parsedUrl.protocol === 'http:' && env.MAIL_NATIVE_ALLOW_HTTP === '1' &&
+      ['127.0.0.1', '[::1]', 'localhost'].includes(parsedUrl.hostname);
+    if (parsedUrl.protocol !== 'https:' && !loopbackHttp) {
       throw new Error(`${label} url must be https (loopback http requires MAIL_NATIVE_ALLOW_HTTP=1)`);
     }
     if (parsedUrl.username || parsedUrl.password) throw new Error(`${label} url must not contain credentials`);

@@ -106,6 +106,7 @@ export function createRelay({
       throw err;
     }
 
+    if (isDisabled()) throw new HttpError(503, 'relay_disabled');
     const rcpt = store.recipientHash(message.to);
     const rcptShort = rcpt.slice(0, 12);
     // Remember the signature before any await so a concurrent duplicate is refused.
@@ -158,7 +159,7 @@ export function createRelay({
         }
         let delivered = false;
         try {
-          const outcome = await outbox.drainOnce({ deliver: deliverJob, onlyId: id, maxJobs: 1 });
+          const outcome = await outbox.drainOnce({ deliver: deliverJob, onlyId: id, maxJobs: 1, enabled: () => !isDisabled() });
           delivered = outcome.delivered === 1;
         } catch {
           delivered = false;
@@ -180,6 +181,7 @@ export function createRelay({
           route: { ...route, from: route.from || config.sender.raw },
           message: { to: message.to, subject: message.subject, text: message.text },
           sleep: nativeSleep,
+          enabled: () => !isDisabled(),
           now,
         });
         store.bump(out.duplicate ? 'native_duplicate' : 'native_delivered');
@@ -199,6 +201,7 @@ export function createRelay({
     store.recordSend(rcpt, now());
     store.save();
 
+    if (isDisabled()) throw new HttpError(503, 'relay_disabled');
     let queueMsgId;
     try {
       ({ queueMsgId } = await mox.send({ from: config.sender, to: message.to, subject: message.subject, text: message.text, relayId: reqId }));
@@ -273,6 +276,7 @@ export function createRelay({
       if (err instanceof PolicyViolation) { store.bump('rejected_policy'); throw new HttpError(422, err.reason); }
       throw err;
     }
+    if (isDisabled()) throw new HttpError(503, 'relay_disabled');
     const wireId = createHash('sha256').update(raw).digest('hex');
     const logicalId = typeof payload.id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(payload.id) ? payload.id : wireId;
     const record = { id: logicalId, wireId, from: payload.from, to: message.to, subject: message.subject, text: message.text, receivedAt: now(), bytes: raw.length };

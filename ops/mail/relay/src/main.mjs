@@ -48,7 +48,7 @@ timer.unref();
 let outboxTimer = null;
 let cleanupTimer = null;
 if (outbox) {
-  const drain = () => outbox.drainOnce({ deliver: deliverJob, maxJobs: 10 }).catch((err) => logger.log('outbox_drain_error', { message: String(err?.message || err).slice(0, 200) }));
+  const drain = () => outbox.drainOnce({ deliver: deliverJob, maxJobs: 10, enabled: () => !relay.isDisabled() }).catch((err) => logger.log('outbox_drain_error', { message: String(err?.message || err).slice(0, 200) }));
   drain();
   outboxTimer = setInterval(drain, config.outboxIntervalMs);
   cleanupTimer = setInterval(() => {

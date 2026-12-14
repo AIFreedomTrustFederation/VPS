@@ -32,12 +32,14 @@ export async function deliverNative({
   attempts = 3,
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   now = () => Date.now(),
+  enabled = () => true,
 } = {}) {
   if (!route) throw new NativeDeliveryError('no_route');
   const body = JSON.stringify({ from: route.from, to: message.to, subject: message.subject, text: message.text });
   const expectedId = createHash('sha256').update(body).digest('hex');
   let lastError;
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    if (!enabled()) throw new NativeDeliveryError('relay_disabled', 503);
     const timestamp = Math.floor(now() / 1000);
     const header = signNative(route.secret, timestamp, body);
     try {

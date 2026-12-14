@@ -117,6 +117,7 @@ export class NativeOutbox {
         const result = { ...EMPTY };
         const ids = onlyId ? [onlyId] : this.ids();
         for (const id of ids) {
+          if (!enabled()) break;
           if (result.attempted + result.expired >= maxJobs) break;
           let rec;
           try { rec = this.get(id); } catch { result.blocked += 1; continue; } // fail closed per record; keep draining valid ones
@@ -126,10 +127,13 @@ export class NativeOutbox {
             this.#write({ ...rec, state: 'expired', finishedAt: now }, false); result.expired += 1; continue;
           }
           if (rec.nextAttemptAt > now) continue;
-          result.attempted += 1;
+          if (!enabled()) break;
           const attempt = { ...rec, attempts: rec.attempts + 1, nextAttemptAt: now + Math.min(300000, 1000 * 2 ** Math.min(rec.attempts, 8)) };
           // Persist the attempt before awaiting transport; a crash leaves a retry.
           this.#write(attempt, false);
+          // Already in-flight delivery may finish; do not start another after disablement.
+          if (!enabled()) break;
+          result.attempted += 1;
           let receipt;
           try { receipt = await deliver(structuredClone(rec.envelope), { id, wireId: rec.wireId, expiresAt: rec.expiresAt }); }
           catch { continue; }
