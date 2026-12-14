@@ -5,7 +5,7 @@
   "description": "Single-purpose signed relay from the Federation gateway to a local Mox webapi. No dependencies.",
   "type": "module",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13.0"
   },
   "scripts": {
     "start": "node src/main.mjs",
