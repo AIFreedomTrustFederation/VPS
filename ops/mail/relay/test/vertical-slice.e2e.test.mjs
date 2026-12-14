@@ -135,6 +135,23 @@ test('AetherPost vertical slice: two real relay processes, native delivery, rest
     assert.equal((await fetch(`${b.url}/v1/mailbox`)).status, 401);
     assert.equal((await fetch(`${b.url}/v1/mailbox`, { headers: { authorization: 'Bearer wrong-token-wrong-token-wrong-token-00' } })).status, 401);
 
+    // 2b. Display through the authorized viewer: the shell carries no message
+    // data, and the same render module the browser runs shows the message when
+    // the authenticated token is supplied.
+    const ui = await fetch(`${b.url}/v1/mailbox/ui`);
+    assert.equal(ui.status, 200);
+    assert.match(ui.headers.get('content-type'), /text\/html/);
+    const uiHtml = await ui.text();
+    assert.ok(uiHtml.includes('/v1/mailbox/ui-main.js'));
+    assert.ok(!uiHtml.includes(message.text));
+    assert.ok(!uiHtml.includes(message.subject));
+    const uiMod = await import('../ui/mailbox-ui.js');
+    const view = await uiMod.fetchMailbox(MB_TOKEN, { base: b.url });
+    assert.equal(view.status, 200);
+    const rendered = uiMod.renderMailbox(view.json.messages);
+    assert.ok(rendered.includes(message.subject));
+    assert.ok(rendered.includes(link));
+
     // 3. Relay state files stay body-free; the mailbox is the only body store.
     for (const dir of [dirA, dirB]) {
       const state = readFileSync(join(dir, 'relay-state.json'), 'utf8');

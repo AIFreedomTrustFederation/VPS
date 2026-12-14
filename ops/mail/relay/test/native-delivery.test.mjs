@@ -112,6 +112,42 @@ test('native delivery: retries with a fresh signature deduplicate durably; direc
   }
 });
 
+test('mailbox viewer: shell carries no message data, the render module escapes hostile text, and the authorized render shows the message', async () => {
+  const pair = await startPair();
+  try {
+    const link = verificationLink(BASE, token());
+    const body = payload(`zechariah@${B_DOMAIN}`, link);
+    const delivered = await postSigned(pair.b.url, body, { secret: B_SECRET, path: '/v1/deliver' });
+    assert.equal(delivered.status, 202);
+
+    // The viewer shell is public but carries no message data.
+    const shell = await fetch(`${pair.b.url}/v1/mailbox/ui`);
+    assert.equal(shell.status, 200);
+    assert.match(shell.headers.get('content-type'), /text\/html/);
+    const html = await shell.text();
+    assert.ok(html.includes('/v1/mailbox/ui-main.js'));
+    assert.ok(!html.includes('Native delivery test'));
+    assert.ok(!html.includes(delivered.json.id));
+
+    // The render module is unit-testable and escapes hostile text.
+    const mod = await import('../ui/mailbox-ui.js');
+    const rendered = mod.renderMailbox([{ id: 'id1', from: 'a@b.test', subject: 'Subject', text: '<img src=x onerror=alert(1)>' }]);
+    assert.ok(rendered.includes('&lt;img src=x onerror=alert(1)&gt;'));
+    assert.ok(!rendered.includes('<img src=x'));
+    assert.ok(mod.renderMailbox([]).includes('No messages'));
+
+    // The authorized flow: the same render the browser runs, with the token.
+    const view = await mod.fetchMailbox(MB_TOKEN, { base: pair.b.url });
+    assert.equal(view.status, 200);
+    const page = mod.renderMailbox(view.json.messages);
+    assert.ok(page.includes('Native delivery test'));
+    assert.ok(page.includes(link));
+    assert.equal((await fetch(`${pair.b.url}/v1/mailbox`)).status, 401);
+  } finally {
+    await pair.close();
+  }
+});
+
 test('native delivery boundary: bad signature 401, policy 422, mailbox auth enforced, endpoint disabled without token', async () => {
   const root = mkdtempSync(join(tmpdir(), 'relay-boundary-'));
   const pair = await startPair();

@@ -3,9 +3,14 @@
 //   POST /v1/deliver           signed native delivery from another Federation node
 //   POST /internal/mox-webhook outgoing-delivery events from the local Mox
 //   GET  /v1/mailbox           authenticated recipient mailbox view
+//   GET  /v1/mailbox/ui        read-only viewer shell (no message data)
+//   GET  /v1/mailbox/ui.js     viewer render/fetch module (no message data)
+//   GET  /v1/mailbox/ui-main.js viewer browser wiring (no message data)
 //   GET  /healthz              liveness + non-sensitive state
 import { randomBytes, timingSafeEqual, createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
 import { verifySignature, SignatureError } from './signature.mjs';
 import { validateMessage, PolicyViolation } from './policy.mjs';
 import { recipientDecision, dailyCap } from './limits.mjs';
@@ -18,6 +23,19 @@ export const MESSAGE_EXPIRY_MS = 45 * 60 * 1000;
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 // Mox events that mean "this address must not be mailed again".
 const HARD_FAIL_EVENTS = new Set(['suppressed']);
+
+// Read-only viewer assets for the mailbox slice. These files carry no message
+// data; the authenticated API is the only path to message bodies.
+const UI_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'ui');
+function readUiAsset(file) {
+  try { return readFileSync(join(UI_DIR, file), 'utf8'); }
+  catch { return null; }
+}
+const UI_ASSETS = new Map([
+  ['/v1/mailbox/ui', { type: 'text/html; charset=utf-8', body: readUiAsset('mailbox-ui.html') }],
+  ['/v1/mailbox/ui.js', { type: 'text/javascript; charset=utf-8', body: readUiAsset('mailbox-ui.js') }],
+  ['/v1/mailbox/ui-main.js', { type: 'text/javascript; charset=utf-8', body: readUiAsset('mailbox-ui-main.js') }],
+]);
 
 class HttpError extends Error {
   constructor(status, reason) { super(reason); this.status = status; this.reason = reason; }
@@ -283,6 +301,12 @@ export function createRelay({
       if (path === '/v1/deliver' && req.method === 'POST') return await handleDeliver(req, res, reqId);
       if (path === '/internal/mox-webhook' && req.method === 'POST') return await handleHook(req, res, reqId);
       if (path === '/v1/mailbox' && req.method === 'GET') return handleMailbox(req, res);
+      const ui = UI_ASSETS.get(path);
+      if (ui && req.method === 'GET') {
+        if (ui.body === null) throw new HttpError(503, 'ui_unavailable');
+        res.writeHead(200, { 'content-type': ui.type, 'cache-control': 'no-store', 'content-length': Buffer.byteLength(ui.body) });
+        return res.end(ui.body);
+      }
       if (path === '/healthz' && req.method === 'GET') return handleHealth(res);
       throw new HttpError(404, 'not_found');
     } catch (err) {
