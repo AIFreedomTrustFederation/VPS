@@ -97,13 +97,13 @@ export function createRelay({
       if (err instanceof SignatureError) { store.bump('rejected_signature'); throw new HttpError(401, err.reason); }
       throw err;
     }
-    if (store.seenNonce(nonce, now())) { store.bump('rejected_replay'); throw new HttpError(409, 'replay'); }
+    const replay = store.seenNonce(nonce, now());
 
     let payload;
     try { payload = JSON.parse(raw.toString('utf8')); } catch { store.bump('rejected_policy'); throw new HttpError(400, 'body_not_json'); }
     let message;
     try {
-      message = validateMessage(payload, { sender: config.sender, base: config.base });
+      message = validateMessage(payload, { sender: config.sender, base: config.base, allowAdmissionId: true });
     } catch (err) {
       if (err instanceof PolicyViolation) { store.bump('rejected_policy'); throw new HttpError(422, err.reason); }
       throw err;
@@ -112,6 +112,40 @@ export function createRelay({
     if (isDisabled()) throw new HttpError(503, 'relay_disabled');
     const rcpt = store.recipientHash(message.to);
     const rcptShort = rcpt.slice(0, 12);
+    if (payload.requestId !== undefined) {
+      const route = matchNativeRoute(config.nativeRoutes || [], message.to);
+      if (!route || !outbox || !deliverJob) throw new HttpError(422, 'admission_requires_native_queue');
+      const expiresAt = payload.requestCreatedAt + MESSAGE_EXPIRY_MS;
+      if (payload.requestCreatedAt > now() + 60_000 || expiresAt <= now()) throw new HttpError(409, 'admission_expired');
+      const key = store.admissionKey(payload.requestId), digest = store.admissionDigest(raw, route);
+      let reservation = store.nativeAdmission(key);
+      if (reservation && reservation.digest !== digest) throw new HttpError(409, 'admission_conflict');
+      if (store.isSuppressed(rcpt)) return reply(res, 202, {status:'accepted',id:reqId});
+      if (!reservation) {
+        if (replay) throw new HttpError(409, 'replay');
+        const limited = recipientDecision(store.recentSends(rcpt, now()), now());
+        if (limited) throw new HttpError(429, limited);
+        if (store.sentToday(now()) >= dailyCap(now(), {warmupStart:config.warmupStart,steadyCap:config.steadyDailyCap})) throw new HttpError(429, 'daily_cap');
+        reservation = store.reserveNativeAdmission({key,digest,expiresAt,rcpt,nonce,nowMs:now()});
+      }
+      // Re-save before creating a job, including after an earlier failed fsync.
+      store.save();
+      const id = reservation.id;
+      let job = outbox.get(id);
+      if (!job) {
+        if (reservation.admitted) throw new HttpError(409, 'admission_record_unavailable');
+        try { job = outbox.enqueue({id,from:route.from || config.sender.raw,to:message.to,subject:message.subject,text:message.text,expiresAt:reservation.expiresAt}); }
+        catch { throw new HttpError(503, 'outbox_unavailable'); }
+      }
+      store.markNativeAdmitted(key);
+      if (job.state === 'queued') {
+        try { await outbox.drainOnce({deliver:deliverJob,onlyId:id,maxJobs:1,enabled:()=>!isDisabled()}); } catch { /* leave durable retry */ }
+      }
+      const current = outbox.get(id);
+      if (!current) throw new HttpError(409, 'admission_record_unavailable');
+      return reply(res,202,{status:'accepted',id,wireId:job.wireId,delivery:current.state==='delivered'?'native':current.state==='expired'?'expired':'pending'});
+    }
+    if (replay) { store.bump('rejected_replay'); throw new HttpError(409, 'replay'); }
     // Remember the signature before any await so a concurrent duplicate is refused.
     store.rememberNonce(nonce, now());
 

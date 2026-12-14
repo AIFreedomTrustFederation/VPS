@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'node:http';
-import { randomBytes, generateKeyPairSync } from 'node:crypto';
+import { randomBytes, generateKeyPairSync, randomUUID } from 'node:crypto';
 import { verifyStorageReceipt } from '../src/native-receipt.mjs';
 import { verificationLink, signWebhook } from './fixtures/gateway/email.mjs';
 import { NativeOutbox } from '../src/native-outbox.mjs';
@@ -163,7 +163,8 @@ for (const strict of [false, true]) test(`AetherPost ${strict ? 'V5 strict lease
   try {
     // A with the encrypted outbox, B stopped: the send must persist and stay pending.
     const aUrl = await startA();
-    const sent = await sendSigned(`${aUrl}/v1/send`, A_SECRET, { from: FROM, ...message });
+    const request = {from:FROM,...message,requestId:randomUUID(),requestCreatedAt:Date.now()};
+    const sent = await sendSigned(`${aUrl}/v1/send`, A_SECRET, request);
     assert.equal(sent.status, 202);
     assert.equal(sent.json.delivery, 'pending');
     assert.equal(sent.json.status, 'accepted');
@@ -171,6 +172,11 @@ for (const strict of [false, true]) test(`AetherPost ${strict ? 'V5 strict lease
     assert.match(id, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
     assert.equal(sent.json.wireId === undefined, false);
     assert.match(sent.json.wireId, /^[0-9a-f]{64}$/);
+    const retried = await sendSigned(`${aUrl}/v1/send`, A_SECRET, request);
+    assert.equal(retried.status,202); assert.equal(retried.json.id,id);
+    const conflict = await sendSigned(`${aUrl}/v1/send`, A_SECRET, {...request,subject:'changed'});
+    assert.equal(conflict.status,409); assert.equal(conflict.json.error,'admission_conflict');
+    assert.equal((await (await fetch(`${aUrl}/healthz`)).json()).sentToday,1);
 
     // The queue record is encrypted and contains no plaintext.
     const q = new NativeOutbox({ dir: outboxDir, key: outboxKey });
@@ -247,8 +253,11 @@ for (const strict of [false, true]) test(`AetherPost ${strict ? 'V5 strict lease
     // Restart both processes; the completed message must not be redelivered.
     await a.stop('SIGKILL');
     await b.stop('SIGKILL');
-    await startA();
+    const restartedUrl = await startA();
     await startB();
+    const afterRetry = await sendSigned(`${restartedUrl}/v1/send`, A_SECRET, request);
+    assert.equal(afterRetry.status,202); assert.equal(afterRetry.json.id,id); assert.equal(afterRetry.json.delivery,'native');
+    assert.equal((await (await fetch(`${restartedUrl}/healthz`)).json()).sentToday,1);
     await new Promise((r) => setTimeout(r, 1500));
     const afterBoth = await (await fetch(`${b.url}/v1/mailbox`, { headers: { authorization: `Bearer ${MB_TOKEN}` } })).json();
     assert.equal(afterBoth.count, 1, 'no redelivery after both processes restart');

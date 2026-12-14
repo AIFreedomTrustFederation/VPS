@@ -59,3 +59,14 @@ test('native envelope identity is opt-in; gateway policy remains closed to extra
     assert.throws(() => mod.validateMessage({...good,id:'bad'},{sender,base,allowNativeId:true}), e=>e.reason==='message_id_invalid');
   }
 });
+
+test('caller admission identity is opt-in and paired with a signed creation time', () => {
+  const requestId='aabbccdd-1234-4abc-8def-123456789abc';
+  for (const mod of [worker,relay]) {
+    const payload={...good,requestId,requestCreatedAt:123456};
+    assert.throws(()=>mod.validateMessage(payload,{sender,base}), e=>e.reason==='unexpected_field');
+    assert.deepEqual(mod.validateMessage(payload,{sender,base,allowAdmissionId:true}),outcome(mod,good).ok);
+    assert.throws(()=>mod.validateMessage({...good,requestId},{sender,base,allowAdmissionId:true}),e=>e.reason==='admission_id_invalid');
+    assert.throws(()=>mod.validateMessage({...good,requestId:'bad',requestCreatedAt:123},{sender,base,allowAdmissionId:true}),e=>e.reason==='admission_id_invalid');
+  }
+});

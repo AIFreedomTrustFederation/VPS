@@ -186,7 +186,8 @@ export class NativeOutbox {
         try { rec = this.get(id); } catch { continue; }
         if (rec.state === 'queued') continue;
         const finished = rec.finishedAt ?? rec.createdAt;
-        if (finished <= cutoff) {
+        // Keep the record for the entire signed admission window.
+        if (finished <= cutoff && rec.expiresAt <= this.now()) {
           try { unlinkSync(this.#path(id)); removed += 1; } catch (err) { if (err.code !== 'ENOENT') throw err; }
         }
       }
