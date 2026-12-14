@@ -5,6 +5,7 @@ FROM ${NODE_IMAGE}
 WORKDIR /app
 COPY package.json ./
 COPY src ./src
+COPY ui ./ui
 ENV NODE_ENV=production
 USER 10001:10001
 EXPOSE 8787

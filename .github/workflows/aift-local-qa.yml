@@ -39,6 +39,14 @@
           "run": "npm run qa:local"
         },
         {
+          "name": "Verify AetherPost relay, encrypted storage and interruption recovery",
+          "run": "npm --prefix ops/mail/relay test"
+        },
+        {
+          "name": "Verify mail compose and Termux integration",
+          "run": "python3 -B tests/test-mail-compose.py && python3 -B tests/test-mail-termux.py"
+        },
+        {
           "name": "Verify node refresh failure safety",
           "run": "python3 tests/test-git-refresh.py"
         },

@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'node:http';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, generateKeyPairSync } from 'node:crypto';
+import { verifyStorageReceipt } from '../src/native-receipt.mjs';
 import { verificationLink, signWebhook } from './fixtures/gateway/email.mjs';
 import { NativeOutbox } from '../src/native-outbox.mjs';
 
@@ -63,7 +64,7 @@ function spawnRelay(env) {
   };
 }
 
-function relayEnv({ dir, port, hmacSecret, mailboxToken, mailboxDir, routesFile, outbox = null }) {
+function relayEnv({ dir, port, hmacSecret, mailboxToken, mailboxDir, routesFile, outbox = null, nativeIdentity = null, mailboxKeyFile = null }) {
   const env = {
     MAIL_FROM: FROM,
     MAIL_PUBLIC_BASE_URL: BASE,
@@ -79,6 +80,12 @@ function relayEnv({ dir, port, hmacSecret, mailboxToken, mailboxDir, routesFile,
   if (mailboxToken) env.MAIL_MAILBOX_TOKEN_FILE = secretFile(dir, 'mailbox-token', mailboxToken);
   if (mailboxDir) env.MAIL_MAILBOX_DIR = mailboxDir;
   if (routesFile) { env.MAIL_NATIVE_ROUTES_FILE = routesFile; env.MAIL_NATIVE_ALLOW_HTTP = '1'; }
+  if (nativeIdentity) {
+    env.MAIL_NATIVE_REQUIRE_SIGNED_RECEIPTS = '1';
+    env.MAIL_NATIVE_NODE_ID = nativeIdentity.id;
+    env.MAIL_NATIVE_RECEIPT_KEY_FILE = nativeIdentity.keyFile;
+  }
+  if (mailboxKeyFile) env.MAIL_MAILBOX_KEY_FILE = mailboxKeyFile;
   if (outbox) {
     env.MAIL_OUTBOX_DIR = outbox.dir;
     env.MAIL_OUTBOX_KEY_FILE = outbox.keyFile;
@@ -108,6 +115,11 @@ test('AetherPost V3: encrypted outbox interruption recovery with stable identity
   const outboxKeyFile = join(root, 'outbox-key');
   writeFileSync(outboxKeyFile, outboxKey, { mode: 0o600 });
 
+  const pairA = generateKeyPairSync('ed25519'), pairB = generateKeyPairSync('ed25519');
+  const privateA = secretFile(dirA,'receipt-private.pem',pairA.privateKey.export({type:'pkcs8',format:'pem'}));
+  const privateB = secretFile(dirB,'receipt-private.pem',pairB.privateKey.export({type:'pkcs8',format:'pem'}));
+  const publicB = secretFile(dirB,'receipt-public.pem',pairB.publicKey.export({type:'spki',format:'pem'}));
+  const mailboxKeyFile = secretFile(dirB,'mailbox-key',randomBytes(32));
   const portB = await freePort();
   const routesFile = join(root, 'routes.json');
   writeFileSync(routesFile, JSON.stringify([{
@@ -115,12 +127,13 @@ test('AetherPost V3: encrypted outbox interruption recovery with stable identity
     url: `http://127.0.0.1:${portB}`,
     secretFile: secretFile(dirB, 'b-hmac-secret', B_SECRET),
     from: FROM,
+    receiptNodeId: 'node-b', receiptPublicKeyFile: publicB,
   }]), { mode: 0o600 });
 
   let a;
   let b;
   const startB = async () => {
-    b = spawnRelay(relayEnv({ dir: dirB, port: portB, hmacSecret: B_SECRET, mailboxToken: MB_TOKEN, mailboxDir: join(root, 'b-mailbox') }));
+    b = spawnRelay(relayEnv({ dir: dirB, port: portB, hmacSecret: B_SECRET, mailboxToken: MB_TOKEN, mailboxDir: join(root, 'b-mailbox'), mailboxKeyFile, nativeIdentity:{id:'node-b',keyFile:privateB} }));
     await waitFor(`${b.url}/healthz`, 10000, b.logs);
   };
   const startA = async () => {
@@ -130,6 +143,7 @@ test('AetherPost V3: encrypted outbox interruption recovery with stable identity
       routesFile,
       mailboxDir: join(root, 'a-mailbox'),
       outbox: { dir: outboxDir, keyFile: outboxKeyFile },
+      nativeIdentity:{id:'node-a',keyFile:privateA},
     }));
     await waitFor(`${a.url}/healthz`, 10000, a.logs);
     return a.url;
@@ -206,6 +220,10 @@ test('AetherPost V3: encrypted outbox interruption recovery with stable identity
     assert.equal(terminal.receipt.wireId, sent.json.wireId);
     assert.equal(terminal.receipt.node, `127.0.0.1:${portB}`);
     assert.equal(terminal.receipt.auth, 'hmac-v1');
+    assert.equal(terminal.receipt.nodeId,'node-b');
+    assert.equal(verifyStorageReceipt({...terminal.receipt,stored:true,delivery:'native'}, {id,wireId:sent.json.wireId,recipient:RECIPIENT,nodeId:'node-b',publicKey:pairB.publicKey}),true);
+    const diskMailbox = readFileSync(join(root,'b-mailbox',id+'.json'),'utf8');
+    assert.ok(!diskMailbox.includes(message.subject)); assert.ok(!diskMailbox.includes(RECIPIENT));
 
     // Restart both processes; the completed message must not be redelivered.
     await a.stop('SIGKILL');
