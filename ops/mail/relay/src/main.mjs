@@ -18,7 +18,7 @@ try {
   process.exit(78);
 }
 const store = new RelayStore({ dir: config.stateDir, hashKey: config.hashKey });
-const mailbox = new MailboxStore({ dir: config.mailboxDir, retentionMs: config.mailboxRetentionMs });
+const mailbox = new MailboxStore({ dir: config.mailboxDir, retentionMs: config.mailboxRetentionMs, key: config.mailboxKey });
 const mox = new MoxClient(config.mox);
 const outbox = config.outboxDir ? new NativeOutbox({
   dir: config.outboxDir,

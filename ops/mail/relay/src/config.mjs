@@ -56,10 +56,10 @@ function readNativeRoutes(path, env, defaultFrom) {
   });
 }
 
-function readOutboxKeyFile(path) {
+function readOutboxKeyFile(path, label = 'MAIL_OUTBOX_KEY_FILE') {
   if (!path) return null;
   const st = statSync(path);
-  if ((st.mode & 0o077) !== 0) throw new Error('MAIL_OUTBOX_KEY_FILE must not be group/world accessible (chmod 0600)');
+  if ((st.mode & 0o077) !== 0) throw new Error(`${label} must not be group/world accessible (chmod 0600)`);
   const raw = readFileSync(path);
   let key = raw.length === 32 ? raw : null;
   if (!key) {
@@ -70,7 +70,7 @@ function readOutboxKeyFile(path) {
       if (decoded.length === 32) key = decoded;
     }
   }
-  if (!key || key.length !== 32) throw new Error('MAIL_OUTBOX_KEY_FILE must contain a 32-byte key');
+  if (!key || key.length !== 32) throw new Error(`${label} must contain a 32-byte key`);
   return key;
 }
 
@@ -120,6 +120,7 @@ export function loadConfig(env = process.env) {
     nativeRoutes: readNativeRoutes(env.MAIL_NATIVE_ROUTES_FILE, env, sender.raw),
     mailboxToken: readSecretFile(env.MAIL_MAILBOX_TOKEN_FILE, { required: false, label: 'MAIL_MAILBOX_TOKEN' }),
     mailboxDir: env.MAIL_MAILBOX_DIR || '/var/lib/aift-mailbox',
+    mailboxKey: readOutboxKeyFile(env.MAIL_MAILBOX_KEY_FILE, 'MAIL_MAILBOX_KEY_FILE'),
     mailboxRetentionMs: retentionDays * 24 * 60 * 60 * 1000,
     warmupStart,
     steadyDailyCap,
