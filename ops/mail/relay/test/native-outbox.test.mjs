@@ -4,6 +4,8 @@ import { mkdtempSync, readFileSync, writeFileSync, readdirSync, rmSync } from 'n
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { NativeOutbox } from '../src/native-outbox.mjs';
 
 function setup(t, options = {}) {
@@ -84,7 +86,7 @@ test('stable enqueue id detects conflicts and record quota is bounded', t => {
   assert.deepEqual(q.enqueue({ ...f.message, id }), job);
   assert.throws(() => q.enqueue({ ...f.message, id, subject: 'changed' }), /conflict/);
   assert.throws(() => q.enqueue(f.message), /capacity/);
-  assert.equal(readdirSync(f.dir).length, 1);
+  assert.equal(readdirSync(f.dir).filter(name => name.endsWith('.json')).length, 1);
 });
 
 test('receipt must bind the logical id and content digest', async t => {
@@ -161,4 +163,54 @@ test('disablement between queued jobs prevents next transport', async t => {
   assert.equal(q.ids().map(id => q.get(id)).filter(x => x.state === 'queued').length, 1);
   assert.equal((await q.drainOnce({ enabled: () => false, deliver: accept })).attempted, 0);
   assert.equal((await q.drainOnce({ enabled: () => true, deliver: accept })).delivered, 1);
+});
+
+const moduleURL = new URL('../src/native-outbox.mjs', import.meta.url).href;
+function childQueue(f, code, options = {}) {
+  const source = `
+    import { NativeOutbox } from ${JSON.stringify(moduleURL)};
+    const q = new NativeOutbox({ dir: ${JSON.stringify(f.dir)}, key: Buffer.from(${JSON.stringify(f.key.toString('hex'))}, 'hex'), now: () => 1000000, ...${JSON.stringify(options)} });
+    const message = ${JSON.stringify(f.message)};
+    ${code}
+  `;
+  return spawn(process.execPath, ['--input-type=module', '-e', source], { stdio: ['ignore', 'pipe', 'pipe'] });
+}
+
+test('live process owns drain exclusively; SIGKILL releases lock without stealing; admission remains available', { timeout: 10000 }, async t => {
+  const f = setup(t), q = f.reopen();
+  const job = q.enqueue(f.message);
+  const child = childQueue(f, "await q.drainOnce({ deliver: async () => { console.log('locked'); await new Promise(() => setInterval(() => {}, 1000)); } });");
+  const exited = once(child, 'exit');
+  t.after(async () => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); await exited; });
+  const [data] = await Promise.race([once(child.stdout, 'data'), exited.then(() => { throw new Error('worker exited before lock'); })]);
+  assert.match(String(data), /locked/);
+  // A second connection in this process must not disturb the other process.
+  assert.equal((await q.drainOnce({ deliver: async () => assert.fail('concurrent delivery') })).locked, true);
+  assert.equal((await f.reopen().drainOnce({ deliver: async () => assert.fail('concurrent delivery') })).locked, true);
+  const other = q.enqueue({ ...f.message, subject: 'admitted during transport' });
+  child.kill('SIGKILL');
+  await exited;
+  f.advance(2000);
+  const done = await q.drainOnce({ deliver: accept });
+  assert.equal(done.delivered, 2);
+  assert.equal(q.get(job.id).state, 'delivered');
+  assert.equal(q.get(other.id).state, 'delivered');
+});
+
+test('parallel processes cannot exceed the encrypted queue record quota', { timeout: 10000 }, async t => {
+  const f = setup(t, { maxRecords: 1 });
+  const q = f.reopen();
+  const children = Array.from({ length: 6 }, () => childQueue(f, "try { q.enqueue(message); process.exitCode = 0; } catch (err) { if (!/capacity exhausted/.test(err.message)) throw err; process.exitCode = 2; }", { maxRecords: 1 }));
+  const exits = children.map(child => once(child, 'exit'));
+  t.after(async () => { for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); await Promise.all(exits); });
+  const statuses = (await Promise.all(exits)).map(([code, signal]) => { assert.equal(signal, null); return code; });
+  assert.equal(statuses.filter(code => code === 0).length, 1);
+  assert.equal(statuses.filter(code => code === 2).length, 5);
+  assert.equal(q.ids().length, 1);
+});
+
+test('legacy timestamp lock refuses online mixed-version migration', t => {
+  const f = setup(t); f.reopen();
+  writeFileSync(join(f.dir, '.lock'), '{}', { mode: 0o600 });
+  assert.throws(() => f.reopen(), /offline migration/);
 });
