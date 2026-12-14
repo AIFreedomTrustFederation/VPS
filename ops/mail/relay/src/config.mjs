@@ -120,6 +120,21 @@ export function loadConfig(env = process.env) {
     receiptPrivateKey = createPrivateKey(readFileSync(receiptKeyFile));
     if (receiptPrivateKey.asymmetricKeyType !== 'ed25519') throw new Error('native receipt key must be Ed25519');
   }
+  const nativeRoutes = readNativeRoutes(env.MAIL_NATIVE_ROUTES_FILE, env, sender.raw);
+  const requireLeases = env.MAIL_NATIVE_REQUIRE_LEASES === '1';
+  const leasePeers = new Map();
+  if (requireLeases) {
+    if (!receiptPrivateKey || env.MAIL_NATIVE_REQUIRE_SIGNED_RECEIPTS !== '1' || !env.MAIL_MAILBOX_KEY_FILE ||
+        !env.MAIL_NATIVE_LEASE_PEERS_FILE || (nativeRoutes.length && !outboxDir)) throw new Error('strict leases require node signing, signed receipts, encrypted mailbox, peer pins and durable outbound queue');
+    const peers = JSON.parse(readFileSync(env.MAIL_NATIVE_LEASE_PEERS_FILE, 'utf8'));
+    if (!Array.isArray(peers) || peers.length < 1 || peers.length > 1000) throw new Error('invalid lease peers');
+    for (const peer of peers) {
+      if (!peer || !validNodeId(peer.nodeId) || leasePeers.has(peer.nodeId) || typeof peer.publicKeyFile !== 'string') throw new Error('invalid lease peer pin');
+      const key = createPublicKey(readFileSync(peer.publicKeyFile));
+      if (key.asymmetricKeyType !== 'ed25519') throw new Error('lease peer key must be Ed25519');
+      leasePeers.set(peer.nodeId, key);
+    }
+  }
   return {
     listenHost: env.MAIL_RELAY_LISTEN_HOST || '127.0.0.1',
     port: Number(env.MAIL_RELAY_PORT || 8787),
@@ -137,7 +152,8 @@ export function loadConfig(env = process.env) {
       login: env.MOX_WEBAPI_LOGIN || sender.address,
       password: readSecretFile(env.MOX_WEBAPI_PASSWORD_FILE, { label: 'MOX_WEBAPI_PASSWORD' }),
     },
-    nativeRoutes: readNativeRoutes(env.MAIL_NATIVE_ROUTES_FILE, env, sender.raw),
+    nativeRoutes,
+    requireLeases, leasePeers,
     receiptNodeId, receiptPrivateKey,
     mailboxToken: readSecretFile(env.MAIL_MAILBOX_TOKEN_FILE, { required: false, label: 'MAIL_MAILBOX_TOKEN' }),
     mailboxDir: env.MAIL_MAILBOX_DIR || '/var/lib/aift-mailbox',
