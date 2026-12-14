@@ -12,6 +12,7 @@ const NODE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const SIG = /^[A-Za-z0-9_-]{86}$/;
 const safeTime = n => Number.isSafeInteger(n) && n >= 0;
 const validKey = key => key?.asymmetricKeyType === 'ed25519';
+const matches = (pattern, value) => typeof value === 'string' && pattern.test(value);
 const requestFields = r => [r.sender, r.receiver, r.id, r.wireId, r.attempt, r.requestedAt];
 const grantFields = g => [...requestFields(g), g.generation, g.issuedAt, g.expiresAt];
 const bytes = (domain, fields) => Buffer.from(JSON.stringify([domain, ...fields]));
@@ -21,8 +22,8 @@ function authentic(key, domain, fields, sig) {
   try { return verify(null, bytes(domain, fields), key, Buffer.from(sig, 'base64url')); } catch { return false; }
 }
 function validRequest(r) {
-  return r && r.version === 1 && NODE.test(r.sender || '') && NODE.test(r.receiver || '') &&
-    UUID.test(r.id || '') && DIGEST.test(r.wireId || '') && UUID.test(r.attempt || '') && safeTime(r.requestedAt);
+  return r && r.version === 1 && matches(NODE, r.sender) && matches(NODE, r.receiver) &&
+    matches(UUID, r.id) && matches(DIGEST, r.wireId) && matches(UUID, r.attempt) && safeTime(r.requestedAt);
 }
 function validGrant(g) {
   return validRequest(g) && Number.isSafeInteger(g.generation) && g.generation > 0 &&
@@ -48,8 +49,8 @@ export class LeaseError extends Error {
 export class LeaseAuthority {
   #db; #node; #key; #peers; #now; #max;
   constructor({ path, nodeId, privateKey, peers, now = Date.now, maxRecords = 100_000 }) {
-    if (!NODE.test(nodeId || '') || !validKey(privateKey) || !(peers instanceof Map) || !Number.isSafeInteger(maxRecords) || maxRecords < 1) throw new Error('invalid lease authority');
-    for (const [id, key] of peers) if (!NODE.test(id) || !validKey(key)) throw new Error('invalid lease peer');
+    if (!matches(NODE, nodeId) || !validKey(privateKey) || !(peers instanceof Map) || !Number.isSafeInteger(maxRecords) || maxRecords < 1) throw new Error('invalid lease authority');
+    for (const [id, key] of peers) if (!matches(NODE, id) || !validKey(key)) throw new Error('invalid lease peer');
     try { closeSync(openSync(path, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600)); }
     catch (err) { if (err.code !== 'EEXIST') throw err; }
     const st = lstatSync(path);
@@ -65,14 +66,23 @@ export class LeaseAuthority {
   close() { this.#db.close(); }
   #transaction(fn) {
     this.#db.exec('BEGIN IMMEDIATE');
+    let transactionOpen = true;
     try {
       const now = this.#now();
       const previous = this.#db.prepare('SELECT clock FROM lease_meta WHERE singleton=1').get().clock;
       if (!safeTime(now) || now < previous) throw new LeaseError('lease_clock_rollback', 503);
       this.#db.prepare('UPDATE lease_meta SET clock=? WHERE singleton=1').run(now);
-      const value = fn(now);
-      this.#db.exec('COMMIT'); return value;
-    } catch (err) { this.#db.exec('ROLLBACK'); throw err; }
+      // Even a rejected request can observe a later clock. Preserve that
+      // watermark while rolling back failed authority mutations.
+      this.#db.exec('SAVEPOINT operation');
+      let value, failure, failed = false;
+      try { value = fn(now); } catch (err) { failed = true; failure = err; this.#db.exec('ROLLBACK TO operation'); }
+      this.#db.exec('RELEASE operation');
+      this.#db.exec('COMMIT');
+      transactionOpen = false;
+      if (failed) throw failure;
+      return value;
+    } catch (err) { if (transactionOpen) this.#db.exec('ROLLBACK'); throw err; }
   }
   issue(r) {
     if (!validRequest(r) || r.receiver !== this.#node || !authentic(this.#peers.get(r.sender), 'aift.native.lease-request.v1', requestFields(r), r.signature)) throw new LeaseError('lease_request_auth', 401);
