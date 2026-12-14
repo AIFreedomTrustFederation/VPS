@@ -64,7 +64,7 @@ function spawnRelay(env) {
   };
 }
 
-function relayEnv({ dir, port, hmacSecret, mailboxToken, mailboxDir, routesFile, outbox = null, nativeIdentity = null, mailboxKeyFile = null }) {
+function relayEnv({ dir, port, hmacSecret, mailboxToken, mailboxDir, routesFile, outbox = null, nativeIdentity = null, mailboxKeyFile = null, leasePeersFile = null }) {
   const env = {
     MAIL_FROM: FROM,
     MAIL_PUBLIC_BASE_URL: BASE,
@@ -86,6 +86,10 @@ function relayEnv({ dir, port, hmacSecret, mailboxToken, mailboxDir, routesFile,
     env.MAIL_NATIVE_RECEIPT_KEY_FILE = nativeIdentity.keyFile;
   }
   if (mailboxKeyFile) env.MAIL_MAILBOX_KEY_FILE = mailboxKeyFile;
+  if (leasePeersFile) {
+    env.MAIL_NATIVE_REQUIRE_LEASES = '1';
+    env.MAIL_NATIVE_LEASE_PEERS_FILE = leasePeersFile;
+  }
   if (outbox) {
     env.MAIL_OUTBOX_DIR = outbox.dir;
     env.MAIL_OUTBOX_KEY_FILE = outbox.keyFile;
@@ -104,7 +108,7 @@ async function sendSigned(url, secret, body) {
   return { status: res.status, json: await res.json() };
 }
 
-test('AetherPost V3: encrypted outbox interruption recovery with stable identity and single delivery', { timeout: 90000 }, async () => {
+for (const strict of [false, true]) test(`AetherPost ${strict ? 'V5 strict leases' : 'V4 compatibility'}: encrypted outbox interruption recovery`, { timeout: 90000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), 'aetherpost-v3-'));
   const dirA = join(root, 'a');
   const dirB = join(root, 'b');
@@ -119,7 +123,11 @@ test('AetherPost V3: encrypted outbox interruption recovery with stable identity
   const privateA = secretFile(dirA,'receipt-private.pem',pairA.privateKey.export({type:'pkcs8',format:'pem'}));
   const privateB = secretFile(dirB,'receipt-private.pem',pairB.privateKey.export({type:'pkcs8',format:'pem'}));
   const publicB = secretFile(dirB,'receipt-public.pem',pairB.publicKey.export({type:'spki',format:'pem'}));
+  const publicA = secretFile(dirA,'receipt-public.pem',pairA.publicKey.export({type:'spki',format:'pem'}));
   const mailboxKeyFile = secretFile(dirB,'mailbox-key',randomBytes(32));
+  const mailboxKeyA = secretFile(dirA,'mailbox-key',randomBytes(32));
+  const peersA = strict ? secretFile(dirA,'lease-peers.json',JSON.stringify([{nodeId:'node-b',publicKeyFile:publicB}])) : null;
+  const peersB = strict ? secretFile(dirB,'lease-peers.json',JSON.stringify([{nodeId:'node-a',publicKeyFile:publicA}])) : null;
   const portB = await freePort();
   const routesFile = join(root, 'routes.json');
   writeFileSync(routesFile, JSON.stringify([{
@@ -133,7 +141,7 @@ test('AetherPost V3: encrypted outbox interruption recovery with stable identity
   let a;
   let b;
   const startB = async () => {
-    b = spawnRelay(relayEnv({ dir: dirB, port: portB, hmacSecret: B_SECRET, mailboxToken: MB_TOKEN, mailboxDir: join(root, 'b-mailbox'), mailboxKeyFile, nativeIdentity:{id:'node-b',keyFile:privateB} }));
+    b = spawnRelay(relayEnv({ dir: dirB, port: portB, hmacSecret: B_SECRET, mailboxToken: MB_TOKEN, mailboxDir: join(root, 'b-mailbox'), mailboxKeyFile, leasePeersFile:peersB, nativeIdentity:{id:'node-b',keyFile:privateB} }));
     await waitFor(`${b.url}/healthz`, 10000, b.logs);
   };
   const startA = async () => {
@@ -143,7 +151,7 @@ test('AetherPost V3: encrypted outbox interruption recovery with stable identity
       routesFile,
       mailboxDir: join(root, 'a-mailbox'),
       outbox: { dir: outboxDir, keyFile: outboxKeyFile },
-      nativeIdentity:{id:'node-a',keyFile:privateA},
+      nativeIdentity:{id:'node-a',keyFile:privateA}, mailboxKeyFile:strict ? mailboxKeyA : null, leasePeersFile:peersA,
     }));
     await waitFor(`${a.url}/healthz`, 10000, a.logs);
     return a.url;
@@ -196,6 +204,11 @@ test('AetherPost V3: encrypted outbox interruption recovery with stable identity
     const stopped = await (await fetch(`${b.url}/v1/mailbox`, { headers: { authorization: `Bearer ${MB_TOKEN}` } })).json();
     assert.equal(stopped.count, 0, 'disabled startup/scheduler must not deliver');
     assert.equal(new NativeOutbox({ dir: outboxDir, key: outboxKey }).get(id).state, 'queued');
+    if (strict) {
+      const denied = await sendSigned(`${b.url}/v1/deliver`, B_SECRET, queued.envelope);
+      assert.equal(denied.status, 401, 'valid HMAC without lease cannot write mailbox');
+      assert.equal(denied.json.error, 'lease_required');
+    }
     rmSync(kill);
     const deadline = Date.now() + 15000;
     let mailbox = null;
@@ -214,7 +227,13 @@ test('AetherPost V3: encrypted outbox interruption recovery with stable identity
     assert.equal(stored.text, message.text);
 
     // The durable terminal state carries the authenticated receipt bound to the original id/digest/node/auth.
-    const terminal = new NativeOutbox({ dir: outboxDir, key: outboxKey }).get(id);
+    let terminal;
+    const receiptDeadline = Date.now() + 5000;
+    do {
+      terminal = new NativeOutbox({ dir: outboxDir, key: outboxKey }).get(id);
+      if (terminal.state === 'delivered') break;
+      await new Promise(r => setTimeout(r, 50));
+    } while (Date.now() < receiptDeadline);
     assert.equal(terminal.state, 'delivered');
     assert.equal(terminal.receipt.id, id);
     assert.equal(terminal.receipt.wireId, sent.json.wireId);
@@ -235,6 +254,10 @@ test('AetherPost V3: encrypted outbox interruption recovery with stable identity
     assert.equal(afterBoth.count, 1, 'no redelivery after both processes restart');
     const terminalAgain = new NativeOutbox({ dir: outboxDir, key: outboxKey }).get(id);
     assert.equal(terminalAgain.state, 'delivered');
+    if (strict) {
+      const denied = await sendSigned(`${b.url}/v1/deliver`, B_SECRET, queued.envelope);
+      assert.equal(denied.status, 401, 'even duplicate acknowledgments require a lease');
+    }
   } finally {
     if (a) await a.stop('SIGTERM');
     if (b) await b.stop('SIGTERM');
