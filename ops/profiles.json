@@ -80,10 +80,16 @@
     "cortex-promote": {"command": "python3 ops/cortex/promote.py", "verified": true},
     "gateway": {"command": "python3 ops/gateway/gateway.py", "verified": true},
     "object-storage": {"command": "python3 ops/storage/objects.py", "verified": true},
-    "release-ingest": {"command": "python3 ops/artifacts/ingest.py", "verified": true}
+    "release-ingest": {"command": "python3 ops/artifacts/ingest.py", "verified": true},
+    "aift-os-worker": {
+      "command": "python3 ops/sovereign-runner/worker.py",
+      "verified": true,
+      "mode": "ephemeral-job",
+      "note": "not auto-started; run with --isolation on for untrusted builds"
+    }
   },
   "not_implemented_modules": [
-    "aift-os-worker", "aift-runtime", "aetherion", "vps-mail", "validator",
+    "aift-runtime", "aetherion", "vps-mail", "validator",
     "restic-archive", "backup-verify", "restore-drill", "discovery", "enrollment", "health"
   ]
 }

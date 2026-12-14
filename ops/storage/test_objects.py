@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import objects as objects_lib
@@ -157,6 +158,132 @@ class StorageTest(unittest.TestCase):
         status, _, listed = self.node_a.req("GET", "/v1/objects?limit=100", self.alice)
         objects = json.loads(listed)["objects"]
         self.assertEqual(sum(1 for o in objects if o["sha256"] == hashlib.sha256(self.payload).hexdigest()), 1)
+
+    def test_tenant_scoped_identical_bytes_are_isolated_and_replicated(self):
+        payload = b"tenant-v1 shared fixture"
+        digest = hashlib.sha256(payload).hexdigest()
+        route = "/v1/tenant-objects/" + digest
+        self.assertEqual(self.node_a.req("POST", "/v1/objects", self.alice, payload)[0], 201)
+        self.assertEqual(self.node_a.req("GET", route, self.bob)[0], 404)
+        created = []
+        for token in (self.alice, self.bob):
+            status, _, body = self.node_a.req("POST", "/v1/tenant-objects", token, payload)
+            self.assertEqual(status, 201, body)
+            result = json.loads(body)
+            self.assertEqual(result["identity"], "tenant-v1")
+            self.assertEqual(result["sha256"], digest)
+            created.append(result["object_id"])
+            for node in (self.node_a, self.node_b):
+                code, headers, data = node.req("GET", route, token)
+                self.assertEqual((code, data), (200, payload))
+                self.assertEqual(headers["X-Object-Identity"], "tenant-v1")
+        self.assertNotEqual(created[0], created[1])
+        self.assertNotIn(digest, created)
+        self.assertEqual(self.node_a.req("GET", "/v1/objects/" + created[0], self.bob)[0], 403)
+        self.assertEqual(self.node_a.req("GET", "/v1/objects/" + created[1], self.alice)[0], 403)
+        for i, token in enumerate((self.alice, self.bob)):
+            status, _, body = self.node_a.req("POST", "/v1/tenant-objects", token, payload)
+            self.assertEqual(status, 201)
+            self.assertEqual(json.loads(body)["object_id"], created[i])
+        ciphers = [(self.node_a.root / "objects" / oid / "chunks/000000.bin").read_bytes()
+                   for oid in created]
+        self.assertNotEqual(ciphers[0], ciphers[1])
+        self.assertEqual(self.node_a.req("GET", "/v1/objects/" + digest, self.alice)[2], payload)
+
+    def test_legacy_collision_refuses_other_tenant_without_overwrite(self):
+        payload = b"legacy collision fixture"
+        status, _, body = self.node_a.req("POST", "/v1/objects", self.alice, payload)
+        self.assertEqual(status, 201)
+        oid = json.loads(body)["object_id"]
+        self.assertEqual(self.node_a.req("POST", "/v1/objects", self.bob, payload)[0], 409)
+        self.assertEqual(self.node_a.req("GET", "/v1/objects/" + oid, self.bob)[0], 403)
+        self.assertEqual(self.node_a.req("GET", "/v1/objects/" + oid, self.alice)[2], payload)
+
+    def test_scoped_duplicate_at_quota_is_idempotent(self):
+        payload = b"12345678"
+        node = Node(Path(self.tmp.name) / "scoped-quota", free_port(), "scoped-quota",
+                    tenants={"t-small": {"tenant": "small", "write": True, "quota": 8}}).start()
+        self.addCleanup(node.stop)
+        for _ in range(2):
+            status, _, body = node.req("POST", "/v1/tenant-objects", "t-small", payload)
+            self.assertEqual(status, 201, body)
+        self.assertEqual(node.req("POST", "/v1/tenant-objects", "t-small", b"x")[0], 507)
+        status, result = node.get_json("/v1/quota", "t-small")
+        self.assertEqual((status, result["used_bytes"]), (200, 8))
+
+    def test_incomplete_quota_free_duplicate_is_rejected(self):
+        payload = b"abcdefgh"
+        node = Node(Path(self.tmp.name) / "incomplete-quota", free_port(), "incomplete-quota",
+                    tenants={"t-small": {"tenant": "small", "write": True, "quota": 8}}).start()
+        self.addCleanup(node.stop)
+        status, _, body = node.req("POST", "/v1/tenant-objects", "t-small", payload)
+        self.assertEqual(status, 201, body)
+        oid = json.loads(body)["object_id"]
+        chunk = node.root / "objects" / oid / "chunks/000000.bin"
+        original = chunk.read_bytes()
+        chunk.unlink()
+        status, _, body = node.req("POST", "/v1/tenant-objects", "t-small", payload)
+        self.assertEqual(status, 409, body)
+        self.assertFalse(chunk.exists())
+        chunk.write_bytes(original)
+        status, _, body = node.req("POST", "/v1/tenant-objects", "t-small", payload)
+        self.assertEqual(status, 201, body)
+
+    def test_duplicate_reuses_read_context_and_authenticates_every_chunk(self):
+        root = Path(self.tmp.name) / "duplicate-context"
+        store = objects_lib.Store(root, "duplicate", [], 4 * objects_lib.CHUNK_SIZE,
+                                  {}, root / "node-key")
+        size = objects_lib.CHUNK_SIZE
+        payload = b"a" * size + b"b" * size + b"last"
+        oid = hashlib.sha256(payload).hexdigest()
+        original = store.put(oid, "alice", payload)
+        with mock.patch.object(store, "meta", wraps=store.meta) as metadata, \
+             mock.patch.object(objects_lib, "unwrap_key", wraps=objects_lib.unwrap_key) as unwrap, \
+             mock.patch.object(store, "_read_context", wraps=store._read_context) as context, \
+             mock.patch.object(store, "_read_chunk", wraps=store._read_chunk) as chunk:
+            self.assertEqual(store.put(oid, "alice", payload), original)
+            self.assertEqual(metadata.call_count, 1)
+            self.assertEqual(unwrap.call_count, 1)
+            self.assertEqual(context.call_count, 1)
+            self.assertEqual(chunk.call_count, 3)
+        self.assertEqual(store.read(oid, size - 2, size + 1)[0], b"aabb")
+        self.assertEqual(store.read(oid)[0], payload)
+        path = store.object_dir(oid) / "chunks" / "000002.bin"
+        ciphertext = path.read_bytes()
+        path.write_bytes(bytes([ciphertext[0] ^ 1]) + ciphertext[1:])
+        with self.assertRaisesRegex(ValueError, "stored object incomplete"):
+            store.put(oid, "alice", payload)
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, "stored object incomplete"):
+            store.put(oid, "alice", payload)
+        self.assertFalse(path.exists())
+        path.write_bytes(ciphertext)
+        self.assertEqual(store.put(oid, "alice", payload), original)
+
+    def test_scoped_range_clips_advertised_end(self):
+        payload = b"abcdefgh"
+        status, _, raw = self.node_a.req("POST", "/v1/tenant-objects", self.alice, payload)
+        self.assertEqual(status, 201, raw)
+        digest = json.loads(raw)["sha256"]
+        code, headers, body = self.node_a.req("GET", "/v1/tenant-objects/" + digest,
+                                             self.alice, headers={"Range": "bytes=0-99"})
+        self.assertEqual((code, body, headers["Content-Range"]), (206, payload, "bytes 0-7/8"))
+
+    def test_stale_replication_cannot_recreate_deleted_local_metadata(self):
+        root = Path(self.tmp.name) / "replication-race"
+        root.mkdir()
+        store = objects_lib.Store(root, "race", ["http://127.0.0.1:1"], 1024, {},
+                                  root / "node-key")
+        payload = b"race fixture"
+        oid = hashlib.sha256(payload).hexdigest()
+        store.put(oid, "alice", payload)
+        def delete_during_send(*args):
+            self.assertTrue(store.delete(oid))
+        with mock.patch.object(store, "_send_to_peer", side_effect=delete_during_send):
+            self.assertEqual(store.replicate(oid), [])
+        self.assertIsNone(store.meta(oid))
+        self.assertFalse(store.object_dir(oid).exists())
+        self.assertEqual(store.used("alice"), 0)
 
     def test_quota_enforcement(self):
         small = Node(Path(self.tmp.name) / "quota", free_port(), "node-quota",
