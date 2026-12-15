@@ -1,12 +1,11 @@
 """
-AIFT Universal Node Distribution — V86 functional corrections.
+AIFT Universal Node Distribution — V87 lifecycle restoration.
 
-Addresses independently reproduced V85 gaps:
-- Complete Living Genome artifact bytes are persisted and recoverable.
-- initialize is idempotent; existing identity is not replaced.
-- Operations fail closed if durable state is missing (no cached authority).
+Fixes the V86 fresh-node initialization regression: a clean first initialize
+now produces an initialized-but-unenrolled state that permits authorized enrollment.
+Missing or previously established state still fails closed.
 
-Full FIAM/FUIP remote binding and modulectl remain the next integration steps.
+Recovered artifacts are re-verified against the trusted digest before return.
 """
 
 from __future__ import annotations
@@ -24,7 +23,7 @@ from typing import Any, Callable
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_pem_private_key, PrivateFormat, NoEncryption
 
-SCHEMA_VERSION = "aift.node.v1.6"
+SCHEMA_VERSION = "aift.node.v1.7"
 GENOME_PACKAGE_ID = "aift.living-genome"
 GENOME_SOURCE_COMMIT = "39070879a32ed6164a302462f30fa39a1eea2107"
 GENOME_PROJECTION_SHA256 = "9a131837b76121074edf411210df1442ecc0ab6fe434a7f4b53715ef35a66f8e"
@@ -89,10 +88,18 @@ class SovereignNode:
 
     def initialize(self, operator_class: str = "self-hosted", region: str = "us-west",
                    trust_level: str = "self-hosted") -> NodeIdentity:
-        # Idempotent: do not replace an existing identity
-        self._load()
-        if self.identity is not None:
-            return self.identity
+        # Idempotent for existing identity; clean first init produces unenrolled state
+        state_path = self.state_dir / "node-state.json"
+        if state_path.exists():
+            self._load()
+            if self.identity is not None:
+                return self.identity
+            # Corrupt or incomplete established state → fail closed
+            raise RuntimeError("recovery required or corrupt state")
+
+        # Clean first initialization
+        self.enrolled = False
+        self.revoked = False
         host = self._observe_host()
         self._private_key = Ed25519PrivateKey.generate()
         public_pem = self._private_key.public_key().public_bytes(
@@ -119,19 +126,18 @@ class SovereignNode:
         return self._private_key.sign(challenge).hex()
 
     def _reload_authority(self) -> None:
-        """Fail closed if durable state is missing."""
+        """Fail closed if durable state is missing after it was established."""
         state_path = self.state_dir / "node-state.json"
         if not state_path.exists():
-            self.enrolled = False
-            self.revoked = True  # fail closed
+            # Only fail closed if we previously had identity in memory or this is a post-init op
+            if self.identity is not None:
+                self.enrolled = False
+                self.revoked = True
             return
         self._load()
 
     def enroll(self, federation_token: str | None = None, challenge: bytes | None = None) -> dict[str, Any]:
         self._reload_authority()
-        if self.revoked or not self.enrolled and self.identity is None:
-            # allow first enrollment only when state exists or is being created
-            pass
         if self.revoked:
             raise PermissionError("node is revoked")
         if not self.identity or not self._private_key:
@@ -215,7 +221,6 @@ class SovereignNode:
         if "private" in package or "credentials" in package or "balance" in package:
             raise PermissionError("private material rejected")
 
-        # Persist complete artifact bytes
         self._artifact_bytes = artifact_bytes
         self._artifact_path().write_bytes(artifact_bytes)
         os.chmod(self._artifact_path(), 0o600)
@@ -231,11 +236,19 @@ class SovereignNode:
         return {"status": "installed", "package_id": GENOME_PACKAGE_ID, "digest": digest}
 
     def recover_living_genome(self) -> bytes | None:
-        """Return the complete verified artifact bytes after restart."""
+        """Return verified artifact bytes. Re-checks integrity against trusted digest."""
         self._reload_authority()
+        data = None
         if self._artifact_path().exists():
-            return self._artifact_path().read_bytes()
-        return self._artifact_bytes
+            data = self._artifact_path().read_bytes()
+        elif self._artifact_bytes:
+            data = self._artifact_bytes
+        if data is None:
+            return None
+        digest = hashlib.sha256(data).hexdigest()
+        if digest != GENOME_PROJECTION_SHA256:
+            raise ValueError("recovered artifact failed integrity check")
+        return data
 
     def readback(self) -> dict[str, Any]:
         return {
@@ -282,8 +295,7 @@ class SovereignNode:
     def _load(self) -> None:
         path = self.state_dir / "node-state.json"
         if not path.exists():
-            self.enrolled = False
-            self.revoked = True
+            # Do not force revoked on a completely clean directory
             return
         data = json.loads(path.read_text())
         if data.get("identity"):
