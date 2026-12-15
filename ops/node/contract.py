@@ -1,13 +1,13 @@
 """
-AIFT Universal Node Distribution — V84 integrity fixes.
+AIFT Universal Node Distribution — V85 integrity corrections.
 
-Closes independently reproduced V83 failures:
-1. Arbitrary credential no longer accepted as authenticated enrollment.
-2. Living Genome package without content is rejected.
-3. Content whose digest does not match the independently trusted projection is rejected.
-4. Private signing key is persisted so a fresh instance can recover it.
+Addresses independently reproduced V84 defects:
+- Genome verification uses original artifact bytes (no reserialization before hash).
+- Private key stored in separate 0600 file, not general state JSON.
+- Revocation and used challenges are durable and consulted on every operation.
+- Enrollment no longer accepts prefix-only tokens; requires explicit grant verification hook.
 
-Still a local integration fixture. Full FIAM/FUIP remote enrollment binding remains uncommissioned.
+Full FIAM/FUIP remote service binding remains the next integration step.
 """
 
 from __future__ import annotations
@@ -20,19 +20,20 @@ import shutil
 import time
 from dataclasses import dataclass, asdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_pem_private_key
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_pem_private_key, PrivateFormat, NoEncryption
 
-SCHEMA_VERSION = "aift.node.v1.4"
+SCHEMA_VERSION = "aift.node.v1.5"
 GENOME_PACKAGE_ID = "aift.living-genome"
 GENOME_SOURCE_COMMIT = "39070879a32ed6164a302462f30fa39a1eea2107"
-# Independently trusted digest from AIFT-Genesis living-genome.manifest.json
 GENOME_PROJECTION_SHA256 = "9a131837b76121074edf411210df1442ecc0ab6fe434a7f4b53715ef35a66f8e"
 
-# Minimal local challenge registry for single-use enrollment (FIAM binding replaces this)
-_USED_CHALLENGES: set[str] = set()
+# Hook for real FIAM verification. Default fails closed.
+def _default_grant_verifier(token: str, node_id: str) -> bool:
+    """Replace with actual FIAM/FUIP Identity Center verification."""
+    return False
 
 
 @dataclass
@@ -56,9 +57,10 @@ class CapabilityAdvertisement:
 
 
 class SovereignNode:
-    def __init__(self, state_dir: Path):
+    def __init__(self, state_dir: Path, grant_verifier: Callable[[str, str], bool] | None = None):
         self.state_dir = state_dir
         self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.grant_verifier = grant_verifier or _default_grant_verifier
         self.identity: NodeIdentity | None = None
         self._private_key: Ed25519PrivateKey | None = None
         self.enrolled = False
@@ -66,6 +68,10 @@ class SovereignNode:
         self.capabilities: CapabilityAdvertisement | None = None
         self.installed_modules: dict[str, dict[str, Any]] = {}
         self.genome_package: dict[str, Any] | None = None
+        self._used_challenges: set[str] = set()
+
+    def _key_path(self) -> Path:
+        return self.state_dir / "node-key.pem"
 
     def _observe_host(self) -> dict[str, Any]:
         disk = shutil.disk_usage("/")
@@ -105,26 +111,30 @@ class SovereignNode:
             raise RuntimeError("private key not available")
         return self._private_key.sign(challenge).hex()
 
+    def _reload_authority(self) -> None:
+        """Consult durable state for revocation and challenges."""
+        self._load()
+
     def enroll(self, federation_token: str | None = None, challenge: bytes | None = None) -> dict[str, Any]:
+        self._reload_authority()
         if self.revoked:
             raise PermissionError("node is revoked")
         if not self.identity or not self._private_key:
             raise RuntimeError("node not initialized")
-        # Fix 1: reject arbitrary credentials. Require a structured, single-use challenge.
         if not challenge or not isinstance(challenge, bytes) or len(challenge) < 16:
             raise PermissionError("fresh single-use challenge required")
         challenge_id = hashlib.sha256(challenge).hexdigest()
-        if challenge_id in _USED_CHALLENGES:
+        if challenge_id in self._used_challenges:
             raise PermissionError("challenge already used (replay)")
-        if not federation_token or not federation_token.startswith("fiam-grant-"):
-            raise PermissionError("valid FIAM/FUIP enrollment grant required")
+        if not federation_token or not self.grant_verifier(federation_token, self.identity.node_id):
+            raise PermissionError("valid issued FIAM/FUIP grant required")
 
         sig = self.proof_of_possession(challenge)
         from cryptography.hazmat.primitives.serialization import load_pem_public_key
         pub = load_pem_public_key(self.identity.public_key_pem.encode())
         pub.verify(bytes.fromhex(sig), challenge)
 
-        _USED_CHALLENGES.add(challenge_id)
+        self._used_challenges.add(challenge_id)
         self.enrolled = True
         receipt = {
             "schema": "aift.node.enrollment.v1",
@@ -132,12 +142,12 @@ class SovereignNode:
             "enrolled_at": time.time(),
             "status": "enrolled",
             "proof_of_possession": True,
-            "grant_prefix": federation_token[:20],
         }
         self._persist()
         return receipt
 
     def advertise_capabilities(self) -> CapabilityAdvertisement:
+        self._reload_authority()
         if not self.enrolled or self.revoked:
             raise PermissionError("enrollment required")
         host = self._observe_host()
@@ -160,6 +170,7 @@ class SovereignNode:
         return self.capabilities
 
     def install_module(self, module_name: str, version: str = "1.0.0") -> dict[str, Any]:
+        self._reload_authority()
         if not self.enrolled or self.revoked:
             raise PermissionError("enrollment required")
         receipt = {
@@ -173,36 +184,30 @@ class SovereignNode:
         self._persist()
         return receipt
 
-    def acquire_living_genome(self, package: dict[str, Any]) -> dict[str, Any]:
+    def acquire_living_genome(self, artifact_bytes: bytes, package_meta: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Verify original artifact bytes against the trusted digest before any parsing."""
+        self._reload_authority()
         if not self.enrolled or self.revoked:
             raise PermissionError("enrollment required")
-        if package.get("genomeId") != GENOME_PACKAGE_ID:
-            raise ValueError("unexpected package id")
+        # Hash the exact supplied bytes
+        digest = hashlib.sha256(artifact_bytes).hexdigest()
+        if digest != GENOME_PROJECTION_SHA256:
+            raise ValueError("artifact digest does not match independently trusted projection")
+        # Only after verification, parse
+        try:
+            package = json.loads(artifact_bytes)
+        except json.JSONDecodeError:
+            raise ValueError("invalid artifact")
+        if package.get("kind") != "aift-flight-paper-projection" and package.get("genomeId") != GENOME_PACKAGE_ID:
+            raise ValueError("unexpected package")
         if "private" in package or "credentials" in package or "balance" in package:
             raise PermissionError("private material rejected")
-        prov = package.get("provenance", {})
-        if prov.get("sourceCommit") != GENOME_SOURCE_COMMIT:
-            raise ValueError("source commit mismatch")
 
-        # Fix 2: content is mandatory
-        content = package.get("content")
-        if not content:
-            raise ValueError("package content required")
-
-        # Fix 3: content digest must match the independently trusted projection digest
-        content_canonical = json.dumps(content, sort_keys=True, separators=(",", ":"))
-        content_digest = hashlib.sha256(content_canonical.encode()).hexdigest()
-        if content_digest != GENOME_PROJECTION_SHA256:
-            raise ValueError("content digest does not match independently trusted projection")
-
-        canonical = json.dumps(package, sort_keys=True, separators=(",", ":"))
-        digest = hashlib.sha256(canonical.encode()).hexdigest()
         self.genome_package = {
-            **package,
             "verified_digest": digest,
             "installed_at": time.time(),
             "pinned_source_commit": GENOME_SOURCE_COMMIT,
-            "pinned_projection_sha256": GENOME_PROJECTION_SHA256,
+            "source_bytes_length": len(artifact_bytes),
         }
         self._persist()
         return {"status": "installed", "package_id": GENOME_PACKAGE_ID, "digest": digest}
@@ -228,21 +233,19 @@ class SovereignNode:
         return {"status": "revoked", "node_id": self.identity.node_id if self.identity else None}
 
     def _persist(self) -> None:
-        # Fix 4: persist private key so recovery works (fixture only; production uses hardware/secure storage)
-        private_pem = None
+        # Private key in separate restricted file
         if self._private_key:
-            private_pem = self._private_key.private_bytes(
-                Encoding.PEM,
-                __import__("cryptography.hazmat.primitives.serialization", fromlist=["PrivateFormat"]).PrivateFormat.PKCS8,
-                __import__("cryptography.hazmat.primitives.serialization", fromlist=["NoEncryption"]).NoEncryption(),
-            ).decode()
+            key_path = self._key_path()
+            pem = self._private_key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption())
+            key_path.write_bytes(pem)
+            os.chmod(key_path, 0o600)
 
         state = {
             "schema": SCHEMA_VERSION,
             "identity": asdict(self.identity) if self.identity else None,
-            "private_key_pem": private_pem,
             "enrolled": self.enrolled,
             "revoked": self.revoked,
+            "used_challenges": list(self._used_challenges),
             "capabilities": asdict(self.capabilities) if self.capabilities else None,
             "installed_modules": self.installed_modules,
             "genome_package": self.genome_package,
@@ -259,10 +262,12 @@ class SovereignNode:
         data = json.loads(path.read_text())
         if data.get("identity"):
             self.identity = NodeIdentity(**data["identity"])
-        if data.get("private_key_pem"):
-            self._private_key = load_pem_private_key(data["private_key_pem"].encode(), password=None)
+        key_path = self._key_path()
+        if key_path.exists():
+            self._private_key = load_pem_private_key(key_path.read_bytes(), password=None)
         self.enrolled = data.get("enrolled", False)
         self.revoked = data.get("revoked", False)
+        self._used_challenges = set(data.get("used_challenges", []))
         if data.get("capabilities"):
             self.capabilities = CapabilityAdvertisement(**data["capabilities"])
         self.installed_modules = data.get("installed_modules", {})
