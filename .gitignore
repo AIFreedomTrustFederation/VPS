@@ -22,11 +22,11 @@
 .env*.local
 .pnp.js
 .vercel
-/.next/
+.next/
 /.pnp
 /build
 /coverage
-/node_modules
+node_modules/
 /out/
 next-env.d.ts
 npm-debug.log*
@@ -39,3 +39,5 @@ reports/
 var/events/
 yarn-debug.log*
 yarn-error.log*
+# Gradle build output
+android/**/build/

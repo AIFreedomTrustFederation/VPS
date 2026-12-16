@@ -3,21 +3,119 @@
   "name": "VPS",
   "layer": "infrastructure",
   "role": "infrastructure, nodes, deployment, relay, and server systems",
-  "workspacePath": "/data/data/com.termux/files/home/AIFT/VPS",
+  "workspacePath": "${AIFT_WORKSPACE}/VPS",
   "federation": {
     "workspace": "AIFT",
-    "controlPlane": "/data/data/com.termux/files/home/AIFT/aift-os.sh",
-    "manifest": "/data/data/com.termux/files/home/AIFT/manifests/workspace.json"
+    "controlPlane": "${AIFT_WORKSPACE}/aift-os.sh",
+    "manifest": "${AIFT_WORKSPACE}/manifests/workspace.json",
+    "workspaceDefault": "$HOME/AIFT"
   },
   "commands": {
     "status": "git status --short",
     "pull": "git pull --ff-only",
-    "verify": "npm run lint --if-present && npm run typecheck --if-present && npm run test --if-present && npm run build --if-present"
+    "verify": "npm test && npm --prefix apps/aift-dashboard run build"
   },
   "standards": {
     "localFirst": true,
     "inspectable": true,
     "sovereignByDefault": true,
     "aiBehindProviderInterfaces": true
+  },
+  "module": {
+    "id": "federation:module:aift.vps",
+    "kind": "infrastructure",
+    "revision": {
+      "binding": "exact-git-head",
+      "recordedBy": "AIFT-OS registry observed_head; acceptance receipts name the exact head they tested"
+    },
+    "provides": [
+      "federation:capability:aift.vps.dashboard",
+      "federation:capability:aift.vps.installer-registry",
+      "federation:capability:aift.vps.node-agent"
+    ],
+    "requires": [],
+    "dependencies": {
+      "native": [],
+      "external": [
+        {
+          "name": "npm registry",
+          "kind": "package-registry",
+          "purpose": "dependency install (lockfile pinned)",
+          "required": true
+        },
+        {
+          "name": "GitHub Actions",
+          "kind": "ci",
+          "purpose": "hosted verification; the same gates run locally",
+          "required": false
+        },
+        {
+          "name": "Cloudflare",
+          "kind": "hosting",
+          "purpose": "dashboard publishing",
+          "required": false
+        },
+        {
+          "name": "container runtime",
+          "kind": "runtime",
+          "purpose": "optional Compose deployment of the dashboard",
+          "required": false
+        }
+      ]
+    },
+    "lifecycle": {
+      "install": "npm --prefix apps/aift-dashboard ci --workspaces=false",
+      "test": "npm test",
+      "build": "npm --prefix apps/aift-dashboard run build",
+      "start": "npm --prefix apps/aift-dashboard run start",
+      "verify": "npm test && npm --prefix apps/aift-dashboard run build"
+    },
+    "resources": {
+      "runtimes": [
+        {
+          "name": "node",
+          "version": ">=22"
+        }
+      ],
+      "network": "install-only",
+      "secrets": [
+        "CLOUDFLARE_ACCOUNT_ID",
+        "CLOUDFLARE_API_TOKEN",
+        "VPS_APP_PATH",
+        "VPS_HOST",
+        "VPS_KNOWN_HOSTS",
+        "VPS_PORT",
+        "VPS_SSH_KEY",
+        "VPS_USER"
+      ],
+      "permissions": [
+        "deployment workflows skip when VPS_* secrets are absent"
+      ]
+    },
+    "offline": {
+      "operable": "partial",
+      "detail": "QA and dashboard build are local after install; node enrolment and deployment need network."
+    },
+    "recovery": {
+      "source": "Re-clone the default branch from GitHub or any federation git mirror; all source is in git.",
+      "verifyAfterRestore": "lifecycle.verify"
+    },
+    "acceptance": {
+      "gates": [
+        {
+          "id": "verify",
+          "command": "lifecycle.verify",
+          "kind": "executable"
+        }
+      ],
+      "ledger": "AIFT-OS:registry/acceptance-baseline.json",
+      "classification": [
+        "verified",
+        "partial",
+        "failed",
+        "unverified"
+      ]
+    },
+    "visibility": "public"
   }
 }
