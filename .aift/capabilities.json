@@ -1,6 +1,6 @@
 {
   "repo": "VPS",
-  "path": "/data/data/com.termux/files/home/AIFT/VPS",
+  "path": "${AIFT_WORKSPACE}/VPS",
   "capabilities": [
     {
       "name": "status",
