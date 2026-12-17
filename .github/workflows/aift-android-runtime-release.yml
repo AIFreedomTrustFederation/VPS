@@ -1,14 +1,13 @@
 name: Release AIFT Android Runtime APK
 
+# No automatic debug APK publication. Use the read-only PR artifact workflow for testing.
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - main
-    paths:
-      - 'android/aift-cloud-runtime/**'
-      - 'scripts/aift-android-runtime-bootstrap.sh'
-      - '.github/workflows/aift-android-runtime-release.yml'
+    inputs:
+      confirm_debug_draft:
+        description: 'Type DEBUG-DRAFT to create a private draft preview, never a production release'
+        type: string
+        required: true
 
 permissions:
   contents: write
@@ -20,8 +19,14 @@ concurrency:
 jobs:
   release-apk:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
+      - name: Require explicit main-only debug draft authorization
+        env:
+          APPROVAL: ${{ inputs.confirm_debug_draft }}
+        run: |
+          test "$GITHUB_REF" = refs/heads/main
+          test "$APPROVAL" = DEBUG-DRAFT
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -48,7 +53,7 @@ jobs:
 
       - name: Build debug APK
         working-directory: android/aift-cloud-runtime
-        run: gradle assembleDebug
+        run: bash ../../scripts/aift-gradle-build-retry.sh
 
       - name: Prepare release APK
         run: |
@@ -59,10 +64,10 @@ jobs:
       - name: Publish latest APK release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
-          tag_name: aift-cloud-runtime-latest
-          name: AIFT Cloud Runtime Latest
+          tag_name: aift-cloud-runtime-debug-${{ github.run_id }}
+          name: AIFT Cloud Debug Draft
           body: |
-            Latest debug APK for the AIFT Cloud Android Runtime.
+            Debug-signed test artifact only. Not a production update or permanent signing identity.
 
             Download both assets, then verify the APK before installation:
 
@@ -70,6 +75,6 @@ jobs:
           files: |
             dist/aift-cloud-runtime-debug.apk
             dist/aift-cloud-runtime-debug.apk.sha256
-          draft: false
+          draft: true
           prerelease: true
-          make_latest: true
+          make_latest: false

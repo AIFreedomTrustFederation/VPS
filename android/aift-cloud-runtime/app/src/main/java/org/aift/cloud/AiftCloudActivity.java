@@ -4,67 +4,91 @@ import android.app.Activity;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
-import android.webkit.WebResourceRequest;
-import android.webkit.WebResourceResponse;
-import android.webkit.WebSettings;
-import android.webkit.WebView;
-import android.webkit.WebViewClient;
-
-import java.io.ByteArrayInputStream;
-import java.util.Collections;
+import android.graphics.Color;
+import android.view.Gravity;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.net.URL;
+import javax.net.ssl.HttpsURLConnection;
+import org.json.JSONObject;
 
 public class AiftCloudActivity extends Activity {
-    private static final String HANDOFF_URL = "http://127.0.0.1:3999/status";
-    private static final String DASHBOARD_URL = "http://127.0.0.1:3001/sync";
-    private WebView webView;
+    private static final String ORIGIN = "https://vps.aifreedomtrust.com";
+    private TextView status;
+    private Button retry, open;
+    private int generation;
 
-    private static boolean isAllowedLocalUrl(Uri uri) {
-        if (!"http".equals(uri.getScheme()) || !"127.0.0.1".equals(uri.getHost())) return false;
-        return uri.getPort() == 3001 || uri.getPort() == 3999;
-    }
-
-    private static WebResourceResponse blockedResponse() {
-        return new WebResourceResponse(
-                "text/plain",
-                "UTF-8",
-                403,
-                "Blocked",
-                Collections.emptyMap(),
-                new ByteArrayInputStream(new byte[0]));
-    }
-
-    @Override
-    protected void onCreate(Bundle savedInstanceState) {
+    @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        startService(new Intent(this, AiftRuntimeService.class));
-        webView = new WebView(this);
-        WebSettings settings = webView.getSettings();
-        settings.setJavaScriptEnabled(true);
-        settings.setDomStorageEnabled(true);
-        settings.setAllowFileAccess(false);
-        settings.setAllowContentAccess(false);
-        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
-        webView.setWebViewClient(new WebViewClient() {
-            @Override
-            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
-                if (isAllowedLocalUrl(request.getUrl())) {
-                    return super.shouldInterceptRequest(view, request);
-                }
-                return blockedResponse();
-            }
-
-            @Override
-            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                return !isAllowedLocalUrl(request.getUrl());
-            }
-
-            @Override
-            public boolean shouldOverrideUrlLoading(WebView view, String url) {
-                return !isAllowedLocalUrl(Uri.parse(url));
-            }
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        layout.setGravity(Gravity.CENTER);
+        int p = (int)(24 * getResources().getDisplayMetrics().density);
+        layout.setPadding(p,p,p,p);
+        layout.setBackgroundColor(Color.rgb(13,23,35));
+        TextView title = new TextView(this);
+        title.setText("AIFT Cloud"); title.setTextSize(30); title.setTextColor(Color.WHITE);
+        layout.addView(title);
+        TextView detail = new TextView(this);
+        detail.setText("Sovereign Cloud · Remote operator preview\n" + ORIGIN);
+        detail.setTextColor(Color.LTGRAY); layout.addView(detail);
+        status = new TextView(this); status.setTextColor(Color.WHITE); layout.addView(status);
+        retry = new Button(this); retry.setText("Check cloud connection"); layout.addView(retry);
+        open = new Button(this); open.setText("Open secure sign-in"); open.setEnabled(false); layout.addView(open);
+        retry.setOnClickListener(v -> check());
+        open.setOnClickListener(v -> {
+            try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(ORIGIN + "/login?next=/cloud"))); }
+            catch (android.content.ActivityNotFoundException e) { status.setText("No browser available."); }
         });
-        setContentView(webView);
-        webView.loadUrl(HANDOFF_URL);
-        AiftRuntimeManager.waitForDashboard(() -> runOnUiThread(() -> webView.loadUrl(DASHBOARD_URL)));
+        setContentView(layout);
+        check();
+    }
+
+    private void check() {
+        final int attempt = ++generation;
+        retry.setEnabled(false); open.setEnabled(false);
+        status.setText("Checking remote cloud configuration…");
+        new Thread(() -> {
+            boolean configured = probe();
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed() || attempt != generation) return;
+                retry.setEnabled(true); open.setEnabled(configured);
+                status.setText(configured
+                    ? "Remote operator preview responded. Sign-in required. Production readiness is not established."
+                    : "Cloud preview unavailable or not commissioned. No local runtime was started.");
+            });
+        }, "aift-cloud-status").start();
+    }
+
+    private static boolean probe() {
+        HttpsURLConnection c = null;
+        try {
+            c = (HttpsURLConnection)new URL(ORIGIN + "/api/cloud-status").openConnection();
+            c.setInstanceFollowRedirects(false);
+            c.setConnectTimeout(5000); c.setReadTimeout(5000);
+            c.setUseCaches(false);
+            c.setRequestProperty("Accept", "application/json");
+            if (c.getResponseCode() != 200) return false;
+            String type = c.getContentType();
+            if (type == null || !type.split(";")[0].trim().equalsIgnoreCase("application/json")) return false;
+            long deadline = android.os.SystemClock.elapsedRealtime() + 5000;
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            try (InputStream in = c.getInputStream()) {
+                byte[] buf = new byte[256]; int n;
+                while ((n = in.read(buf)) != -1) {
+                    if (out.size() + n > 1024 || android.os.SystemClock.elapsedRealtime() > deadline) return false;
+                    out.write(buf, 0, n);
+                }
+            }
+            JSONObject j = new JSONObject(out.toString("UTF-8"));
+            return j.length() == 4 && "aift-cloud".equals(j.opt("service"))
+                && Integer.valueOf(1).equals(j.opt("protocol"))
+                && "operator-preview".equals(j.opt("mode"))
+                && "configured".equals(j.opt("state"));
+        } catch (Exception e) { return false; }
+        finally { if (c != null) c.disconnect(); }
     }
 }
