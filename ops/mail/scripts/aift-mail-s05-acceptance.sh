@@ -78,8 +78,11 @@ def deliver(addr,port):
     mid=f'<{uuid.uuid4().hex}@localhost>'
     marker=secrets.token_hex(16)
     msg=EmailMessage();msg['From']=control;msg['To']=addr;msg['Subject']='AIFT isolated acceptance';msg['Message-ID']=mid;msg.set_content(marker)
-    with smtplib.SMTP('127.0.0.1',port,timeout=12) as smtp:
-        if smtp.send_message(msg): raise RuntimeError('SMTP recipient refused')
+    helo=os.environ.get('AIFT_SMTP_HELO','localhost')
+    envelope_from=os.environ.get('AIFT_SMTP_ENVELOPE_FROM',control)
+    with smtplib.SMTP('127.0.0.1',port,timeout=12,local_hostname=helo) as smtp:
+        refused=smtp.sendmail(envelope_from,[addr],msg.as_string())
+        if refused: raise RuntimeError(f'SMTP recipient refused: {refused}')
     return mid,marker
 
 def open_box(addr,password,context,port):

@@ -1,0 +1,13 @@
+{
+  "name": "aift-mail-attachment",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Authenticated, quota-limited attachment submission for Federation Mail",
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "bin": { "aift-mail-attachment": "src/cli.mjs" },
+  "scripts": {
+    "start": "node src/main.mjs",
+    "test": "node --test test/*.test.mjs"
+  }
+}
