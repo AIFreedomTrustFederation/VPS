@@ -87,3 +87,32 @@ export function manifest() {
     terminal: TERMINAL_STATES,
   };
 }
+import { assertLeaseValid, verifyCommissioningReceipt } from './lease-receipt.mjs';
+
+export function assertCommissionedTransition(from, to, {
+  event = 'COMMISSIONING_TRANSITION',
+  lease,
+  expectedHeadCommit,
+  receipt = null,
+  trustedPublicKeyPem = null,
+  revokedLeaseIds = new Set(),
+  now = Date.now(),
+} = {}) {
+  assertLeaseValid(lease, { expectedHeadCommit, revokedLeaseIds, now });
+  if (to === 'COMMISSIONED') {
+    if (!receipt) throw new StateError('signed_commissioning_receipt_required');
+    verifyCommissioningReceipt(receipt, {
+      expectedHeadCommit,
+      trustedPublicKeyPem,
+      requirePublicProduction: true,
+    });
+  }
+  return transition(from, to, event, {
+    detail: {
+      leaseId: lease.leaseId,
+      fencingToken: lease.fencingToken,
+      expectedHeadCommit: lease.expectedHeadCommit,
+      receiptVerified: Boolean(receipt),
+    },
+  });
+}
