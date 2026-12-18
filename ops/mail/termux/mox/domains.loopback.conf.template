@@ -63,3 +63,18 @@ Accounts:
 				- delayed
 				- failed
 				- canceled
+	# Dedicated isolated FIAM acceptance mailbox. Six distinct Federation addresses
+	# all deliver here. Existing accounts are preserved. Password set by commissioning.
+	fiam-acceptance:
+		Domain: mail.aifreedomtrust.com
+		Destinations:
+			fiam-acceptance-01@mail.aifreedomtrust.com: nil
+			fiam-acceptance-02@mail.aifreedomtrust.com: nil
+			fiam-acceptance-03@mail.aifreedomtrust.com: nil
+			fiam-acceptance-04@mail.aifreedomtrust.com: nil
+			fiam-acceptance-05@mail.aifreedomtrust.com: nil
+			fiam-acceptance-06@mail.aifreedomtrust.com: nil
+		RejectsMailbox: Rejects
+		NoFirstTimeSenderDelay: true
+		NoCustomPassword: true
+		KeepRetiredMessagePeriod: 24h0m0s

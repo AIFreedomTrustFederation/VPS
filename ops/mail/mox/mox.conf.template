@@ -1,8 +1,9 @@
 # AIFT target settings for mox.conf (static config). NOT a complete file.
 # Start from the file `mox quickstart` generates on the mail host, then make its
 # Listeners match this shape. Mox's sconf format requires TAB indentation.
-# Placeholders: {{PUBLIC_IP4}} (and optionally {{PUBLIC_IP6}}). No secrets here.
-# Validate with: mox config test   (see docs/federation-mail-runbook.md)
+# Placeholders: {{PUBLIC_IP4}} (and optionally {{PUBLIC_IP6}}), {{IMAP_PORT}}.
+# No secrets here. Validate with: mox config test
+# (see docs/federation-mail-runbook.md)
 #
 # Hostname must equal the PTR of {{PUBLIC_IP4}} and the SMTP EHLO name.
 Hostname: mail.aifreedomtrust.com
@@ -16,8 +17,8 @@ Listeners:
 		# Inbound mail (bounces/DSNs, DMARC and TLS reports). Port 25.
 		SMTP:
 			Enabled: true
-		# Human mail clients are not part of phase 1: keep submission and IMAP off
-		# on the public IP. Operators use webmail/admin via SSH port-forward instead.
+		# Public submission and IMAP remain off in phase 1. Private/authenticated
+		# IMAPS lives on the internal listener below (loopback or private network).
 		Submissions:
 			Enabled: false
 		IMAPS:
@@ -38,7 +39,8 @@ Listeners:
 			- 127.0.0.1
 			- ::1
 		Hostname: localhost
-		# Loopback only. Reach admin/webmail through an SSH tunnel, never publicly.
+		# Loopback / private only. Reach admin/webmail through an SSH tunnel or
+		# authenticated Federation node path; never expose publicly.
 		AccountHTTP:
 			Enabled: true
 			Port: 1080
@@ -52,6 +54,13 @@ Listeners:
 		WebAPIHTTP:
 			Enabled: true
 			Port: 1080
+		# Private authenticated IMAPS for FIAM acceptance mailbox.
+		# Default production port is 993; override with {{IMAP_PORT}} for
+		# unprivileged hosts (Termux/Android). Certificate validation remains
+		# required; no skip-verify.
+		IMAPS:
+			Enabled: true
+			Port: {{IMAP_PORT}}
 		# /health for the Compose healthcheck, /metrics for monitoring (loopback).
 		MetricsHTTP:
 			Enabled: true

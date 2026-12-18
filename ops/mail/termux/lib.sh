@@ -32,6 +32,7 @@ AIFT_RELAY_PORT="${AIFT_RELAY_PORT:-8787}"
 AIFT_MOX_HTTP_PORT="${AIFT_MOX_HTTP_PORT:-1080}"
 AIFT_MOX_METRICS_PORT="${AIFT_MOX_METRICS_PORT:-1081}"
 AIFT_MOX_SMTP_PORT="${AIFT_MOX_SMTP_PORT:-1025}"
+AIFT_IMAP_PORT="${AIFT_IMAP_PORT:-1993}"   # private IMAPS; 993 is the production default on a real host
 AIFT_INCOMING_SINK_PORT="${AIFT_INCOMING_SINK_PORT:-8789}"
 
 say() { printf '\n[AIFT mail] %s\n' "$*"; }
@@ -74,7 +75,7 @@ ensure_secrets() {
   ensure_dirs
   local name
   for name in relay-hmac-secret relay-hash-key mox-webhook-token \
-    mox-webapi-password mox-mailbox-password mox-incoming-token; do
+    mox-webapi-password mox-mailbox-password mox-incoming-token fiam-imap-password; do
     make_secret "$name"
   done
 }
