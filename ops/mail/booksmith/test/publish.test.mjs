@@ -120,3 +120,47 @@ test('calls the supplied gateway hook after upload', async () => {
   assert.equal(sent.to, 'reader@example.com');
   assert.equal(sent.attachmentReceiptId, 'a'.repeat(64));
 });
+test('supports direct MIME delivery through /v1/attachments/:id/deliver with distinct states', async () => {
+  const book = await fixture();
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, method: init.method, headers: init.headers, body: JSON.parse(init.body) });
+    if (url.endsWith('/v1/attachments')) {
+      return {
+        ok: true,
+        status: 201,
+        json: async () => ({ id: 'b'.repeat(64), status: 'accepted', sha256: book.sha256 }),
+      };
+    }
+    if (url.endsWith(`/v1/attachments/${'b'.repeat(64)}/deliver`)) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          uploadReceipt: { id: 'b'.repeat(64), status: 'accepted' },
+          delivery: { deliveryId: 'c'.repeat(64), status: 'smtp_accepted', attempts: 1 },
+          retrieval: { status: 'unverified', retrievedAt: null, retrievedSha256: null, mailboxUid: null },
+        }),
+      };
+    }
+    throw new Error(`unexpected url: ${url}`);
+  };
+  const result = await publishPublication({
+    filePath: book.filePath,
+    expectedSha256: book.sha256,
+    recipient: 'reader@mail.aifreedomtrust.com',
+    identity: 'fiam:booksmith',
+    idempotencyKey: 'booksmith-deliver-1',
+    attachmentBaseUrl: 'http://127.0.0.1:8788',
+    token: 'token',
+    deliver: true,
+    from: 'booksmith@mail.aifreedomtrust.com',
+    fetchImpl,
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(result.status, 'smtp_accepted');
+  assert.equal(result.sent, true);
+  assert.equal(result.uploadReceipt.status, 'accepted');
+  assert.equal(result.delivery.status, 'smtp_accepted');
+  assert.equal(result.retrieval.status, 'unverified');
+});

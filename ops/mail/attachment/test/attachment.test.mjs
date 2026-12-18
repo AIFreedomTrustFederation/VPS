@@ -123,6 +123,7 @@ async function startServer(overrides = {}) {
   const server = await createAttachmentServer({
     dataDir,
     tokenFile,
+    principal: overrides.principal ?? 'agent:test',
     allowedRecipients: new Set(['recipient@example.com']),
     allowUnscanned: false,
     scanCommand: overrides.scanCommand ?? '/bin/true',
