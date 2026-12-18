@@ -123,7 +123,7 @@ function parseHeaders(headerBlock) {
 function extractParam(headerValue, paramName) {
   if (!headerValue) return null;
   const val = Array.isArray(headerValue) ? headerValue[0] : String(headerValue);
-  const quoted = new RegExp(`${paramName}=(?:"([^"]+)"|([^;\s]+))`, 'i').exec(val);
+  const quoted = new RegExp(`${paramName}=(?:"([^"]+)"|([^;\\s]+))`, 'i').exec(val);
   return quoted ? (quoted[1] ?? quoted[2]) : null;
 }
 
