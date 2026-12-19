@@ -258,6 +258,26 @@ else
   say "Provide AIFT_IMAP_CA_FILE for the authorized local certificate. Verification is never disabled."
 fi
 
+# --- read the gateway's inbox commissioning flag ------------------------------
+# www.aifreedomtrust.com PR #123 moves the flag from the FIAM_INBOX_COMMISSIONED
+# environment variable into the reviewed file
+# .github/federation-mcp-candidate/commissioning.json ("fiamInbox"). Read the file
+# on main first; only a 404 (file not on main yet) falls back to the variable.
+# Any other error, or a value other than verified/pending, fails closed.
+COMMISSIONING_PATH=".github/federation-mcp-candidate/commissioning.json"
+read_inbox_flag() {
+  local out rc=0
+  out=$(gh api -H 'Accept: application/vnd.github.raw+json' \
+    "repos/$REPO/contents/$COMMISSIONING_PATH?ref=main" --jq '.fiamInbox' 2>&1) || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    [[ "$out" == *"HTTP 404"* ]] || return 1
+    out=$(gh variable get FIAM_INBOX_COMMISSIONED --env "$ENV_NAME" --repo "$REPO" 2>/dev/null) || return 1
+    [[ -z "$out" ]] && out=pending
+  fi
+  [[ "$out" == "verified" || "$out" == "pending" ]] || return 1
+  printf '%s\n' "$out"
+}
+
 # --- upload only after LOCALLY_ACCEPTED; fail closed if flag cannot be read --
 # Any failure leaves the verified flag unset. A subsequent successful run can retry
 # because the script refuses to replace secrets only when the flag is already verified.
@@ -266,7 +286,7 @@ if [[ "$UPLOAD" -eq 1 ]]; then
     die "refusing --upload: not LOCALLY_ACCEPTED"
   fi
   command -v gh >/dev/null 2>&1 || die "gh required"
-  if ! existing=$(gh variable get FIAM_INBOX_COMMISSIONED --env "$ENV_NAME" --repo "$REPO" 2>/dev/null); then
+  if ! existing=$(read_inbox_flag); then
     die "refusing secret mutation: commissioning flag cannot be reliably determined"
   fi
   if [[ "$existing" == "verified" ]]; then
@@ -285,7 +305,7 @@ if [[ "$UPLOAD" -eq 1 ]]; then
   gh secret set FIAM_INBOX_IMAP_PASSWORD --env "$ENV_NAME" --repo "$REPO" <"$SECRETS_DIR/fiam-imap-password" || die "PASSWORD secret failed; verified flag left unset"
   gh secret set FIAM_ACCEPTANCE_ADDRESSES --env "$ENV_NAME" --repo "$REPO" --body "$ADDRESSES" || die "ADDRESSES secret failed; verified flag left unset"
   gh secret set FIAM_INBOX_IMAP_PORT --env "$ENV_NAME" --repo "$REPO" --body "$IMAP_PORT" || die "PORT secret failed; verified flag left unset"
-  say "Secrets uploaded to $REPO $ENV_NAME. Verified flag left unset."
+  say "Secrets uploaded to $REPO $ENV_NAME. Inbox flag left pending; it changes to verified only by a reviewed PR to $COMMISSIONING_PATH after real mailbox acceptance."
   say "Partial-upload recovery: any failure above left the verified flag unset; re-run --upload after correction."
 fi
 
