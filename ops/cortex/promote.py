@@ -106,7 +106,7 @@ def stop_process(proc: subprocess.Popen | None, grace: float) -> None:
         proc.wait(timeout=5)
 
 
-def promote(args: argparse.Namespace) -> int:
+def promote(args: argparse.Namespace, lease: dict | None = None) -> int:
     runtime = Path(args.runtime)
     app = args.app
     state = state_path(runtime, app)
@@ -177,7 +177,10 @@ def promote(args: argparse.Namespace) -> int:
     receipt = runtime / "receipts" / f"{app}.jsonl"
     receipt.parent.mkdir(parents=True, exist_ok=True)
     with receipt.open("a", encoding="utf-8") as f:
-        f.write(json.dumps({"event": "promote", **new_state}, sort_keys=True) + "\n")
+        receipt_doc = {"event": "promote", **new_state}
+        if lease is not None:
+            receipt_doc["lease"] = lease
+        f.write(json.dumps(receipt_doc, sort_keys=True) + "\n")
     print(json.dumps({"event": "GREEN", "app": app, "port": candidate_port,
                      "commit": release.commit, "digest": release.digest}, separators=(",", ":")))
     return 0
@@ -244,6 +247,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--health-timeout", type=float, default=30)
     p.add_argument("--drain-grace", type=float, default=2)
     p.add_argument("--rollback", action="store_true")
+    p.add_argument("--ulp002-base", default=os.environ.get("ULP002_BASE_URL", ""))
+    p.add_argument("--ulp002-client-id", default=os.environ.get("ULP002_CLIENT_ID", ""))
+    p.add_argument("--ulp002-token-file", default=os.environ.get("ULP002_TOKEN_FILE", ""))
     return p
 
 
@@ -260,7 +266,27 @@ def main() -> int:
     if not args.bundle:
         log("refused", reason="bundle_required")
         return 2
-    return promote(args)
+    if not args.ulp002_base:
+        return promote(args)
+    try:
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from ulp002.client import UlpClient
+        from ulp002.enforce import lease_view
+        client = UlpClient(
+            args.ulp002_base,
+            client_id=args.ulp002_client_id or None,
+            token_path=args.ulp002_token_file or None,
+        )
+        with client.lease_session("deploy:cortex", args.expected_commit, ["promote"]) as ls:
+            rc = promote(args, lease_view(ls))
+            if not ls.released and ls.release_error is not None:
+                log("promote_release_failed", error=str(ls.release_error))
+                return 5
+            return rc
+    except Exception as exc:  # noqa: BLE001 - fail closed before any swap
+        log("promote_refused", reason="lease_unavailable", error=str(exc))
+        return 6
 
 
 if __name__ == "__main__":

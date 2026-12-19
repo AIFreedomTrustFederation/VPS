@@ -4,6 +4,7 @@
 //   GET  /healthz              liveness + non-sensitive state
 import { randomBytes, timingSafeEqual, createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
+import { withLease } from './ulp002.mjs';
 import { verifySignature, SignatureError } from './signature.mjs';
 import { validateMessage, PolicyViolation } from './policy.mjs';
 import { recipientDecision, dailyCap } from './limits.mjs';
@@ -50,7 +51,7 @@ function reply(res, status, body) {
   res.end(json);
 }
 
-export function createRelay({ config, store, mox, logger, now = () => Date.now(), killSwitchFile = config.killSwitchFile }) {
+export function createRelay({ config, store, mox, logger, now = () => Date.now(), killSwitchFile = config.killSwitchFile, ulp002Client = null }) {
   const isDisabled = () => config.disabled === true || Boolean(killSwitchFile && existsSync(killSwitchFile));
 
   async function handleSend(req, res, reqId) {
@@ -114,8 +115,16 @@ export function createRelay({ config, store, mox, logger, now = () => Date.now()
     store.save();
 
     let queueMsgId;
+    let leaseInfo = null;
     try {
-      ({ queueMsgId } = await mox.send({ from: config.sender, to: message.to, subject: message.subject, text: message.text, relayId: reqId }));
+      if (ulp002Client) {
+        leaseInfo = await withLease(ulp002Client, 'mail:send', reqId, ['send'], async (lease) => {
+          ({ queueMsgId } = await mox.send({ from: config.sender, to: message.to, subject: message.subject, text: message.text, relayId: reqId }));
+          return lease;
+        });
+      } else {
+        ({ queueMsgId } = await mox.send({ from: config.sender, to: message.to, subject: message.subject, text: message.text, relayId: reqId }));
+      }
     } catch (err) {
       const reason = err instanceof MoxError ? err.reason : 'mox_error';
       store.bump('handoff_failed');
@@ -126,7 +135,7 @@ export function createRelay({ config, store, mox, logger, now = () => Date.now()
     store.trackPending(queueMsgId, rcpt, now());
     store.bump('queued');
     store.save();
-    logger.log('send', { reqId, result: 'queued', queue: queueMsgId, rcpt: rcptShort, bytes: raw.length, ms: now() - started });
+    logger.log('send', { reqId, result: 'queued', queue: queueMsgId, rcpt: rcptShort, bytes: raw.length, ms: now() - started, lease: leaseInfo ? { id: leaseInfo.lease.id, fencing: leaseInfo.lease.fencing, released: !leaseInfo.releaseError, releaseError: leaseInfo.releaseError ? String(leaseInfo.releaseError) : null } : null });
     return reply(res, 202, { status: 'accepted', id: reqId });
   }
 

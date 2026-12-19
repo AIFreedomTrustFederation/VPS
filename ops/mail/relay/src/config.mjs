@@ -45,6 +45,18 @@ export function loadConfig(env = process.env) {
       login: env.MOX_WEBAPI_LOGIN || sender.address,
       password: readSecretFile(env.MOX_WEBAPI_PASSWORD_FILE, { label: 'MOX_WEBAPI_PASSWORD' }),
     },
+    ulp002: (() => {
+      if (!env.ULP002_BASE_URL) return null;
+      const tokenRaw = readSecretFile(env.ULP002_TOKEN_FILE, { label: 'ULP002_TOKEN' });
+      let token;
+      try { token = JSON.parse(tokenRaw); } catch { throw new Error('ULP002_TOKEN_FILE must contain JSON'); }
+      return {
+        baseUrl: env.ULP002_BASE_URL,
+        clientId: env.ULP002_CLIENT_ID || token.client_id,
+        tokenFile: env.ULP002_TOKEN_FILE,
+        token,
+      };
+    })(),
     warmupStart,
     steadyDailyCap,
   };

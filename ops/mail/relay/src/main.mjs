@@ -3,6 +3,7 @@ import { loadConfig } from './config.mjs';
 import { RelayStore } from './store.mjs';
 import { MoxClient } from './mox-client.mjs';
 import { createLogger } from './logger.mjs';
+import { createUlpClient } from './ulp002.mjs';
 import { createRelay } from './app.mjs';
 
 const logger = createLogger();
@@ -16,7 +17,8 @@ try {
 }
 const store = new RelayStore({ dir: config.stateDir, hashKey: config.hashKey });
 const mox = new MoxClient(config.mox);
-const relay = createRelay({ config, store, mox, logger });
+const ulp002Client = config.ulp002 ? createUlpClient(config.ulp002) : null;
+const relay = createRelay({ config, store, mox, logger, ulp002Client });
 const server = createServer(relay.handler);
 server.requestTimeout = 15000;
 server.headersTimeout = 10000;
