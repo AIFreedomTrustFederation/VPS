@@ -1,10 +1,19 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { cloudPreviewRouteAllowed } from './lib/cloud-status';
 import { authorizeApiRequest, isProtectedRead, SESSION_COOKIE } from './lib/api-auth-policy';
 
 // Protected reads and mutating /api requests need the dashboard token (Authorization: Bearer)
 // or the session cookie set by /login. See PUBLIC_MUTATING_API_ROUTES for the
 // few routes that authenticate themselves.
 export function proxy(request: NextRequest) {
+  const pathname = request.nextUrl.pathname;
+  if (process.env.AIFT_CLOUD_OPERATOR_PREVIEW === 'true'
+      && !cloudPreviewRouteAllowed(request.method, pathname)) {
+    return NextResponse.json({ ok: false, error: 'Not found.' },
+      { status: 404, headers: { 'Cache-Control': 'no-store' } });
+  }
+  // Non-preview pages retain the existing local dashboard behavior.
+  if (!pathname.startsWith('/api/') && pathname !== '/api') return NextResponse.next();
   const input = {
       method: request.method,
       pathname: request.nextUrl.pathname,
@@ -24,5 +33,5 @@ export function proxy(request: NextRequest) {
 }
 
 export const config = {
-  matcher: ['/api/:path*'],
+  matcher: ['/:path*'],
 };

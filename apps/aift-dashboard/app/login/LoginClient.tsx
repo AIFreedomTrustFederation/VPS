@@ -24,12 +24,18 @@ export function LoginClient() {
     }
     setToken('');
     const next = new URLSearchParams(window.location.search).get('next');
-    window.location.href = next && next.startsWith('/') && !next.startsWith('//') ? next : '/';
+    // Never follow an external or backslash-normalized destination.
+    let destination = '/';
+    if (next && next.startsWith('/') && !next.startsWith('//') && !next.includes('\\')) {
+      const parsed = new URL(next, window.location.origin);
+      if (parsed.origin === window.location.origin) destination = parsed.pathname + parsed.search + parsed.hash;
+    }
+    window.location.assign(destination);
   }
 
   async function signOut() {
-    await fetch('/api/session', { method: 'DELETE' });
-    setMessage('Signed out.');
+    const response = await fetch('/api/session', { method: 'DELETE' });
+    setMessage(response.ok ? 'Signed out.' : 'Sign-out failed.');
   }
 
   return (
