@@ -42,7 +42,7 @@ test('V20.2 happy path: pinned issuer + receipt + reviewer keys and durable stor
     const reviewerKeys = generateSigningKeyPair({ custody: 'independent-reviewer' });
     const lease = createMonolithic0deLease({
       targetRepo: 'AIFreedomTrustFederation/VPS', headBranch: 'feat/federation-mail-unified-commissioning', expectedHeadCommit: SAMPLE_SHA,
-      resource: 'federation:mail:mail.aifreedomtrust.com', principal: 'steward:aift-commissioning', steward: 'aifreedomtrust@gmail.com',
+      resource: 'federation:mail:mail.aifreedomtrust.com', principal: 'steward:aift-commissioning', steward: 'steward:aift-commissioning',
       scope: 'federation.mail.commissioning', fencingToken: 1, ttlSeconds: MAX_LEASE_TTL_SECONDS, issuedAt: '2026-12-18T12:00:00.000Z',
       issuerPrivateKeyPem: issuerKeys.privateKeyPem, issuerPublicKeyPem: issuerKeys.publicKeyPem, issuerKeyId: issuerKeys.keyId,
     });
@@ -68,7 +68,7 @@ test('V20.2 happy path: pinned issuer + receipt + reviewer keys and durable stor
     }), /lease_nonce_replayed/);
     const nextLease = createMonolithic0deLease({
       targetRepo: 'AIFreedomTrustFederation/VPS', headBranch: 'feat/federation-mail-unified-commissioning', expectedHeadCommit: SAMPLE_SHA,
-      steward: 'aifreedomtrust@gmail.com', fencingToken: 2, ttlSeconds: 300, issuedAt: '2026-12-18T12:00:00.000Z',
+      steward: 'steward:aift-commissioning', fencingToken: 2, ttlSeconds: 300, issuedAt: '2026-12-18T12:00:00.000Z',
       issuerPrivateKeyPem: issuerKeys.privateKeyPem, issuerPublicKeyPem: issuerKeys.publicKeyPem,
     });
     assert.throws(() => assertLeaseValid(nextLease, {
@@ -88,7 +88,7 @@ test('V20.2 adversarial suite: every unauthorized/forged/mismatched commissionin
     const reviewerKeys = generateSigningKeyPair({ custody: 'independent-reviewer' });
     const validLease = createMonolithic0deLease({
       targetRepo: 'AIFreedomTrustFederation/VPS', headBranch: 'feat/federation-mail-unified-commissioning', expectedHeadCommit: SAMPLE_SHA,
-      resource: 'federation:mail:mail.aifreedomtrust.com', principal: 'steward:aift-commissioning', steward: 'aifreedomtrust@gmail.com',
+      resource: 'federation:mail:mail.aifreedomtrust.com', principal: 'steward:aift-commissioning', steward: 'steward:aift-commissioning',
       scope: 'federation.mail.commissioning', fencingToken: 5, ttlSeconds: 600, issuedAt: '2026-12-18T12:00:00.000Z',
       issuerPrivateKeyPem: issuerKeys.privateKeyPem, issuerPublicKeyPem: issuerKeys.publicKeyPem,
     });
@@ -101,18 +101,18 @@ test('V20.2 adversarial suite: every unauthorized/forged/mismatched commissionin
     assert.throws(() => verifyCommissioningReceipt(validReceipt, { expectedHeadCommit: SAMPLE_SHA, pinnedIssuerPublicKeys: [issuerKeys.publicKeyPem], pinnedReviewerPublicKeys: [reviewerKeys.publicKeyPem], requirePublicProduction: true }), /pinned_receipt_trust_root_required/);
     const rogueReceipt = signCommissioningReceipt(evidence, { lease: validLease, privateKeyPem: rogueKeys.privateKeyPem, publicKeyPem: rogueKeys.publicKeyPem, acceptanceBoundary: 'PUBLIC_PRODUCTION_READBACK_VERIFIED', pinnedIssuerPublicKeys: [issuerKeys.publicKeyPem], pinnedReviewerPublicKeys: [reviewerKeys.publicKeyPem], now: '2026-12-18T12:02:00.000Z' });
     assert.throws(() => verifyCommissioningReceipt(rogueReceipt, { expectedHeadCommit: SAMPLE_SHA, pinnedReceiptPublicKeys: [receiptKeys.publicKeyPem], pinnedIssuerPublicKeys: [issuerKeys.publicKeyPem], pinnedReviewerPublicKeys: [reviewerKeys.publicKeyPem], requirePublicProduction: true }), /trusted_key_fingerprint_mismatch/);
-    const unsignedLease = createMonolithic0deLease({ targetRepo: 'AIFreedomTrustFederation/VPS', headBranch: 'feat/federation-mail-unified-commissioning', expectedHeadCommit: SAMPLE_SHA, steward: 'aifreedomtrust@gmail.com', fencingToken: 6, ttlSeconds: 300, issuedAt: '2026-12-18T12:00:00.000Z' });
+    const unsignedLease = createMonolithic0deLease({ targetRepo: 'AIFreedomTrustFederation/VPS', headBranch: 'feat/federation-mail-unified-commissioning', expectedHeadCommit: SAMPLE_SHA, steward: 'steward:aift-commissioning', fencingToken: 6, ttlSeconds: 300, issuedAt: '2026-12-18T12:00:00.000Z' });
     assert.throws(() => assertLeaseValid(unsignedLease, { expectedHeadCommit: SAMPLE_SHA, pinnedIssuerPublicKeys: [issuerKeys.publicKeyPem], requireCanonicalIssuerSignature: true, now: '2026-12-18T12:01:00.000Z' }), /lease_canonical_issuer_signature_required/);
-    const rogueLease = createMonolithic0deLease({ targetRepo: 'AIFreedomTrustFederation/VPS', headBranch: 'feat/federation-mail-unified-commissioning', expectedHeadCommit: SAMPLE_SHA, steward: 'aifreedomtrust@gmail.com', fencingToken: 6, ttlSeconds: 300, issuedAt: '2026-12-18T12:00:00.000Z', issuerPrivateKeyPem: rogueKeys.privateKeyPem, issuerPublicKeyPem: rogueKeys.publicKeyPem });
+    const rogueLease = createMonolithic0deLease({ targetRepo: 'AIFreedomTrustFederation/VPS', headBranch: 'feat/federation-mail-unified-commissioning', expectedHeadCommit: SAMPLE_SHA, steward: 'steward:aift-commissioning', fencingToken: 6, ttlSeconds: 300, issuedAt: '2026-12-18T12:00:00.000Z', issuerPrivateKeyPem: rogueKeys.privateKeyPem, issuerPublicKeyPem: rogueKeys.publicKeyPem });
     assert.throws(() => assertLeaseValid(rogueLease, { expectedHeadCommit: SAMPLE_SHA, pinnedIssuerPublicKeys: [issuerKeys.publicKeyPem], requireCanonicalIssuerSignature: true, now: '2026-12-18T12:01:00.000Z' }), /lease_issuer_key_untrusted/);
     assert.throws(() => assertLeaseValid(validLease, { expectedResource: 'federation:mail:other.example', now: '2026-12-18T12:01:00.000Z' }), /lease_resource_mismatch/);
     assert.throws(() => assertLeaseValid(validLease, { expectedScope: 'federation.dns.write', now: '2026-12-18T12:01:00.000Z' }), /lease_scope_mismatch/);
     assert.throws(() => assertLeaseValid(validLease, { expectedPrincipal: 'agent:other', now: '2026-12-18T12:01:00.000Z' }), /lease_principal_mismatch/);
     assert.throws(() => assertLeaseValid(validLease, { expectedHeadCommit: 'b'.repeat(40), now: '2026-12-18T12:01:00.000Z' }), /lease_commit_mismatch/);
     assert.throws(() => assertLeaseValid(validLease, { expectedTargetRepo: 'AIFreedomTrustFederation/other', now: '2026-12-18T12:01:00.000Z' }), /lease_target_repo_mismatch/);
-    const otherLease = createMonolithic0deLease({ targetRepo: 'AIFreedomTrustFederation/VPS', headBranch: 'feat/federation-mail-unified-commissioning', expectedHeadCommit: SAMPLE_SHA, steward: 'aifreedomtrust@gmail.com', fencingToken: 7, ttlSeconds: 600, issuedAt: '2026-12-18T12:00:00.000Z', issuerPrivateKeyPem: issuerKeys.privateKeyPem, issuerPublicKeyPem: issuerKeys.publicKeyPem });
-    assert.throws(() => assertCommissionedTransition('ACCEPTED', 'COMMISSIONED', { lease: otherLease, expectedHeadCommit: SAMPLE_SHA, receipt: validReceipt, pinnedReceiptPublicKeys: [receiptKeys.publicKeyPem], pinnedIssuerPublicKeys: [issuerKeys.publicKeyPem], pinnedReviewerPublicKeys: [reviewerKeys.publicKeyPem], now: '2026-12-18T12:03:00.000Z' }), /receipt_lease_mismatch/);
-    assert.throws(() => assertCommissionedTransition('ACCEPTED', 'COMMISSIONED', { lease: validLease, expectedHeadCommit: SAMPLE_SHA, receipt: validReceipt, pinnedReceiptPublicKeys: [receiptKeys.publicKeyPem], pinnedIssuerPublicKeys: [issuerKeys.publicKeyPem], pinnedReviewerPublicKeys: [reviewerKeys.publicKeyPem], now: '2026-12-18T12:10:01.000Z' }), /lease_expired/);
+    const otherLease = createMonolithic0deLease({ targetRepo: 'AIFreedomTrustFederation/VPS', headBranch: 'feat/federation-mail-unified-commissioning', expectedHeadCommit: SAMPLE_SHA, steward: 'steward:aift-commissioning', fencingToken: 7, ttlSeconds: 600, issuedAt: '2026-12-18T12:00:00.000Z', issuerPrivateKeyPem: issuerKeys.privateKeyPem, issuerPublicKeyPem: issuerKeys.publicKeyPem });
+    assert.throws(() => assertCommissionedTransition('ACCEPTED', 'COMMISSIONED', { lease: otherLease, expectedHeadCommit: SAMPLE_SHA, receipt: validReceipt, pinnedReceiptPublicKeys: [receiptKeys.publicKeyPem], pinnedIssuerPublicKeys: [issuerKeys.publicKeyPem], pinnedReviewerPublicKeys: [reviewerKeys.publicKeyPem], durableStore: store, now: '2026-12-18T12:03:00.000Z' }), /receipt_lease_mismatch/);
+    assert.throws(() => assertCommissionedTransition('ACCEPTED', 'COMMISSIONED', { lease: validLease, expectedHeadCommit: SAMPLE_SHA, receipt: validReceipt, pinnedReceiptPublicKeys: [receiptKeys.publicKeyPem], pinnedIssuerPublicKeys: [issuerKeys.publicKeyPem], pinnedReviewerPublicKeys: [reviewerKeys.publicKeyPem], durableStore: store, now: '2026-12-18T12:10:01.000Z' }), /lease_expired/);
     store.revokeLease(validLease.leaseId);
     assert.throws(() => assertCommissionedTransition('ACCEPTED', 'COMMISSIONED', { lease: validLease, expectedHeadCommit: SAMPLE_SHA, receipt: validReceipt, pinnedReceiptPublicKeys: [receiptKeys.publicKeyPem], pinnedIssuerPublicKeys: [issuerKeys.publicKeyPem], pinnedReviewerPublicKeys: [reviewerKeys.publicKeyPem], durableStore: store, now: '2026-12-18T12:03:00.000Z' }), /lease_revoked/);
     const unsignedReviewEvidence = structuredClone(evidence);
@@ -124,6 +124,83 @@ test('V20.2 adversarial suite: every unauthorized/forged/mismatched commissionin
     assert.throws(() => transition('ACCEPTED', 'COMMISSIONED', 'direct_bypass'), /direct_commissioning_bypass_forbidden/);
     assert.throws(() => reduce([{ to: 'COMMISSIONED', event: 'direct_bypass' }], 'ACCEPTED'), /direct_commissioning_bypass_forbidden/);
     assert.throws(() => assertCommissionedTransition('ACCEPTED', 'COMMISSIONED', { lease: otherLease, expectedHeadCommit: SAMPLE_SHA, now: '2026-12-18T12:03:00.000Z' }), StateError);
-    assert.throws(() => createMonolithic0deLease({ targetRepo: 'AIFreedomTrustFederation/VPS', headBranch: 'feat/federation-mail-unified-commissioning', expectedHeadCommit: SAMPLE_SHA, steward: 'aifreedomtrust@gmail.com', fencingToken: 8, ttlSeconds: 601 }), LeaseReceiptError);
+    assert.throws(() => createMonolithic0deLease({ targetRepo: 'AIFreedomTrustFederation/VPS', headBranch: 'feat/federation-mail-unified-commissioning', expectedHeadCommit: SAMPLE_SHA, steward: 'steward:aift-commissioning', fencingToken: 8, ttlSeconds: 601 }), LeaseReceiptError);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// B1 regressions (independent review #issuecomment-7969883199): COMMISSIONED must
+// require a durable authority store so revocation and replay checks can never be skipped.
+function buildCommissioningFixture(dir) {
+  const storePath = join(dir, 'authority.json');
+  const store = createDurableAuthorityStore(storePath);
+  const issuerKeys = generateSigningKeyPair({ custody: 'canonical-issuer' });
+  const receiptKeys = generateSigningKeyPair({ custody: 'commissioning-signer' });
+  const reviewerKeys = generateSigningKeyPair({ custody: 'independent-reviewer' });
+  const lease = createMonolithic0deLease({
+    targetRepo: 'AIFreedomTrustFederation/VPS', headBranch: 'feat/federation-mail-unified-commissioning', expectedHeadCommit: SAMPLE_SHA,
+    resource: 'federation:mail:mail.aifreedomtrust.com', principal: 'steward:aift-commissioning', steward: 'steward:aift-commissioning',
+    scope: 'federation.mail.commissioning', fencingToken: 3, ttlSeconds: 600, issuedAt: '2026-12-18T12:00:00.000Z',
+    issuerPrivateKeyPem: issuerKeys.privateKeyPem, issuerPublicKeyPem: issuerKeys.publicKeyPem,
+  });
+  const receipt = signCommissioningReceipt(buildValidPublicEvidence(reviewerKeys), {
+    lease, privateKeyPem: receiptKeys.privateKeyPem, publicKeyPem: receiptKeys.publicKeyPem,
+    acceptanceBoundary: 'PUBLIC_PRODUCTION_READBACK_VERIFIED', pinnedIssuerPublicKeys: [issuerKeys.publicKeyPem],
+    pinnedReviewerPublicKeys: [reviewerKeys.publicKeyPem], now: '2026-12-18T12:02:00.000Z',
+  });
+  const args = (durableStore, now = '2026-12-18T12:03:00.000Z') => ({
+    lease, expectedHeadCommit: SAMPLE_SHA, expectedTargetRepo: 'AIFreedomTrustFederation/VPS',
+    expectedResource: 'federation:mail:mail.aifreedomtrust.com', expectedScope: 'federation.mail.commissioning',
+    expectedPrincipal: 'steward:aift-commissioning', receipt, pinnedReceiptPublicKeys: [receiptKeys.publicKeyPem],
+    pinnedIssuerPublicKeys: [issuerKeys.publicKeyPem], pinnedReviewerPublicKeys: [reviewerKeys.publicKeyPem],
+    ...(durableStore === undefined ? {} : { durableStore }), now,
+  });
+  return { storePath, store, lease, receipt, args };
+}
+
+test('B1: COMMISSIONED fails closed when durableStore is omitted, null, or invalid', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aift-b1-nostore-'));
+  try {
+    const { args } = buildCommissioningFixture(dir);
+    for (const from of ['ACCEPTED', 'DEGRADED']) {
+      assert.throws(() => assertCommissionedTransition(from, 'COMMISSIONED', args(undefined)), /durable_authority_store_required/);
+      assert.throws(() => assertCommissionedTransition(from, 'COMMISSIONED', args(null)), /durable_authority_store_required/);
+    }
+    for (const invalid of [{}, 'authority.json', 42, [], { isRevoked() { return false; } }, { ...createDurableAuthorityStore(join(dir, 'x.json')), commitLeaseUse: undefined }]) {
+      assert.throws(() => assertCommissionedTransition('ACCEPTED', 'COMMISSIONED', args(invalid)), /durable_authority_store_required/);
+    }
+    // Repeated attempts without a store never commission.
+    for (let i = 0; i < 3; i += 1) assert.throws(() => assertCommissionedTransition('ACCEPTED', 'COMMISSIONED', args(undefined)), StateError);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('B1: a revoked lease cannot commission, with or without the durable store supplied', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aift-b1-revoked-'));
+  try {
+    const { storePath, store, lease, args } = buildCommissioningFixture(dir);
+    store.revokeLease(lease.leaseId);
+    const restarted = createDurableAuthorityStore(storePath);
+    assert.equal(restarted.isRevoked(lease.leaseId), true);
+    assert.throws(() => assertCommissionedTransition('ACCEPTED', 'COMMISSIONED', args(restarted)), /lease_revoked/);
+    assert.throws(() => assertCommissionedTransition('DEGRADED', 'COMMISSIONED', args(restarted)), /lease_revoked/);
+    // Omitting the store must not bypass revocation: it fails closed instead of commissioning.
+    assert.throws(() => assertCommissionedTransition('ACCEPTED', 'COMMISSIONED', args(undefined)), /durable_authority_store_required/);
+    assert.throws(() => assertCommissionedTransition('DEGRADED', 'COMMISSIONED', args(undefined)), /durable_authority_store_required/);
+    assert.equal(restarted.isNonceUsed(lease.nonce), false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('B1: replaying the same lease and receipt cannot commission twice, with or without the durable store supplied', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aift-b1-replay-'));
+  try {
+    const { storePath, store, lease, args } = buildCommissioningFixture(dir);
+    const first = assertCommissionedTransition('ACCEPTED', 'COMMISSIONED', args(store));
+    assert.equal(first.to, 'COMMISSIONED');
+    assert.equal(store.isNonceUsed(lease.nonce), true);
+    const restarted = createDurableAuthorityStore(storePath);
+    assert.throws(() => assertCommissionedTransition('ACCEPTED', 'COMMISSIONED', args(restarted, '2026-12-18T12:03:05.000Z')), /lease_nonce_replayed/);
+    assert.throws(() => assertCommissionedTransition('DEGRADED', 'COMMISSIONED', args(restarted, '2026-12-18T12:03:05.000Z')), /lease_nonce_replayed/);
+    // Replaying without the store must not bypass replay detection: it fails closed instead of commissioning.
+    assert.throws(() => assertCommissionedTransition('ACCEPTED', 'COMMISSIONED', args(undefined, '2026-12-18T12:03:05.000Z')), /durable_authority_store_required/);
+    assert.throws(() => assertCommissionedTransition('DEGRADED', 'COMMISSIONED', args(undefined, '2026-12-18T12:03:05.000Z')), /durable_authority_store_required/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

@@ -1,5 +1,6 @@
 // Provider-neutral Mail DNS manifest with paginated discovery, ownership-aware
-// conflict detection, dry-run planning, safe updates, automatic rollback on
+// conflict detection (on by default: unowned existing records conflict unless
+// the caller explicitly opts in with allowUpdateOwnedOnly: false), dry-run planning, safe updates, automatic rollback on
 // partial apply failure, authoritative readback, and RFC 8461 MTA-STS HTTPS
 // policy verification.
 
@@ -104,7 +105,7 @@ function exactMatches(desired, existing) {
   return true;
 }
 
-export function planManifest(manifest, existingRecords = [], { ownedRecordIds = new Set(), allowUpdateOwnedOnly = false } = {}) {
+export function planManifest(manifest, existingRecords = [], { ownedRecordIds = new Set(), allowUpdateOwnedOnly = true } = {}) {
   validateManifest(manifest);
   const existing = existingRecords.map(normalizeExistingRecord);
   const actions = [];

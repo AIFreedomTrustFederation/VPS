@@ -307,7 +307,7 @@ export async function runUnifiedLocalCommissioning({ expectedHeadCommit } = {}) 
       targetRepo: 'AIFreedomTrustFederation/VPS',
       headBranch: 'feat/federation-mail-unified-commissioning',
       expectedHeadCommit: commitSha,
-      steward: 'aifreedomtrust@gmail.com',
+      steward: 'steward:aift-commissioning',
       scope: 'federation.mail.local-isolated-verification',
       fencingToken: 1,
       ttlSeconds: MAX_LEASE_TTL_SECONDS,

@@ -36,6 +36,19 @@ export class StateError extends Error {
   constructor(reason) { super(reason); this.name = 'StateError'; this.reason = reason; }
 }
 
+// Methods the durable authority store must expose for replay/revocation/fencing/clock checks.
+export const DURABLE_AUTHORITY_STORE_METHODS = Object.freeze(['read', 'checkClock', 'isRevoked', 'isNonceUsed', 'lastFence', 'commitLeaseUse', 'revokeLease']);
+
+export function isDurableAuthorityStore(store) {
+  return Boolean(store) && typeof store === 'object'
+    && DURABLE_AUTHORITY_STORE_METHODS.every((method) => typeof store[method] === 'function');
+}
+
+export function assertDurableAuthorityStore(store) {
+  if (!isDurableAuthorityStore(store)) throw new StateError('durable_authority_store_required');
+  return store;
+}
+
 export function isValidState(state) { return STATES.includes(state); }
 export function canTransition(from, to) { return isValidState(from) && isValidState(to) && TRANSITIONS[from].includes(to); }
 
@@ -72,6 +85,9 @@ export function assertCommissionedTransition(from, to, {
   if (!canTransition(from, to)) throw new StateError(`illegal_transition:${from}->${to}`);
   const isCommissioning = to === 'COMMISSIONED';
   if (isCommissioning) {
+    // Replay, revocation, fencing, and clock-rollback state live only in the durable
+    // authority store, so COMMISSIONED is impossible without a valid store (fail closed).
+    assertDurableAuthorityStore(durableStore);
     if (!receipt) throw new StateError('signed_commissioning_receipt_required');
     if (!lease || !receipt?.payload?.lease || receipt.payload.lease.leaseId !== lease.leaseId || receipt.payload.lease.fencingToken !== lease.fencingToken || receipt.payload.lease.nonce !== lease.nonce) {
       throw new StateError('receipt_lease_mismatch');
