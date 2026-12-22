@@ -14,7 +14,7 @@ TERMUX = ROOT / "ops/mail/termux"
 SCRIPTS = sorted(TERMUX.glob("*.sh"))
 TEMPLATES = sorted((TERMUX / "mox").glob("*.template"))
 KNOWN = {"UID", "SMTP_PORT", "HTTP_PORT", "METRICS_PORT", "RELAY_PORT", "SINK_PORT",
-         "WEBHOOK_TOKEN", "INCOMING_TOKEN", "CA_FILE"}
+         "WEBHOOK_TOKEN", "INCOMING_TOKEN", "CA_FILE", "IMAP_PORT"}
 
 
 def node_major():
@@ -141,7 +141,9 @@ class ScriptContract(unittest.TestCase):
         self.assertEqual(re.findall(r"\bsock\.write\(([^)]*)\)", src), ["'QUIT\\r\\n'"])
         code = "\n".join(l for l in src.splitlines() if not l.lstrip().startswith("//"))
         self.assertIsNone(re.search(r"(?i)MAIL FROM|RCPT TO|\bDATA\b\\r|HELO|EHLO|AUTH ", code))
-        self.assertIn("gmail-smtp-in.l.google.com", src)
+        # Google is not a mandatory probe target. An unconfigured probe must not authorize delivery.
+        self.assertNotIn("gmail-smtp-in.l.google.com", src)
+        self.assertIn("not_configured", src)
         sh = (TERMUX / "aift-mail-termux-preflight.sh").read_text(encoding="utf-8")
         self.assertNotRegex(sh, r"(?i)sendmail|swaks|mail -s")
 
@@ -168,8 +170,10 @@ class SandboxedRuns(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             sec = Path(home) / "secrets"
             files = sorted(p.name for p in sec.iterdir())
-            self.assertEqual(files, sorted(["relay-hmac-secret", "relay-hash-key", "mox-webhook-token",
-                                            "mox-webapi-password", "mox-mailbox-password", "mox-incoming-token"]))
+            expected = sorted(["relay-hmac-secret", "relay-hash-key", "mox-webhook-token",
+                               "mox-webapi-password", "mox-mailbox-password", "mox-incoming-token",
+                               "fiam-imap-password"])
+            self.assertEqual(files, expected)
             self.assertEqual(stat.S_IMODE(sec.stat().st_mode), 0o700)
             seen = set()
             for p in sec.iterdir():
@@ -178,7 +182,7 @@ class SandboxedRuns(unittest.TestCase):
                 self.assertGreaterEqual(len(value), 32)
                 self.assertNotIn(value, r.stdout + r.stderr)
                 seen.add(value)
-            self.assertEqual(len(seen), 6, "secrets must be distinct")
+            self.assertEqual(len(seen), 7, "secrets must be distinct")
             # Second run must not rotate or loosen anything.
             os.chmod(sec / "relay-hmac-secret", 0o644)
             before = (sec / "relay-hmac-secret").read_text()
@@ -286,7 +290,11 @@ class AndroidSourceBuild(unittest.TestCase):
             self.assertIn("Built binary ELF type: DYN", r.stdout)
             self.assertIn("Mox runs: v0.0.17", r.stdout)
             self.assertEqual(self.elf(h / "bin/mox"), "DYN")
-            self.assertEqual({p.name: p.read_bytes() for p in (h / "secrets").iterdir()}, before)
+            after = {p.name: p.read_bytes() for p in (h / "secrets").iterdir()}
+            # Existing credentials preserved byte-for-byte. Only fiam-imap-password may be added.
+            for name, data in before.items():
+                self.assertEqual(after.get(name), data, f"existing secret mutated: {name}")
+            self.assertIn("fiam-imap-password", after)
             golog = log.read_text()
             self.assertIn("install -buildmode=pie github.com/mjl-/mox@v0.0.17", golog)
             self.assertIn("GOOS=android GOARCH=arm64 CGO_ENABLED=0 GOFLAGS=-trimpath", golog)

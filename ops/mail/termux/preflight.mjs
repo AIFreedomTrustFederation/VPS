@@ -17,8 +17,10 @@ import { writeFileSync, chmodSync } from 'node:fs';
 
 export const VERDICT_OK = 'CAN DELIVER DIRECTLY';
 export const VERDICT_DEV = 'DEV/TEST NODE ONLY';
-export const SMTP_PROBE_HOST = 'gmail-smtp-in.l.google.com';
-export const SMTP_PROBE_PORT = 25;
+// SMTP probe is optional and must be explicitly configured via AIFT_SMTP_PROBE_HOST.
+// No default Google or other provider. If unset, the probe is reported as not configured.
+export const SMTP_PROBE_HOST = process.env.AIFT_SMTP_PROBE_HOST || '';
+export const SMTP_PROBE_PORT = Number(process.env.AIFT_SMTP_PROBE_PORT) || 25;
 
 // ---------------------------------------------------------------- IP helpers
 function v4ToInt(ip) {
@@ -94,7 +96,6 @@ export function reverseName(ip) {
 }
 
 // ------------------------------------------------------------ CGNAT assessment
-// status: 'cgnat' | 'nat' | 'direct' | 'unknown', plus the evidence used.
 export function assessCgnat({ publicIps = [], locals = [], wifiConnected = null }) {
   const evidence = [];
   const pub = new Set(publicIps);
@@ -120,7 +121,6 @@ export function assessCgnat({ publicIps = [], locals = [], wifiConnected = null 
   return { status: 'unknown', evidence: ['could not read local interface addresses (Android often blocks this)'] };
 }
 
-// -------------------------------------------------------------------- verdict
 export function decide({ smtp, publicIps, cgnat, ptr, expectedHost }) {
   const reasons = [];
   const warnings = [];
@@ -142,9 +142,9 @@ export function decide({ smtp, publicIps, cgnat, ptr, expectedHost }) {
   return { verdict, reasons, warnings };
 }
 
-// ------------------------------------------------------------ real dependencies
 export function connectSmtp(host, port, timeoutMs = 8000) {
   return new Promise((resolve) => {
+    if (!host) return resolve({ state: 'not_configured', ms: 0 });
     const started = Date.now();
     let done = false;
     let buf = '';
@@ -162,7 +162,6 @@ export function connectSmtp(host, port, timeoutMs = 8000) {
       buf += chunk;
       if (!buf.includes('\n')) return;
       if (/^220[ -]/.test(buf)) {
-        // The only command ever written. No HELO, MAIL, RCPT or DATA.
         try { sock.write('QUIT\r\n'); } catch { /* ignore */ }
         finish({ state: 'open', banner: buf.split('\r\n')[0].slice(0, 80) });
       } else {
@@ -194,7 +193,7 @@ export async function fetchPublicIps() {
       try {
         const ip = (await httpText(url)).trim();
         if (classifyIp(ip).family === family) { out.push(ip); break; }
-      } catch { /* try next, or this family is unavailable */ }
+      } catch { /* try next */ }
     }
   }
   return out;
@@ -220,7 +219,7 @@ export async function localAddresses() {
       for (const a of list || []) if (!a.internal) out.push(a.address);
     }
     if (out.length) return out;
-  } catch { /* Android 11+ can deny interface enumeration */ }
+  } catch { /* */ }
   return new Promise((resolve) => {
     execFile('ip', ['-o', 'addr', 'show'], { timeout: 4000 }, (err, stdout) => {
       if (err) return resolve([]);
@@ -243,12 +242,13 @@ export function wifiConnected() {
 
 export const realDeps = { connectSmtp, fetchPublicIps, reverseDns, forwardDns, localAddresses, wifiConnected };
 
-// ------------------------------------------------------------------ orchestration
 export async function runPreflight({ deps = realDeps, env = process.env, now = () => new Date() } = {}) {
   const expectedHost = String(env.AIFT_MAIL_HOSTNAME || 'mail.aifreedomtrust.com').toLowerCase();
   const timeoutMs = Number(env.AIFT_PREFLIGHT_TIMEOUT_MS) || 8000;
+  const probeHost = String(env.AIFT_SMTP_PROBE_HOST || SMTP_PROBE_HOST).split(',')[0].trim();
+  const probePort = Number(env.AIFT_SMTP_PROBE_PORT) || SMTP_PROBE_PORT;
   const [smtp, publicIps, locals, wifi] = await Promise.all([
-    deps.connectSmtp(SMTP_PROBE_HOST, SMTP_PROBE_PORT, timeoutMs),
+    deps.connectSmtp(probeHost, probePort, timeoutMs),
     deps.fetchPublicIps(),
     deps.localAddresses(),
     deps.wifiConnected(),
@@ -265,7 +265,7 @@ export async function runPreflight({ deps = realDeps, env = process.env, now = (
   return {
     checkedAt: now().toISOString(),
     expectedHost,
-    smtp: { host: SMTP_PROBE_HOST, port: SMTP_PROBE_PORT, ...smtp },
+    smtp: { host: probeHost || '(not configured)', port: probePort, ...smtp },
     publicIps,
     locals: locals.filter((a) => classifyIp(a).kind !== 'linklocal'),
     wifiConnected: wifi,
@@ -277,14 +277,15 @@ export async function runPreflight({ deps = realDeps, env = process.env, now = (
   };
 }
 
-// ------------------------------------------------------------------ rendering
 export function render(r) {
   const tag = (ok, warn) => (ok ? '[ OK ]' : warn ? '[WARN]' : '[FAIL]');
   const lines = [];
   lines.push('AIFT mail preflight (read-only; no mail is sent)');
   lines.push(`checked: ${r.checkedAt}`);
   lines.push('');
-  lines.push(`${tag(r.smtp.state === 'open')} outbound port 25 -> ${r.smtp.host}:${r.smtp.port}: ${r.smtp.state}${r.smtp.banner ? ` (${r.smtp.banner})` : ''}`);
+  const smtpOk = r.smtp.state === 'open';
+  const smtpNote = r.smtp.state === 'not_configured' ? ' (external probe not configured)' : '';
+  lines.push(`${tag(smtpOk)} outbound port 25 -> ${r.smtp.host}:${r.smtp.port}: ${r.smtp.state}${r.smtp.banner ? ` (${r.smtp.banner})` : ''}${smtpNote}`);
   lines.push(`${tag(r.publicIps.length > 0)} public IP: ${r.publicIps.length ? r.publicIps.join(', ') : 'not detected'}`);
   const cg = r.cgnat;
   lines.push(`${tag(cg.status === 'direct', cg.status !== 'cgnat')} CGNAT check: ${cg.status.toUpperCase()}${r.locals.length ? ` (local: ${r.locals.join(', ')})` : ''}`);
@@ -315,7 +316,7 @@ async function main() {
   }
   const out = process.env.AIFT_PREFLIGHT_OUT;
   if (out) {
-    try { writeFileSync(out, JSON.stringify(result, null, 2), { mode: 0o600 }); chmodSync(out, 0o600); } catch { /* best effort */ }
+    try { writeFileSync(out, JSON.stringify(result, null, 2), { mode: 0o600 }); chmodSync(out, 0o600); } catch { /* */ }
   }
   process.stdout.write(json ? `${JSON.stringify(result, null, 2)}\n` : `${render(result)}\n`);
   process.exit(result.verdict === VERDICT_OK ? 0 : 3);
