@@ -1,0 +1,68 @@
+name: Disposable dashboard deployment acceptance
+on:
+  pull_request:
+    paths:
+      - 'scripts/acceptance/**'
+      - 'scripts/deploy-dashboard-*.sh'
+      - 'apps/aift-dashboard/**'
+      - 'tests/test-dashboard-deploy-revision.py'
+      - '.github/workflows/dashboard-deploy-isolated-acceptance.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  isolated-deploy:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      AIFT_ACCEPTANCE: '1'
+      WORK_DIR: /tmp/aift-disposable-deploy-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Verify disposable host and exact source
+        id: preflight
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          RUNNER_KIND: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_KIND" = github-hosted
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test "$(git rev-parse --is-shallow-repository)" = false
+          test ! -e "$WORK_DIR"
+          test ! -e /opt/aift
+          ! docker inspect aift-dashboard >/dev/null 2>&1
+          ! docker inspect aift-acceptance-vps >/dev/null 2>&1
+          docker info >/dev/null
+          docker compose version
+          sudo install -d -m 0755 /opt/aift
+      - name: Execute actual pinned SSH and Docker deployment scenarios
+        run: |
+          set -euo pipefail
+          scripts/acceptance/dashboard-deploy-acceptance.sh hostkey first forward rollback historical unhealthy concurrency interrupt
+          python3 - "$WORK_DIR/results.tsv" <<'PY'
+          import pathlib, sys
+          rows = [line.split("\t") for line in pathlib.Path(sys.argv[1]).read_text().splitlines()]
+          expected = {"hostkey": 5, "first": 9, "forward": 6, "rollback": 5, "historical": 3, "unhealthy": 7, "concurrency": 5, "interrupt": 14}
+          for name, count in expected.items():
+              assert sum(r[0] == name and r[1] == "PASS" for r in rows) == count, name
+          assert len(rows) == sum(expected.values()) and all(r[1] == "PASS" for r in rows)
+          print(f"Actual SSH/Docker deployment acceptance: {len(rows)}/{len(rows)} PASS")
+          PY
+      - name: Report narrow acceptance evidence
+        if: always()
+        run: |
+          if test -f "$WORK_DIR/results.tsv"; then
+            cat "$WORK_DIR/results.tsv"
+          fi
+      - name: Remove disposable containers
+        if: always() && steps.preflight.outcome == 'success'
+        run: |
+          if test -d "$WORK_DIR"; then
+            scripts/acceptance/dashboard-deploy-acceptance.sh cleanup
+          fi
