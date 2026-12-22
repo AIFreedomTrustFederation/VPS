@@ -601,7 +601,30 @@ export async function createAttachmentServer({
     return record;
   }
 
-  async function attemptDelivery(deliveryId) {
+  // In-process in-flight guard per deliveryId. A delivery whose transport send is
+  // still running in THIS process is never started a second time by a concurrent
+  // deliver or reconcile call; later callers join the existing attempt and observe
+  // its result. The map is process-local, so an "attempting" record persisted by a
+  // prior (crashed) process is not tracked here and is still recovered by reconcile.
+  const inFlightDeliveries = new Map();
+
+  function attemptDelivery(deliveryId) {
+    const existing = inFlightDeliveries.get(deliveryId);
+    if (existing) return existing;
+    // Register synchronously, before any await, so there is no window in which a
+    // second caller can miss the in-flight attempt.
+    let resolveRun;
+    let rejectRun;
+    const tracked = new Promise((resolve, reject) => { resolveRun = resolve; rejectRun = reject; });
+    inFlightDeliveries.set(deliveryId, tracked);
+    runDeliveryAttempt(deliveryId).then(resolveRun, rejectRun);
+    tracked.then(() => undefined, () => undefined).finally(() => {
+      if (inFlightDeliveries.get(deliveryId) === tracked) inFlightDeliveries.delete(deliveryId);
+    });
+    return tracked;
+  }
+
+  async function runDeliveryAttempt(deliveryId) {
     const snapshot = await withStateLock(async () => {
       const rec = deliveries.get(deliveryId);
       if (!rec) return null;
@@ -752,6 +775,10 @@ export async function createAttachmentServer({
       const ids = [];
       for (const rec of deliveries.values()) {
         if (principalFilter && rec.identity !== principalFilter) continue;
+        // Skip deliveries currently in flight in this process; their own attempt
+        // will record the outcome. Only leftover "attempting" rows from a prior
+        // process (absent from the in-flight map) are recovered here.
+        if (inFlightDeliveries.has(rec.deliveryId)) continue;
         if (rec.status === 'queued' || rec.status === 'attempting') {
           ids.push(rec.deliveryId);
         } else if (rec.status === 'retry_scheduled' && (force || (rec.nextRetryAt ?? 0) <= t)) {
