@@ -44,9 +44,18 @@ export function createRelay({ config, db, email, log = () => {}, now = () => Dat
     if (!String(request.headers.get('content-type') || '').toLowerCase().startsWith('application/json')) throw new HttpError(415, 'content_type');
     const raw = await readBody(request, MAX_SEND_BODY_BYTES);
 
+    // Parse only the bounded body to select a credential. No sender is trusted
+    // until the signature over the exact same raw bytes and policy both pass.
+    let payload;
+    let malformed = false;
+    try { payload = JSON.parse(new TextDecoder().decode(raw)); } catch { malformed = true; }
+    const selected = config.identities?.get(payload?.from);
+    const secrets = selected && selected.key !== 'default'
+      ? (config.senderHmacSecrets?.get(selected.key) || [])
+      : config.hmacSecrets;
     let nonce;
     try {
-      ({ nonce } = await verifySignature({ header: request.headers.get('x-aift-signature'), rawBody: raw, secrets: config.hmacSecrets, nowMs: now() }));
+      ({ nonce } = await verifySignature({ header: request.headers.get('x-aift-signature'), rawBody: raw, secrets, nowMs: now() }));
     } catch (err) {
       if (err instanceof SignatureError) { await store.bump('rejected_signature'); throw new HttpError(401, err.reason); }
       throw err;
@@ -54,11 +63,10 @@ export function createRelay({ config, db, email, log = () => {}, now = () => Dat
     // One atomic INSERT: a concurrent duplicate loses the race and is refused.
     if (!(await store.claimNonce(nonce, now()))) { await store.bump('rejected_replay'); throw new HttpError(409, 'replay'); }
 
-    let payload;
-    try { payload = JSON.parse(new TextDecoder().decode(raw)); } catch { await store.bump('rejected_policy'); throw new HttpError(400, 'body_not_json'); }
+    if (malformed) { await store.bump('rejected_policy'); throw new HttpError(400, 'body_not_json'); }
     let message;
     try {
-      message = validateMessage(payload, { sender: config.sender, base: config.base });
+      message = validateMessage(payload, { sender: config.sender, base: config.base, identities: config.identities });
     } catch (err) {
       if (err instanceof PolicyViolation) { await store.bump('rejected_policy'); throw new HttpError(422, err.reason); }
       throw err;
@@ -85,7 +93,7 @@ export function createRelay({ config, db, email, log = () => {}, now = () => Dat
 
     try {
       await email.send({
-        from: config.sender.name ? { email: config.sender.address, name: config.sender.name } : config.sender.address,
+        from: message.from.name ? { email: message.from.address, name: message.from.name } : message.from.address,
         to: message.to,
         subject: message.subject,
         text: message.text,

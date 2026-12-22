@@ -54,6 +54,55 @@ export function parseFrom(value, { allowLocalhost = false } = {}) {
   return { name, address: normalizeRecipient(address) };
 }
 
+// ---- Sender identities (default deny) ------------------------------------
+// The ONLY From values the relay will ever send are the exact "Name <address>"
+// strings built here: the configured default sender (MAIL_FROM) plus the
+// per-program identities that are BOTH listed in this table AND switched on with
+// MAIL_SENDER_IDENTITIES. Nothing is derived from the payload: a payload `from` is
+// compared byte-for-byte with the canonical string, so case, spacing, quoting or
+// display-name variants are all refused. Adding a program means adding it here
+// (reviewed code) and enabling it in deployment config; neither alone is enough.
+// NOTE: this narrows WHAT may be sent as; WHO may use an identity is still the
+// shared HMAC until per-sender keys exist (see docs/federation-mail-cloudflare.md).
+export const SENDER_DOMAIN = 'mail.aifreedomtrust.com';
+export const SENDER_IDENTITY_TABLE = Object.freeze({
+  'no-reply': 'AI Freedom Trust Federation',
+  booksmith: 'Booksmith AI',
+  hermes: 'Hermes (AI Freedom Trust Federation)',
+  mysterion: 'Mysterion (AI Freedom Trust Federation)',
+  aetherion: 'Aetherion (AI Freedom Trust Federation)',
+});
+
+// "booksmith, hermes" -> ['booksmith','hermes']. Empty -> []. Unknown or duplicate
+// names are a configuration error, so a typo can never silently widen the list.
+export function parseEnabledIdentities(value) {
+  const names = String(value || '').split(',').map((s) => s.trim()).filter(Boolean);
+  const seen = new Set();
+  for (const name of names) {
+    if (!Object.hasOwn(SENDER_IDENTITY_TABLE, name)) throw new Error('MAIL_SENDER_IDENTITIES: unknown identity "' + name.slice(0, 40) + '"');
+    if (seen.has(name)) throw new Error('MAIL_SENDER_IDENTITIES: duplicate identity "' + name + '"');
+    seen.add(name);
+  }
+  return names;
+}
+
+// Map of canonical raw From string -> { raw, name, address, key }.
+export function buildSenderIdentities(defaultSender, enabled = []) {
+  const map = new Map();
+  map.set(defaultSender.raw, { raw: defaultSender.raw, name: defaultSender.name, address: defaultSender.address, key: 'default' });
+  for (const key of enabled) {
+    if (!Object.hasOwn(SENDER_IDENTITY_TABLE, key)) throw new Error('unknown sender identity "' + String(key).slice(0, 40) + '"');
+    // Extra identities only exist on the production sender domain (never localhost / test domains).
+    if (!defaultSender.address.endsWith('@' + SENDER_DOMAIN)) throw new Error('sender identities require the default sender on ' + SENDER_DOMAIN);
+    const address = key + '@' + SENDER_DOMAIN;
+    if (address === defaultSender.address) continue; // the default is already allowed with its own display name
+    const name = SENDER_IDENTITY_TABLE[key];
+    const raw = name + ' <' + address + '>';
+    map.set(raw, { raw, name, address, key });
+  }
+  return map;
+}
+
 export function normalizeBaseUrl(value) {
   let url;
   try { url = new URL(String(value)); } catch { throw new Error('MAIL_PUBLIC_BASE_URL is not a URL'); }
@@ -85,15 +134,18 @@ export function isAllowedLink(link, base) {
 }
 
 // payload: parsed JSON from the gateway. Returns the normalised message.
-export function validateMessage(payload, { sender, base }) {
+export function validateMessage(payload, { sender, base, identities = null }) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new PolicyViolation('body_not_object');
   const allowed = new Set(['from', 'to', 'subject', 'text']);
   for (const key of Object.keys(payload)) if (!allowed.has(key)) throw new PolicyViolation('unexpected_field');
   // Exactly one recipient: a single string address, no lists.
   if (typeof payload.to !== 'string' || /[,;\s]/.test(payload.to.trim())) throw new PolicyViolation('recipient_not_single');
   const to = normalizeRecipient(payload.to);
-  // Exactly one sender: byte-identical to the configured MAIL_FROM.
-  if (typeof payload.from !== 'string' || payload.from !== sender.raw) throw new PolicyViolation('sender_not_allowed');
+  // Exactly one sender, default deny: byte-identical to an allowed identity string.
+  // No trimming, case folding or parsing of the payload value.
+  const knownIdentities = identities || buildSenderIdentities(sender);
+  const identity = typeof payload.from === 'string' ? knownIdentities.get(payload.from) : undefined;
+  if (!identity) throw new PolicyViolation('sender_not_allowed');
   const subject = payload.subject;
   if (typeof subject !== 'string' || subject.length === 0 || subject.length > MAX_SUBJECT_CHARS) throw new PolicyViolation('subject_invalid');
   // eslint-disable-next-line no-control-regex
@@ -114,5 +166,5 @@ export function validateMessage(payload, { sender, base }) {
   if (/\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|net|org|io|co|app|xyz|ru|cn|info|biz|top|link|click)\/\S*/i.test(residue)) {
     throw new PolicyViolation('link_not_allowed');
   }
-  return { to, subject, text };
+  return { from: { name: identity.name, address: identity.address, raw: identity.raw }, to, subject, text };
 }
