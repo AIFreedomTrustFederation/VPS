@@ -1,5 +1,6 @@
 // HTTP surface of the relay.
 //   POST /v1/send              signed message from the Federation gateway
+//   POST /v1/workload/send     message signed by an enrolled Federation program
 //   POST /internal/mox-webhook outgoing-delivery events from the local Mox
 //   GET  /healthz              liveness + non-sensitive state
 import { randomBytes, timingSafeEqual, createHash } from 'node:crypto';
@@ -8,6 +9,7 @@ import { verifySignature, SignatureError } from './signature.mjs';
 import { validateMessage, PolicyViolation } from './policy.mjs';
 import { recipientDecision, dailyCap } from './limits.mjs';
 import { MoxError } from './mox-client.mjs';
+import { loadRegistry, verifyWorkloadRequest, RegistryError, WorkloadError, WORKLOAD_SEND_PATH } from './workload.mjs';
 
 export const MAX_SEND_BODY_BYTES = 16 * 1024;
 export const MAX_HOOK_BODY_BYTES = 64 * 1024;
@@ -81,7 +83,48 @@ export function createRelay({ config, store, mox, logger, now = () => Date.now()
       if (err instanceof PolicyViolation) { store.bump('rejected_policy'); throw new HttpError(422, err.reason); }
       throw err;
     }
+    return deliver({ message, sender: config.sender, nonce, bytes: raw.length, res, reqId, started });
+  }
 
+  // Same policy, caps, suppression and kill switch as the gateway path. The
+  // sender, link base and daily cap come from the registry, never the payload.
+  async function handleWorkloadSend(req, res, reqId) {
+    const started = now();
+    if (!config.workloadRegistryFile) throw new HttpError(404, 'not_found');
+    if (isDisabled()) { store.bump('rejected_disabled'); throw new HttpError(503, 'relay_disabled'); }
+    if (!String(req.headers['content-type'] || '').toLowerCase().startsWith('application/json')) throw new HttpError(415, 'content_type');
+    const raw = await readBody(req, MAX_SEND_BODY_BYTES);
+    let workload;
+    let nonce;
+    try {
+      const registry = loadRegistry(config.workloadRegistryFile, { senderDomain: config.sender.address.split('@')[1] });
+      ({ workload, nonce } = verifyWorkloadRequest({ header: req.headers['x-aift-workload'], rawBody: raw, registry, audience: config.workloadAudience, nowMs: now() }));
+    } catch (err) {
+      if (err instanceof RegistryError) {
+        logger.log('workload', { reqId, result: 'registry_refused', reason: err.reason });
+        throw new HttpError(503, 'workload_registry_unavailable');
+      }
+      if (err instanceof WorkloadError) {
+        store.bump('rejected_workload');
+        logger.log('workload', { reqId, result: 'rejected', reason: err.reason });
+        throw new HttpError(401, 'workload_unauthorized');
+      }
+      throw err;
+    }
+    if (store.seenNonce(nonce, now())) { store.bump('rejected_replay'); throw new HttpError(409, 'replay'); }
+    let message;
+    try {
+      message = validateMessage(JSON.parse(raw.toString('utf8')), { sender: workload.sender, base: workload.base });
+    } catch (err) {
+      store.bump('rejected_policy');
+      if (err instanceof PolicyViolation) throw new HttpError(422, err.reason);
+      if (err instanceof SyntaxError) throw new HttpError(400, 'body_not_json');
+      throw err;
+    }
+    return deliver({ message, sender: workload.sender, nonce, bytes: raw.length, res, reqId, started, workload });
+  }
+
+  async function deliver({ message, sender, nonce, bytes, res, reqId, started, workload = null }) {
     const rcpt = store.recipientHash(message.to);
     const rcptShort = rcpt.slice(0, 12);
     // Remember the signature before any await so a concurrent duplicate is refused.
@@ -92,7 +135,7 @@ export function createRelay({ config, store, mox, logger, now = () => Date.now()
       // enumeration-resistant. No delivery is attempted.
       store.bump('suppressed');
       store.save();
-      logger.log('send', { reqId, result: 'suppressed', rcpt: rcptShort, bytes: raw.length });
+      logger.log('send', { reqId, result: 'suppressed', rcpt: rcptShort, bytes });
       return reply(res, 202, { status: 'accepted', id: reqId });
     }
     const limited = recipientDecision(store.recentSends(rcpt, now()), now());
@@ -108,14 +151,20 @@ export function createRelay({ config, store, mox, logger, now = () => Date.now()
       logger.log('send', { reqId, result: 'rejected', reason: 'daily_cap', cap, rcpt: rcptShort });
       throw new HttpError(429, 'daily_cap');
     }
+    if (workload && store.workloadSentToday(workload.id, now()) >= workload.dailyCap) {
+      store.bump('rejected_workload_cap');
+      store.save();
+      throw new HttpError(429, 'workload_daily_cap');
+    }
     // Reserve the slot before the handoff; a failed handoff still counts, which
     // errs on the side of sending less.
     store.recordSend(rcpt, now());
+    if (workload) store.recordWorkloadSend(workload.id, now());
     store.save();
 
     let queueMsgId;
     try {
-      ({ queueMsgId } = await mox.send({ from: config.sender, to: message.to, subject: message.subject, text: message.text, relayId: reqId }));
+      ({ queueMsgId } = await mox.send({ from: sender, to: message.to, subject: message.subject, text: message.text, relayId: reqId }));
     } catch (err) {
       const reason = err instanceof MoxError ? err.reason : 'mox_error';
       store.bump('handoff_failed');
@@ -126,7 +175,7 @@ export function createRelay({ config, store, mox, logger, now = () => Date.now()
     store.trackPending(queueMsgId, rcpt, now());
     store.bump('queued');
     store.save();
-    logger.log('send', { reqId, result: 'queued', queue: queueMsgId, rcpt: rcptShort, bytes: raw.length, ms: now() - started });
+    logger.log('send', { reqId, result: 'queued', queue: queueMsgId, rcpt: rcptShort, bytes, ms: now() - started });
     return reply(res, 202, { status: 'accepted', id: reqId });
   }
 
@@ -196,6 +245,7 @@ export function createRelay({ config, store, mox, logger, now = () => Date.now()
     const path = String(req.url || '').split('?')[0];
     try {
       if (path === '/v1/send' && req.method === 'POST') return await handleSend(req, res, reqId);
+      if (path === WORKLOAD_SEND_PATH && req.method === 'POST') return await handleWorkloadSend(req, res, reqId);
       if (path === '/internal/mox-webhook' && req.method === 'POST') return await handleHook(req, res, reqId);
       if (path === '/healthz' && req.method === 'GET') return handleHealth(res);
       throw new HttpError(404, 'not_found');

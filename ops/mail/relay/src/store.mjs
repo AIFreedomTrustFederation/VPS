@@ -14,7 +14,7 @@ export const REPLAY_TTL_MS = 10 * 60 * 1000;
 export const PENDING_KEEP_MS = 72 * HOUR_MS;
 
 export function emptyState() {
-  return { version: 1, replay: {}, recipients: {}, daily: {}, suppression: {}, pending: {}, counters: {} };
+  return { version: 1, replay: {}, recipients: {}, daily: {}, suppression: {}, pending: {}, counters: {}, workloadDaily: {} };
 }
 
 export class RelayStore {
@@ -73,6 +73,15 @@ export class RelayStore {
     return this.state.daily[utcDay(nowMs)] || 0;
   }
 
+  // Per-program day totals, keyed by registry id (a program name, not a person).
+  workloadSentToday(id, nowMs) {
+    return this.state.workloadDaily[utcDay(nowMs)]?.[id] || 0;
+  }
+  recordWorkloadSend(id, nowMs) {
+    const day = (this.state.workloadDaily[utcDay(nowMs)] ||= {});
+    day[id] = (day[id] || 0) + 1;
+  }
+
   // ---- suppression -------------------------------------------------------
   isSuppressed(hash) {
     return Boolean(this.state.suppression[hash]);
@@ -104,6 +113,7 @@ export class RelayStore {
     }
     const keepDays = new Set([utcDay(nowMs), utcDay(nowMs - DAY_MS)]);
     for (const day of Object.keys(this.state.daily)) if (!keepDays.has(day)) delete this.state.daily[day];
+    for (const day of Object.keys(this.state.workloadDaily)) if (!keepDays.has(day)) delete this.state.workloadDaily[day];
     for (const [k, p] of Object.entries(this.state.pending)) if (p.at <= nowMs - PENDING_KEEP_MS) delete this.state.pending[k];
   }
 }
