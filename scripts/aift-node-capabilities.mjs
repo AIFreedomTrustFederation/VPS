@@ -212,6 +212,17 @@ export function redact(text) {
     .replace(/\b[0-9a-f]{1,4}(?::[0-9a-f]{0,4}){2,7}\b/gi, '[address]');
 }
 
+// JSON-safe copy for sharing: without showAddresses, drops the raw address
+// lists and redacts every evidence string, which can embed addresses.
+export function forJson(r, { showAddresses = false } = {}) {
+  const copy = JSON.parse(JSON.stringify(r));
+  if (!showAddresses) {
+    delete copy.addresses;
+    copy.network.cgnat.evidence = (copy.network.cgnat.evidence || []).map(redact);
+  }
+  return copy;
+}
+
 async function main() {
   const args = new Set(process.argv.slice(2));
   const result = await probe({ offline: args.has('--offline') });
@@ -221,8 +232,7 @@ async function main() {
     fs.chmodSync(out, 0o600);
   }
   if (args.has('--json')) {
-    if (!args.has('--show-addresses')) delete result.addresses;
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    process.stdout.write(`${JSON.stringify(forJson(result, { showAddresses: args.has('--show-addresses') }), null, 2)}\n`);
   } else {
     process.stdout.write(`${render(result, { showAddresses: args.has('--show-addresses') })}\n`);
   }

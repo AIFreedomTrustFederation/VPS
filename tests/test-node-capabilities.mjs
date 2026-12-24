@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseMeminfo, onPath, probe, render, redact, assess } from '../scripts/aift-node-capabilities.mjs';
+import { parseMeminfo, onPath, probe, render, redact, assess, forJson } from '../scripts/aift-node-capabilities.mjs';
 
 const GIB = 1024 ** 3;
 const MEMINFO = 'MemTotal:        7864320 kB\nMemFree:          512000 kB\nMemAvailable:    3145728 kB\nSwapTotal:       2097152 kB\nSwapFree:        2097152 kB\n';
@@ -91,4 +91,26 @@ test('rendered output hides addresses unless asked', async () => {
 
 test('redact removes IPv4 and IPv6 literals', () => {
   assert.equal(redact('local 100.64.1.2 and 2001:db8::1 here'), 'local [address] and [address] here');
+});
+
+const IP_LITERAL = /\b\d{1,3}(?:\.\d{1,3}){3}\b|\b[0-9a-f]{1,4}(?::[0-9a-f]{0,4}){2,7}\b/i;
+
+test('JSON output has no address literals unless asked', async () => {
+  const cases = [
+    { locals: ['100.72.10.5'], publicIps: ['8.8.4.4'], marker: '100.72.10.5' }, // carrier NAT range
+    { locals: ['192.168.1.20'], publicIps: ['8.8.4.4'], marker: '192.168.1.20' }, // NAT router
+    { locals: ['fd00::5'], publicIps: ['100.64.3.3'], marker: '100.64.3.3' }, // shared public address
+  ];
+  for (const { locals, publicIps, marker } of cases) {
+    const deps = fakeDeps({ deps: { localAddresses: async () => locals, fetchPublicIps: async () => publicIps } });
+    const r = await probe({ deps, env: TERMUX_ENV, now });
+    assert.ok(r.network.cgnat.evidence.some((e) => e.includes(marker)), `fixture evidence embeds ${marker}`);
+    const safe = JSON.stringify(forJson(r));
+    assert.ok(!IP_LITERAL.test(safe), `address leaked: ${safe.match(IP_LITERAL)}`);
+    assert.equal(forJson(r).addresses, undefined);
+    assert.ok(JSON.stringify(forJson(r, { showAddresses: true })).includes(marker));
+  }
+  const original = await probe({ deps: fakeDeps(), env: TERMUX_ENV, now });
+  forJson(original);
+  assert.ok(original.addresses, 'forJson does not mutate the probe result');
 });
