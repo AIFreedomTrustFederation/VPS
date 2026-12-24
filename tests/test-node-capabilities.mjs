@@ -1,3 +1,4 @@
+import net from 'node:net';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseMeminfo, onPath, probe, render, redact, assess, forJson } from '../scripts/aift-node-capabilities.mjs';
@@ -93,7 +94,39 @@ test('redact removes IPv4 and IPv6 literals', () => {
   assert.equal(redact('local 100.64.1.2 and 2001:db8::1 here'), 'local [address] and [address] here');
 });
 
-const IP_LITERAL = /\b\d{1,3}(?:\.\d{1,3}){3}\b|\b[0-9a-f]{1,4}(?::[0-9a-f]{0,4}){2,7}\b/i;
+test('redact covers the IPv6 forms a word-boundary pattern misses', () => {
+  const cases = {
+    '::1': '[address]',
+    '[::1]': '[address]',
+    '::fd00:1': '[address]',
+    'fd00::': '[address]',
+    '2001:db8::': '[address]',
+    'fd12:3456::': '[address]',
+    '::ffff:192.0.2.1': '[address]',
+    '2001:db8::192.0.2.1': '[address]',
+    'fe80::1%eth0': '[address]',
+    'fe80::a%wlan0 up': '[address] up',
+    '[2001:db8::1]:443': '[address]:443',
+    'public address fd00:: is in a shared/private range': 'public address [address] is in a shared/private range',
+    'reached 10.0.0.1.': 'reached [address].',
+  };
+  for (const [input, want] of Object.entries(cases)) assert.equal(redact(input), want, input);
+  // Look-alikes that are not addresses stay as they are.
+  for (const keep of ['at 12:30 today', 'version 1.2.3', 'abc:def', '999.1.1.1']) assert.equal(redact(keep), keep);
+});
+
+// Independent leak detector: cut out candidate tokens and ask net.isIP, so it
+// does not share the blind spots of the redaction pattern it is checking.
+function leakedAddress(text) {
+  for (const raw of String(text).split(/[^0-9a-fA-F:.%\[\]]+/)) {
+    let t = raw.replace(/^\[/, '').replace(/\]$/, '').split('%')[0];
+    for (let i = 0; i < 3 && t; i++) {
+      if (net.isIP(t)) return t;
+      t = t.replace(/[.:]$/, '');
+    }
+  }
+  return null;
+}
 
 test('JSON output has no address literals unless asked', async () => {
   const cases = [
@@ -106,11 +139,32 @@ test('JSON output has no address literals unless asked', async () => {
     const r = await probe({ deps, env: TERMUX_ENV, now });
     assert.ok(r.network.cgnat.evidence.some((e) => e.includes(marker)), `fixture evidence embeds ${marker}`);
     const safe = JSON.stringify(forJson(r));
-    assert.ok(!IP_LITERAL.test(safe), `address leaked: ${safe.match(IP_LITERAL)}`);
+    assert.equal(leakedAddress(safe), null, `address leaked in ${safe}`);
     assert.equal(forJson(r).addresses, undefined);
     assert.ok(JSON.stringify(forJson(r, { showAddresses: true })).includes(marker));
   }
   const original = await probe({ deps: fakeDeps(), env: TERMUX_ENV, now });
   forJson(original);
   assert.ok(original.addresses, 'forJson does not mutate the probe result');
+});
+
+test('a public lookup that returns a bare ULA is redacted in text and JSON', async () => {
+  const deps = fakeDeps({ deps: { localAddresses: async () => ['192.168.1.20'], fetchPublicIps: async () => ['fd00::'] } });
+  const r = await probe({ deps, env: TERMUX_ENV, now });
+  assert.ok(r.network.cgnat.evidence.some((e) => e.includes('fd00::')), 'fixture evidence embeds fd00::');
+  assert.equal(leakedAddress(JSON.stringify(forJson(r))), null);
+  assert.equal(leakedAddress(render(r)), null);
+});
+
+test('shared JSON drops storage paths but keeps sizes', async () => {
+  const r = await probe({ deps: fakeDeps(), env: TERMUX_ENV, now });
+  assert.ok(r.storage.every((s) => s.path), 'probe result keeps paths locally');
+  const safe = forJson(r);
+  assert.ok(safe.storage.length > 0);
+  for (const s of safe.storage) {
+    assert.equal(s.path, undefined);
+    assert.equal(typeof s.free, 'number');
+    assert.ok(s.label);
+  }
+  assert.ok(forJson(r, { showAddresses: true }).storage.every((s) => s.path));
 });
