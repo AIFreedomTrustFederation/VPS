@@ -164,7 +164,10 @@ started_here() {
   pid="$(cat "$pf")"
   [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null || { rm -f "$pf"; return 1; }
   cmdline="$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null || true)"
-  if [[ "$cmdline" == *ipfs* && "$cmdline" == *daemon* ]]; then return 0; fi
+  if [[ "$cmdline" == *ipfs* && "$cmdline" == *daemon* ]] \
+    && tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null | grep -qxF "IPFS_PATH=$1/ipfs"; then
+    return 0
+  fi
   rm -f "$pf"
   return 1
 }
@@ -277,6 +280,7 @@ cmd_invite() {
 }
 
 valid_ipv4() {
+  [[ "$1" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || return 1
   local IFS=. o
   # shellcheck disable=SC2086
   set -- $1

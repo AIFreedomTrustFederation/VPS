@@ -117,6 +117,7 @@ class Sandboxed(unittest.TestCase):
             {"peer": "/ip4/1.2.3.4/tcp/1/p2p/x;rm -rf ~"},
             {"peer": f"/dns4/evil.example/tcp/4001/p2p/{PEER}"},
             {"peer": f"/ip4/999.1.1.1/tcp/4001/p2p/{PEER}"},
+            {"peer": f"/ip4/1.2.3.4./tcp/4001/p2p/{PEER}"},
             {"key": "zz" * 32},
             {"key": None},
             {"peer": None},
