@@ -58,6 +58,20 @@ class Static(unittest.TestCase):
         self.assertNotIn("cat \"$(key_file", self.text)
         self.assertEqual(self.text.count("set -o noclobber"), 3)
 
+    def test_pkg_never_reads_the_terminal(self):
+        # A pasted block must not be swallowed by apt: every pkg install goes through pkg_install.
+        self.assertIn('pkg_install() { pkg install -y "$@" </dev/null; }', self.text)
+        calls = [l for l in self.text.splitlines() if re.search(r"\bpkg install\b", l)]
+        self.assertEqual(len(calls), 1, calls)
+        self.assertIn("pkg_install kubo termux-services", self.text)
+
+    def test_setup_and_versions(self):
+        self.assertIn('setup) cmd_setup "$@" ;;', self.text)
+        self.assertIn('KUBO_SUPPORTED="${AIFT_KUBO_SUPPORTED:-0.42.0 0.43.2}"', self.text)
+        readme = (ROOT / "ops/network/termux/README.md").read_text()
+        self.assertIn("aift-network-termux.sh setup", readme)
+        self.assertIn("pkg install -y git </dev/null", readme)
+
     def test_no_release_secrets(self):
         lowered = self.text.lower()
         for word in ("cloudflare_api_token", "cf_api_token", "signing_key", "wrangler"):

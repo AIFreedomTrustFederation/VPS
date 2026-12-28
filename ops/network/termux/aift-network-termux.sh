@@ -12,7 +12,9 @@
 # holds the swarm key, so share only nonsensitive test files.
 #
 # Usage: bash ops/network/termux/aift-network-termux.sh COMMAND [ARGS]
-#   install            install Kubo (Termux: pkg install kubo) and check its version
+#   setup [INVITE]     everything in one step: install, selftest, init (or join INVITE),
+#                      run under termux-services, start at boot, status
+#   install            install Kubo and termux-services (Termux: pkg) and check the Kubo version
 #   init               create this node's private repo and a new network key (first node)
 #   invite FILE        write an invite (network key + this node's addresses) to FILE, mode 0600
 #   join FILE          set up this node from an invite made on another node
@@ -39,7 +41,9 @@ NET_HOME="${AIFT_NETWORK_HOME:-$AIFT_HOME/network}"
 SWARM_PORT="${AIFT_NETWORK_SWARM_PORT:-4001}"
 API_PORT="${AIFT_NETWORK_API_PORT:-5001}"
 STORAGE_MAX="${AIFT_NETWORK_STORAGE_MAX:-512MB}"
-KUBO_EXPECTED="${AIFT_KUBO_EXPECTED_VERSION:-0.43.2}"
+# ops/network and ops/compose pin 0.43.2; Termux's stable repo served 0.42.0 on 2026-12-28.
+# Both run the same config; other versions get a warning.
+KUBO_SUPPORTED="${AIFT_KUBO_SUPPORTED:-0.42.0 0.43.2}"
 IPFS_BIN="${AIFT_IPFS_BIN:-ipfs}"
 
 say() { printf '[AIFT network] %s\n' "$*"; }
@@ -69,12 +73,16 @@ kubo_version() { "$IPFS_BIN" version --number 2>/dev/null || "$IPFS_BIN" version
 check_version() {
   local v
   v="$(kubo_version)"
-  if [[ "$v" != "$KUBO_EXPECTED" ]]; then
-    warn "Kubo $v found; the Federation pin is $KUBO_EXPECTED (ops/network, ops/compose). It may still work; report the version with test results."
+  if [[ " $KUBO_SUPPORTED " == *" $v "* ]]; then
+    say "Kubo $v (tested versions: $KUBO_SUPPORTED)."
   else
-    say "Kubo $v matches the Federation pin."
+    warn "Kubo $v is not a tested version ($KUBO_SUPPORTED). Run selftest before relying on it, and include the version when you report results."
   fi
 }
+
+# pkg must never read the terminal: when steps are pasted as one block, apt would
+# otherwise swallow the lines that follow as its input.
+pkg_install() { pkg install -y "$@" </dev/null; }
 
 ensure_dir() { mkdir -p "$1"; chmod 700 "$1"; }
 
@@ -234,15 +242,14 @@ lan_addrs() {
 
 cmd_install() {
   if is_termux; then
-    say "installing Kubo with pkg (Termux ships kubo 0.43.2)"
-    pkg install -y kubo
-    pkg install -y termux-api >/dev/null 2>&1 || true
+    say "installing Kubo and termux-services with pkg"
+    pkg_install kubo termux-services
   else
-    say "not Termux: install Kubo $KUBO_EXPECTED yourself (https://github.com/ipfs/kubo/releases), then rerun."
+    say "not Termux: install Kubo (tested: $KUBO_SUPPORTED) from https://github.com/ipfs/kubo/releases, then rerun."
   fi
   need_ipfs
   check_version
-  say "next: init on the first node, or join FILE on a node you are adding"
+  [[ -n "${AIFT_IN_SETUP:-}" ]] || say "next: init on the first node, or join FILE on a node you are adding"
 }
 
 cmd_init() {
@@ -251,7 +258,8 @@ cmd_init() {
   ensure_dir "$AIFT_HOME"
   init_repo "$NET_HOME" "$SWARM_PORT" "$API_PORT"
   say "node $NODE_NAME ready at $NET_HOME (network $(network_id "$(key_file "$NET_HOME/ipfs")"))"
-  say "swarm key created, mode 0600, not shown. Next: bash $0 start"
+  say "swarm key created, mode 0600, not shown."
+  [[ -n "${AIFT_IN_SETUP:-}" ]] || say "next: bash $0 start"
 }
 
 cmd_invite() {
@@ -335,7 +343,8 @@ cmd_join() {
   ipfs_node config --json Peering.Peers "$(printf '%s\n' "$peers" | peering_json)"
   printf '%s\n' "$peers" >"$NET_HOME/approved-peers"; chmod 600 "$NET_HOME/approved-peers"
   say "joined network $(network_id "$(key_file "$NET_HOME/ipfs")") with $(printf '%s\n' "$peers" | wc -l | tr -d ' ') approved peer address(es)."
-  say "delete the invite file now (rm \"$file\"). Next: bash $0 start"
+  say "delete the invite file now: rm \"$file\""
+  [[ -n "${AIFT_IN_SETUP:-}" ]] || say "next: bash $0 start"
 }
 
 connect_approved_peers() {
@@ -484,12 +493,37 @@ cmd_selftest() {
   say "Scope: two processes on one device; not two physical nodes, not encrypted tenant storage."
 }
 
+service_dir() { printf '%s/var/service/aift-network' "$PREFIX"; }
+
+# Start termux-services' runsvdir now (as a new Termux session would) and bring the node up under it.
+enable_service() {
+  export SVDIR="$PREFIX/var/service" LOGDIR="$PREFIX/var/log"
+  command -v sv >/dev/null 2>&1 && command -v service-daemon >/dev/null 2>&1 || die "termux-services is missing. Run: bash $0 install"
+  if ! sv status "$(service_dir)" >/dev/null 2>&1; then
+    service-daemon start >/dev/null 2>&1 || true
+  fi
+  local i
+  for i in $(seq 1 30); do
+    # runsvdir scans every few seconds; sv answers once it supervises the service.
+    if sv status "$(service_dir)" >/dev/null 2>&1; then break; fi
+    sleep 1
+  done
+  rm -f "$(service_dir)/down"
+  sv up "$(service_dir)" >/dev/null 2>&1 || die "termux-services did not pick up the node. Close Termux fully, reopen it, and run: sv-enable aift-network"
+  for i in $(seq 1 60); do
+    running_at "$NET_HOME" && { say "node running under termux-services (restarts on its own if it stops)"; return 0; }
+    sleep 1
+  done
+  die "the service did not come up in 60 s; see $LOGDIR/sv/aift-network/current"
+}
+
 cmd_service_install() {
   is_termux || die "service-install is for Termux (termux-services)."
   [[ -f "$NET_HOME/ipfs/config" ]] || die "run init or join first"
   need_ipfs
-  pkg install -y termux-services
-  local sdir="$PREFIX/var/service/aift-network" bin
+  command -v sv >/dev/null 2>&1 || pkg_install termux-services
+  local sdir bin
+  sdir="$(service_dir)"
   bin="$(command -v "$IPFS_BIN")"
   # 'down' first, so runit does not start it while a manual daemon still holds the repo lock.
   mkdir -p "$sdir/log"
@@ -504,9 +538,33 @@ cmd_service_install() {
   mv -f "$sdir/run.tmp" "$sdir/run"
   ln -sf "$PREFIX/share/termux-services/svlogger" "$sdir/log/run"
   stop_at "$NET_HOME"
-  say "service written. Close Termux fully (exit) and reopen it, then run: sv-enable aift-network"
-  say "termux-services now restarts the node if it stops. Use sv up/down from here on, not start/stop."
-  say "for start at boot as well, run: bash $0 autostart"
+  enable_service
+  say "from now on use: sv down aift-network / sv up aift-network (not start/stop)."
+}
+
+cmd_setup() {
+  local invite="${1:-}"
+  [[ -z "$invite" || -f "$invite" ]] || die "invite file not found: $invite"
+  AIFT_IN_SETUP=1
+  cmd_install
+  say "running selftest (two temporary nodes, about 20 s)"
+  bash "$SCRIPT_DIR/aift-network-termux.sh" selftest
+  if [[ -f "$NET_HOME/ipfs/config" ]]; then
+    say "node $NODE_NAME already exists; keeping it"
+  elif [[ -n "$invite" ]]; then
+    cmd_join "$invite"
+  else
+    cmd_init
+  fi
+  if is_termux; then
+    cmd_service_install
+    cmd_autostart
+  else
+    cmd_start
+  fi
+  connect_approved_peers
+  cmd_status
+  say "setup done."
 }
 
 cmd_autostart() {
@@ -536,6 +594,7 @@ cmd_autostart() {
 main() {
   local cmd="${1:-help}"; shift || true
   case "$cmd" in
+    setup) cmd_setup "$@" ;;
     install) cmd_install ;;
     init) cmd_init ;;
     invite) cmd_invite "$@" ;;
@@ -551,7 +610,7 @@ main() {
     selftest) cmd_selftest ;;
     service-install) cmd_service_install ;;
     autostart) cmd_autostart ;;
-    help|-h|--help) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//' ;;
+    help|-h|--help) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//' ;;
     *) die "unknown command: $cmd (try: help)" ;;
   esac
 }
