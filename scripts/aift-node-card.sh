@@ -20,6 +20,13 @@ port=$APP_PORT
 health=http://127.0.0.1:$APP_PORT/health
 created=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 EOF
+  # Optional Federation network fields (ops/network/termux). Public; never the swarm key.
+  if [ -n "${AIFT_NODE_SWARM:-}" ]; then
+    printf 'swarm=%s\n' "$AIFT_NODE_SWARM" >> "$CARD_FILE"
+  fi
+  if [ -n "${AIFT_NODE_NETWORK:-}" ]; then
+    printf 'network=%s\n' "$AIFT_NODE_NETWORK" >> "$CARD_FILE"
+  fi
 }
 
 case "$MODE" in
