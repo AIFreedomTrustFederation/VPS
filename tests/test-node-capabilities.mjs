@@ -115,6 +115,41 @@ test('redact covers the IPv6 forms a word-boundary pattern misses', () => {
   for (const keep of ['at 12:30 today', 'version 1.2.3', 'abc:def', '999.1.1.1']) assert.equal(redact(keep), keep);
 });
 
+test('redact covers addresses glued to a port or a label', () => {
+  const cases = {
+    'ssh 10.0.0.1:22 open': 'ssh [address]:22 open',
+    'ip:192.168.0.1': 'ip:[address]',
+    'abc:10.0.0.1': 'abc:[address]',
+    'dst:10.0.0.1:443.': 'dst:[address]:443.',
+    'listening on [fe80::1]:8080': 'listening on [address]:8080',
+    'listening on [::1]:22.': 'listening on [address]:22.',
+    'peer [fe80::1%wlan0]:22': 'peer [address]:22',
+  };
+  for (const [input, want] of Object.entries(cases)) assert.equal(redact(input), want, input);
+  for (const keep of ['at 12:30:45 today', 'build 1.2.3:4', 'abc:def:12', '999.1.1.1:22']) assert.equal(redact(keep), keep);
+});
+
+// IPv4 leak check that splits on every character outside digits and dots, so
+// it also sees an IPv4 address that a colon joins to a port or a label.
+function leakedIPv4(text) {
+  for (const raw of String(text).split(/[^0-9.]+/)) {
+    let t = raw;
+    for (let i = 0; i < 3 && t; i++) {
+      if (net.isIPv4(t)) return t;
+      t = t.replace(/\.$/, '');
+    }
+  }
+  return null;
+}
+
+test('evidence with an address and a port leaks no IPv4 in text or JSON', async () => {
+  const deps = fakeDeps({ deps: { localAddresses: async () => ['192.168.1.20'], fetchPublicIps: async () => ['100.64.3.3'] } });
+  const r = await probe({ deps, env: TERMUX_ENV, now });
+  r.network.cgnat.evidence.push('upnp gateway 192.168.1.1:5000 replied', 'via ip:100.64.3.3');
+  assert.equal(leakedIPv4(JSON.stringify(forJson(r))), null);
+  assert.equal(leakedIPv4(render(r)), null);
+});
+
 // Independent leak detector: cut out candidate tokens and ask net.isIP, so it
 // does not share the blind spots of the redaction pattern it is checking.
 function leakedAddress(text) {
