@@ -116,6 +116,7 @@ class Sandboxed(unittest.TestCase):
         bad = [
             {"peer": "/ip4/1.2.3.4/tcp/1/p2p/x;rm -rf ~"},
             {"peer": f"/dns4/evil.example/tcp/4001/p2p/{PEER}"},
+            {"peer": f"/ip4/999.1.1.1/tcp/4001/p2p/{PEER}"},
             {"key": "zz" * 32},
             {"key": None},
             {"peer": None},
@@ -127,6 +128,26 @@ class Sandboxed(unittest.TestCase):
                 r = run(["join", str(self.invite(**over))], self.env)
                 self.assertNotEqual(r.returncode, 0)
                 self.assertFalse(Path(self.env["HOME"], ".aift-test-node/network/ipfs/config").exists())
+
+    def test_join_accepts_crlf_invite(self):
+        p = self.invite()
+        p.write_bytes(p.read_bytes().replace(b"\n", b"\r\n"))
+        r = run(["join", str(p)], self.env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_stale_pid_file_is_not_trusted(self):
+        run(["init"], self.env, check=True)
+        sleeper = subprocess.Popen(["sleep", "30"])
+        try:
+            run_dir = Path(self.env["HOME"], ".aift-test-node/network/run")
+            run_dir.mkdir(mode=0o700, exist_ok=True)
+            (run_dir / "daemon.pid").write_text(f"{sleeper.pid}\n")
+            r = run(["stop"], self.env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIsNone(sleeper.poll(), "stop killed an unrelated process")
+            self.assertFalse((run_dir / "daemon.pid").exists())
+        finally:
+            sleeper.kill(); sleeper.wait()
 
     def test_join_refuses_other_network(self):
         run(["init"], self.env, check=True)

@@ -116,6 +116,12 @@ configure_repo() {
   ipfs_at "$repo" config --json Swarm.RelayService.Enabled false
   ipfs_at "$repo" config --json Swarm.ConnMgr.LowWater 8
   ipfs_at "$repo" config --json Swarm.ConnMgr.HighWater 32
+  # With AutoConf off, these 'auto' defaults and AutoTLS only log errors on a private network.
+  ipfs_at "$repo" config --json DNS.Resolvers '{}'
+  ipfs_at "$repo" config --json Routing.DelegatedRouters '[]'
+  ipfs_at "$repo" config --json Ipns.DelegatedPublishers '[]'
+  ipfs_at "$repo" config --json AutoTLS.Enabled false
+  ipfs_at "$repo" config --json Swarm.Transports.Network.Websocket false
   ipfs_at "$repo" config --json Addresses.Swarm "[\"/ip4/0.0.0.0/tcp/$swarm_port\"]"
   ipfs_at "$repo" config Addresses.API "/ip4/127.0.0.1/tcp/$api_port"
   ipfs_at "$repo" config --json Addresses.Gateway '[]'
@@ -151,9 +157,16 @@ init_repo() {
 pid_file() { printf '%s/run/daemon.pid' "$1"; }
 
 started_here() {
-  local pf
+  # The PID file counts only if that PID is still this node's ipfs daemon (Android reuses PIDs).
+  local pf pid cmdline
   pf="$(pid_file "$1")"
-  [[ -f "$pf" ]] && kill -0 "$(cat "$pf")" 2>/dev/null
+  [[ -f "$pf" ]] || return 1
+  pid="$(cat "$pf")"
+  [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null || { rm -f "$pf"; return 1; }
+  cmdline="$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null || true)"
+  if [[ "$cmdline" == *ipfs* && "$cmdline" == *daemon* ]]; then return 0; fi
+  rm -f "$pf"
+  return 1
 }
 
 # True when a daemon is online for this repo, whether started here or by termux-services.
@@ -208,7 +221,7 @@ lan_addrs() {
   # Non-loopback IPv4 TCP swarm addresses this node can be reached at on the local network.
   local repo="$1" id="$2"
   if [[ -n "${AIFT_NETWORK_LAN_IP:-}" ]]; then
-    [[ "$AIFT_NETWORK_LAN_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || die "AIFT_NETWORK_LAN_IP must be an IPv4 address"
+    valid_ipv4 "$AIFT_NETWORK_LAN_IP" || die "AIFT_NETWORK_LAN_IP must be an IPv4 address"
     printf '/ip4/%s/tcp/%s/p2p/%s\n' "$AIFT_NETWORK_LAN_IP" "$SWARM_PORT" "$id"
     return 0
   fi
@@ -263,17 +276,27 @@ cmd_invite() {
   say "copy it to the new node privately, run join there, then delete every copy."
 }
 
+valid_ipv4() {
+  local IFS=. o
+  # shellcheck disable=SC2086
+  set -- $1
+  (( $# == 4 )) || return 1
+  for o in "$@"; do [[ "$o" =~ ^[0-9]{1,3}$ ]] && (( 10#$o <= 255 )) || return 1; done
+}
+
 parse_invite() {
   # Prints validated "peer=" lines to stdout and writes the key to $2. Rejects anything unexpected.
   local file="$1" keyout="$2" line key="" n=0
   [[ -f "$file" ]] || die "invite file not found: $file"
   while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
     case "$line" in
       ''|'#'*) ;;
       network=*) [[ "${line#network=}" =~ ^[0-9a-f]{16}$ ]] || die "invalid invite: network" ;;
       node=*) [[ "${line#node=}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "invalid invite: node" ;;
       peer=*)
         [[ "${line#peer=}" =~ ^/ip4/([0-9]{1,3}\.){3}[0-9]{1,3}/tcp/[0-9]{1,5}/p2p/[1-9A-HJ-NP-Za-km-z]{46,60}$ ]] || die "invalid invite: peer address"
+        valid_ipv4 "$(cut -d/ -f3 <<<"${line#peer=}")" || die "invalid invite: peer address"
         printf '%s\n' "${line#peer=}"; n=$((n + 1)) ;;
       key=*) key="${line#key=}" ;;
       *) die "invalid invite: unexpected line" ;;
@@ -388,9 +411,11 @@ cmd_get() {
   valid_cid "$cid" && [[ -n "$out" ]] || die "usage: get CID OUT"
   [[ ! -e "$out" ]] || die "$out already exists"
   need_running
-  ipfs_node --timeout="${AIFT_NETWORK_GET_TIMEOUT:-120s}" cat -- "$cid" >"$out.part"
+  GET_TMP="$(mktemp "$(dirname -- "$out")/.aift-get.XXXXXXXX")"
+  trap 'rm -f -- "$GET_TMP"' EXIT
+  ipfs_node --timeout="${AIFT_NETWORK_GET_TIMEOUT:-120s}" cat -- "$cid" >"$GET_TMP"
   ipfs_node --timeout=60s pin add -- "$cid" >/dev/null
-  mv -- "$out.part" "$out"
+  mv -- "$GET_TMP" "$out"
   say "fetched $cid into $out and pinned it on this node"
 }
 
@@ -458,17 +483,22 @@ cmd_selftest() {
 cmd_service_install() {
   is_termux || die "service-install is for Termux (termux-services)."
   [[ -f "$NET_HOME/ipfs/config" ]] || die "run init or join first"
+  need_ipfs
   pkg install -y termux-services
-  local sdir="$PREFIX/var/service/aift-network"
+  local sdir="$PREFIX/var/service/aift-network" bin
+  bin="$(command -v "$IPFS_BIN")"
+  # 'down' first, so runit does not start it while a manual daemon still holds the repo lock.
   mkdir -p "$sdir/log"
-  cat >"$sdir/run" <<EOF
-#!/data/data/com.termux/files/usr/bin/sh
-exec 2>&1
-export IPFS_PATH="$NET_HOME/ipfs" LIBP2P_FORCE_PNET=1
-exec "$(command -v "$IPFS_BIN")" daemon
-EOF
+  touch "$sdir/down"
+  {
+    echo '#!/data/data/com.termux/files/usr/bin/sh'
+    echo 'exec 2>&1'
+    printf 'export IPFS_PATH=%q LIBP2P_FORCE_PNET=1\n' "$NET_HOME/ipfs"
+    printf 'exec %q daemon\n' "$bin"
+  } >"$sdir/run.tmp"
+  chmod 700 "$sdir/run.tmp"
+  mv -f "$sdir/run.tmp" "$sdir/run"
   ln -sf "$PREFIX/share/termux-services/svlogger" "$sdir/log/run"
-  chmod 700 "$sdir/run"
   stop_at "$NET_HOME"
   say "service written. Close Termux fully (exit) and reopen it, then run: sv-enable aift-network"
   say "termux-services now restarts the node if it stops. Use sv up/down from here on, not start/stop."
@@ -480,6 +510,7 @@ cmd_autostart() {
   [[ -f "$NET_HOME/ipfs/config" ]] || die "run init or join first"
   local bdir="$HOME/.termux/boot" f
   f="$bdir/50-aift-network-$NODE_NAME"
+  ensure_dir "$NET_HOME/logs"
   mkdir -p "$bdir"; chmod 700 "$bdir"
   {
     echo '#!/data/data/com.termux/files/usr/bin/sh'
@@ -516,7 +547,7 @@ main() {
     selftest) cmd_selftest ;;
     service-install) cmd_service_install ;;
     autostart) cmd_autostart ;;
-    help|-h|--help) sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//' ;;
+    help|-h|--help) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//' ;;
     *) die "unknown command: $cmd (try: help)" ;;
   esac
 }

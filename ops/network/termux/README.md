@@ -65,7 +65,10 @@ On a node already in the network (Wi-Fi on, node running):
 bash ops/network/termux/aift-network-termux.sh invite ~/aift-invite.txt
 ```
 
-Copy that file to the new device privately (it holds the network key), then on the new device:
+Copy that file to the new device privately, because it holds the network key: for example over
+USB, or with `scp` between the two Termux homes. Don't put it in shared storage (`~/storage/shared`,
+`/sdcard`), where other apps can read it whatever its permissions say, and don't send it through a
+chat app. Then on the new device:
 
 ```sh
 NODE_NAME=termux-node-002 bash ops/network/termux/aift-network-termux.sh install
