@@ -158,8 +158,9 @@ class IncusPlanTest(unittest.TestCase):
     def test_apply_runs_steps_in_order(self):
         runner, calls = self._runner()
         log = incus_plan.apply(incus_plan.build_plan(), runner)
-        verbs = [c[0][1] for c in calls]
-        self.assertEqual(verbs, ["info", "profile", "profile", "profile", "launch", "exec", "exec"])
+        verbs = [c[0][1:3] for c in calls]
+        self.assertEqual([v[0] for v in verbs], ["info", "profile", "profile", "profile", "launch", "exec", "exec", "exec"])
+        self.assertEqual(calls[2][0][1:4], ["profile", "create", "aift-mysterion-mysterion"])
         edit = next(c for c in calls if c[0][1:3] == ["profile", "edit"])
         self.assertEqual(json.loads(edit[1])["devices"]["root"]["size"], "20GiB")
         self.assertTrue(all("returncode" in s or "skipped" in s for s in log))
@@ -170,11 +171,32 @@ class IncusPlanTest(unittest.TestCase):
             incus_plan.apply(incus_plan.build_plan(), runner)
         self.assertEqual(len(calls), 1)
 
-    def test_apply_reuses_existing_profile(self):
+    def test_apply_refuses_existing_profile_without_editing_it(self):
         runner, calls = self._runner(existing_profile=True)
-        log = incus_plan.apply(incus_plan.build_plan(), runner)
-        self.assertEqual(log[0]["skipped"], "profile exists")
-        self.assertNotIn(["incus", "profile", "create", "aift-mysterion"], [c[0] for c in calls])
+        with self.assertRaises(incus_plan.PlanError):
+            incus_plan.apply(incus_plan.build_plan(), runner)
+        self.assertEqual([c[0][1] for c in calls], ["info", "profile"])
+        self.assertFalse(any(c[0][1:3] == ["profile", "edit"] for c in calls))
+
+    def test_profile_is_per_instance(self):
+        a, b = incus_plan.build_plan(name="one"), incus_plan.build_plan(name="two")
+        self.assertNotEqual(a["profile_name"], b["profile_name"])
+        self.assertIn("aift-mysterion-two", b["commands"][2]["argv"])
+
+    def test_vm_agent_wait_retries(self):
+        state = {"n": 0}
+        base, calls = self._runner()
+
+        def runner(argv, input=None):  # noqa: A002
+            if argv[-1] == "true" and argv[1] == "exec":
+                state["n"] += 1
+                calls.append((argv, input))
+                return SimpleNamespace(returncode=0 if state["n"] >= 3 else 1, stdout="", stderr="agent")
+            return base(argv, input)
+        sleeps = []
+        incus_plan.apply(incus_plan.build_plan(vm=True), runner, sleep=sleeps.append)
+        self.assertEqual(state["n"], 3)
+        self.assertEqual(len(sleeps), 2)
 
     def test_apply_stops_on_failure_and_on_missing_linger(self):
         runner, calls = self._runner(fail_on="launch")
@@ -188,7 +210,10 @@ class IncusPlanTest(unittest.TestCase):
     def test_no_delete_or_stop_anywhere(self):
         argvs = [s["argv"] for s in incus_plan.build_plan(vm=True)["commands"]]
         for argv in argvs:
-            self.assertFalse({"delete", "stop", "rm", "config", "publish"} & set(argv[1:2]), argv)
+            self.assertFalse({"delete", "stop", "rm", "config", "publish", "copy", "move"} & set(argv[1:2]), argv)
+        # The only profile edit is on the plan's own new profile.
+        edits = [a for a in argvs if a[1:3] == ["profile", "edit"]]
+        self.assertEqual(edits, [["incus", "profile", "edit", "aift-mysterion-mysterion"]])
 
     def test_cli_dry_run_prints_plan(self):
         p = subprocess.run([sys.executable, "-B", str(HERE / "incus_plan.py")],
@@ -202,7 +227,9 @@ class IncusPlanTest(unittest.TestCase):
 
 FAKE = """#!/usr/bin/env bash
 printf '%s\\0' "$(basename "$0")" "$@" >> "$AIFT_TEST_LOG"; printf '\\n' >> "$AIFT_TEST_LOG"
-if [[ "$(basename "$0")" == incus && "$1" == exec && "$*" == *"id -u"* ]]; then echo 1001; fi
+if [[ "$(basename "$0")" == incus && "$1" == exec && "$*" == *"getent passwd"* ]]; then
+  echo "mysterion:x:1001:1002::/home/mysterion:/bin/bash"; fi
+if [[ -n "${AIFT_TEST_FAIL_PULL:-}" && ( "$*" == *"file pull"* || "$*" == *":AIFT-reports/"* ) ]]; then exit 1; fi
 exit 0
 """
 
@@ -222,9 +249,9 @@ class LaunchTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def launch(self, *args):
+    def launch(self, *args, **extra):
         env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", AIFT_TEST_LOG=str(self.log),
-                   HOME=self.tmp.name)
+                   HOME=self.tmp.name, **extra)
         return subprocess.run(["bash", str(HERE / "launch.sh"), *args], capture_output=True,
                               text=True, env=env, check=False)
 
@@ -247,10 +274,23 @@ class LaunchTest(unittest.TestCase):
             with self.subTest(target=target):
                 p = self.launch("--target", target, "--script", str(self.script), "--sha256", self.digest)
                 self.assertEqual(p.returncode, 2, p.stdout)
+                self.assertIn("BLOCKED:", p.stderr)
         p = self.launch("--target", "incus:m", "--script", str(self.script), "--sha256", self.digest,
                         "--user", "root")
         self.assertEqual(p.returncode, 2)
+        self.assertIn("not root", p.stderr)
+        p = self.launch("--script", str(self.script), "--target")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("--target needs a value", p.stderr)
         self.assertEqual(self.calls(), [])
+
+    def test_missing_report_exits_3(self):
+        p = self.launch("--target", "incus:mysterion", "--script", str(self.script),
+                        "--sha256", self.digest, "--report-dir", str(self.reports), AIFT_TEST_FAIL_PULL="1")
+        self.assertEqual(p.returncode, 3, p.stderr)
+        p = self.launch("--target", "ssh:host_alias", "--script", str(self.script),
+                        "--sha256", self.digest, "--report-dir", str(self.reports), AIFT_TEST_FAIL_PULL="1")
+        self.assertEqual(p.returncode, 3, p.stderr)
 
     def test_incus_flow(self):
         p = self.launch("--target", "incus:mysterion", "--script", str(self.script),
@@ -259,16 +299,21 @@ class LaunchTest(unittest.TestCase):
         calls = self.calls()
         self.assertEqual([c[:3] for c in calls],
                          [["incus", "exec", "mysterion"], ["incus", "file", "push"],
-                          ["incus", "exec", "mysterion"], ["incus", "file", "pull"]])
+                          ["incus", "exec", "mysterion"], ["incus", "exec", "mysterion"],
+                          ["incus", "file", "pull"]])
         push = calls[1]
-        self.assertIn("--uid", push); self.assertIn("1001", push)
+        self.assertEqual(push[push.index("--uid") + 1], "1001")
+        self.assertEqual(push[push.index("--gid") + 1], "1002")
+        self.assertEqual(push[-2], str(self.script.resolve()))
         self.assertTrue(push[-1].startswith("mysterion/home/mysterion/aift-mysterion-"))
         run = calls[2]
         self.assertIn("runuser", run)
         cmd = run[-1]
         self.assertIn("AIFT_ON_VM=1", cmd)
         self.assertIn("XDG_RUNTIME_DIR=/run/user/1001", cmd)
-        self.assertTrue(calls[3][-2].startswith("mysterion/home/mysterion/AIFT-reports/AIFT-MYSTERION-GENESIS-"))
+        self.assertEqual(calls[3][-4:-1], ["rm", "-f", "--"])
+        self.assertIn("--", calls[4])
+        self.assertTrue(calls[4][-2].startswith("mysterion/home/mysterion/AIFT-reports/AIFT-MYSTERION-GENESIS-"))
         self.assertTrue(self.reports.is_dir())
         self.assertNotIn("gcloud", self.log.read_text())
 
@@ -280,6 +325,9 @@ class LaunchTest(unittest.TestCase):
         self.assertEqual([c[0] for c in calls], ["scp", "ssh", "scp"])
         self.assertTrue(calls[0][-1].startswith("mysterion@node1.example:aift-mysterion-"))
         self.assertIn("AIFT_ON_VM=1", calls[1][-1])
+        self.assertIn("rm -f", calls[1][-1])
+        self.assertEqual(calls[1][-2], "mysterion@node1.example")
+        self.assertEqual(calls[1][-3], "--")
 
     def test_dry_run_calls_nothing(self):
         p = self.launch("--target", "incus:mysterion", "--script", str(self.script),

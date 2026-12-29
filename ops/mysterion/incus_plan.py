@@ -8,7 +8,7 @@ Engine VM with an instance on any Linux machine the Federation controls.
 Default is a dry run: it prints the Incus profile and the exact commands as
 JSON and changes nothing. --apply runs those commands against the local Incus
 daemon. It only ever creates; it never deletes, stops, overwrites an existing
-instance or publishes a port. Nothing is exposed: the Hermes webapp stays on
+instance or profile, or publishes a port. Nothing is exposed: the Hermes webapp stays on
 the instance's loopback, and an HTTPS route (reverse proxy or Tailscale Serve)
 remains a separate, approved step.
 """
@@ -19,11 +19,12 @@ import json
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Callable
 
 SCHEMA = "aift.mysterion.incus-plan/v1"
-PROFILE = "aift-mysterion"
+PROFILE_PREFIX = "aift-mysterion"
 NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,30}[a-z0-9]$|^[a-z]$")
 USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 SIZE_RE = re.compile(r"^[1-9][0-9]{0,4}(MiB|GiB)$")
@@ -112,19 +113,22 @@ def build_plan(*, name: str = "mysterion", image: str = "images:debian/12/cloud"
             "eth0": {"type": "nic", "name": "eth0", "network": network},
         },
     }
-    launch = ["incus", "launch", image, name, "--profile", "default", "--profile", PROFILE]
+    profile_name = f"{PROFILE_PREFIX}-{name}"
+    launch = ["incus", "launch", image, name, "--profile", "default", "--profile", profile_name]
     if vm:
         launch.append("--vm")
     commands = [
-        {"argv": ["incus", "profile", "create", PROFILE], "if_missing": "profile"},
-        {"argv": ["incus", "profile", "edit", PROFILE], "stdin": "profile"},
+        {"argv": ["incus", "profile", "create", profile_name]},
+        {"argv": ["incus", "profile", "edit", profile_name], "stdin": "profile"},
         {"argv": launch},
+        # A VM's agent takes a while to start; containers answer at once.
+        {"argv": ["incus", "exec", name, "--", "true"], "retry": True},
         {"argv": ["incus", "exec", name, "--", "cloud-init", "status", "--wait"]},
         {"argv": ["incus", "exec", name, "--", "loginctl", "show-user", user, "-p", "Linger", "--value"],
          "expect_stdout": "yes"},
     ]
     return {"schema": SCHEMA, "instance": name, "user": user, "vm": vm,
-            "profile_name": PROFILE, "profile": profile, "commands": commands,
+            "profile_name": profile_name, "profile": profile, "commands": commands,
             "published_ports": [], "google_cloud_required": False}
 
 
@@ -135,22 +139,27 @@ def _default_runner(argv, input=None):  # noqa: A002 - mirrors subprocess
     return subprocess.run(argv, input=input, capture_output=True, text=True, check=False)
 
 
-def apply(plan: dict, runner: Runner = _default_runner, incus: str = "incus") -> list[dict]:
+def apply(plan: dict, runner: Runner = _default_runner, incus: str = "incus",
+          sleep: Callable[[float], None] = time.sleep, attempts: int = 60) -> list[dict]:
+    """Create the plan's profile and instance. Refuses if either already exists."""
     def call(argv, stdin=None):
-        argv = [incus] + argv[1:]
-        return runner(argv, input=stdin)
+        return runner([incus] + argv[1:], input=stdin)
 
     if call(["incus", "info", plan["instance"]]).returncode == 0:
         raise PlanError(f"instance {plan['instance']} already exists; nothing changed")
+    if call(["incus", "profile", "show", plan["profile_name"]]).returncode == 0:
+        # Editing a profile changes every instance that uses it, so never reuse one.
+        raise PlanError(f"profile {plan['profile_name']} already exists; nothing changed")
     log = []
-    profile_exists = call(["incus", "profile", "show", plan["profile_name"]]).returncode == 0
     profile_text = json.dumps(plan["profile"], indent=2, sort_keys=True) + "\n"
     for step in plan["commands"]:
-        if step.get("if_missing") == "profile" and profile_exists:
-            log.append({"argv": step["argv"], "skipped": "profile exists"})
-            continue
         stdin = profile_text if step.get("stdin") == "profile" else None
-        p = call(step["argv"], stdin)
+        tries = attempts if step.get("retry") else 1
+        for attempt in range(tries):
+            p = call(step["argv"], stdin)
+            if p.returncode == 0 or attempt == tries - 1:
+                break
+            sleep(2)
         log.append({"argv": step["argv"], "returncode": p.returncode})
         if p.returncode != 0:
             raise PlanError(f"step failed: {' '.join(step['argv'])}: {(p.stderr or '').strip()[:300]}")

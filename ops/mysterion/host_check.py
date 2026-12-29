@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import platform
+import pwd
 import shutil
 import socket
 import subprocess
@@ -31,11 +32,21 @@ OPTIONAL_TOOLS = ("loginctl", "hermes", "git", "tailscale", "rclone", "gh")
 
 
 def _run(argv: list[str]) -> tuple[int, str]:
+    env = dict(os.environ)
+    # runuser/su/cron often leave this unset; the lingering manager lives here.
+    env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
     try:
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=10, check=False)
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=10, check=False, env=env)
         return p.returncode, p.stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return 127, ""
+
+
+def _account_name() -> str:
+    try:
+        return pwd.getpwuid(os.getuid()).pw_name
+    except KeyError:
+        return os.environ.get("USER") or ""
 
 
 def _meminfo_total() -> int | None:
@@ -70,7 +81,7 @@ class Deps:
     system: Callable[[], str] = platform.system
     env: dict = field(default_factory=lambda: dict(os.environ))
     uid: Callable[[], int] = os.getuid
-    user: Callable[[], str] = lambda: os.environ.get("USER") or ""
+    user: Callable[[], str] = lambda: _account_name()
     which: Callable[[str], str | None] = shutil.which
     run: Callable[[list[str]], tuple[int, str]] = _run
     mem_total: Callable[[], int | None] = _meminfo_total

@@ -59,16 +59,20 @@ ops/mysterion/launch.sh --target incus:mysterion \
 #    or any Linux host:  --target ssh:mysterion@host
 ```
 
-* `incus_plan.py` creates only: a profile `aift-mysterion` and one instance
+* `incus_plan.py` creates only: its own profile `aift-mysterion-<instance>` and one instance
   (default a Debian 12 system container, 2 CPUs, 4 GiB memory, 20 GiB disk,
   autostart). cloud-init makes a locked-password user with linger on and no
-  password SSH. It publishes no ports and refuses to touch an instance that
-  already exists. It never deletes or stops anything.
+  password SSH. It publishes no ports and refuses to touch an instance or
+  profile that already exists, since editing a shared profile would change other
+  instances. It never deletes or stops anything. With `--vm` it waits for the VM
+  agent before checking cloud-init.
 * `launch.sh` refuses to copy a script whose SHA-256 differs from `--sha256`,
-  refuses root, and keeps the report in `--report-dir` (nothing is uploaded).
+  refuses root, removes the staged copy after the run, and keeps the report in
+  `--report-dir` (nothing is uploaded). It exits 3 when commissioning finished
+  but the report could not be brought back.
 * `host_check.py` is read-only.
 
-Tests: `npm run test:mysterion` (26 tests, no network, no Incus needed).
+Tests: `npm run test:mysterion` (29 tests, no network, no Incus needed).
 Not yet done: a run against a live Incus daemon and a real commissioning.
 
 ## Switching Mysterion over (needs the owner's yes)
