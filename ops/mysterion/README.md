@@ -65,7 +65,9 @@ ops/mysterion/launch.sh --target incus:mysterion \
   password SSH. It publishes no ports and refuses to touch an instance or
   profile that already exists, since editing a shared profile would change other
   instances. It never deletes or stops anything. With `--vm` it waits for the VM
-  agent before checking cloud-init.
+  agent before checking cloud-init. The storage pool is `default`. If `--apply`
+  stops partway, the new profile stays behind and a rerun refuses until someone
+  removes it on purpose (`incus profile delete aift-mysterion-<instance>`).
 * `launch.sh` refuses to copy a script whose SHA-256 differs from `--sha256`,
   refuses root, removes the staged copy after the run, and keeps the report in
   `--report-dir` (nothing is uploaded). It exits 3 when commissioning finished

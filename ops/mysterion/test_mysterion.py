@@ -183,6 +183,17 @@ class IncusPlanTest(unittest.TestCase):
         self.assertNotEqual(a["profile_name"], b["profile_name"])
         self.assertIn("aift-mysterion-two", b["commands"][2]["argv"])
 
+    def test_cloud_init_warning_exit_is_accepted(self):
+        base, calls = self._runner()
+
+        def runner(argv, input=None):  # noqa: A002
+            if "cloud-init" in argv:
+                calls.append((argv, input))
+                return SimpleNamespace(returncode=2, stdout="", stderr="deprecated key")
+            return base(argv, input)
+        incus_plan.apply(incus_plan.build_plan(), runner)
+        self.assertTrue(any(c[0][-1] == "--value" for c in calls))
+
     def test_vm_agent_wait_retries(self):
         state = {"n": 0}
         base, calls = self._runner()
@@ -282,6 +293,8 @@ class LaunchTest(unittest.TestCase):
         p = self.launch("--script", str(self.script), "--target")
         self.assertEqual(p.returncode, 2)
         self.assertIn("--target needs a value", p.stderr)
+        p = self.launch("stray", "--target", "incus:m")
+        self.assertIn("unknown argument", p.stderr)
         self.assertEqual(self.calls(), [])
 
     def test_missing_report_exits_3(self):

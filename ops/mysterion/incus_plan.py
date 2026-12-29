@@ -123,7 +123,8 @@ def build_plan(*, name: str = "mysterion", image: str = "images:debian/12/cloud"
         {"argv": launch},
         # A VM's agent takes a while to start; containers answer at once.
         {"argv": ["incus", "exec", name, "--", "true"], "retry": True},
-        {"argv": ["incus", "exec", name, "--", "cloud-init", "status", "--wait"]},
+        # cloud-init 23.4+ exits 2 for recoverable warnings (e.g. deprecations).
+        {"argv": ["incus", "exec", name, "--", "cloud-init", "status", "--wait"], "ok_codes": [0, 2]},
         {"argv": ["incus", "exec", name, "--", "loginctl", "show-user", user, "-p", "Linger", "--value"],
          "expect_stdout": "yes"},
     ]
@@ -154,14 +155,15 @@ def apply(plan: dict, runner: Runner = _default_runner, incus: str = "incus",
     profile_text = json.dumps(plan["profile"], indent=2, sort_keys=True) + "\n"
     for step in plan["commands"]:
         stdin = profile_text if step.get("stdin") == "profile" else None
-        tries = attempts if step.get("retry") else 1
+        tries = max(1, attempts) if step.get("retry") else 1
+        ok = set(step.get("ok_codes", [0]))
         for attempt in range(tries):
             p = call(step["argv"], stdin)
-            if p.returncode == 0 or attempt == tries - 1:
+            if p.returncode in ok or attempt == tries - 1:
                 break
             sleep(2)
         log.append({"argv": step["argv"], "returncode": p.returncode})
-        if p.returncode != 0:
+        if p.returncode not in ok:
             raise PlanError(f"step failed: {' '.join(step['argv'])}: {(p.stderr or '').strip()[:300]}")
         want = step.get("expect_stdout")
         if want is not None and (p.stdout or "").strip() != want:

@@ -25,7 +25,7 @@ die() { echo "BLOCKED: $*" >&2; exit 2; }
 TARGET='' SCRIPT='' DIGEST='' USER_NAME=mysterion REPORT_DIR="${HOME:-.}/AIFT-reports" DRY=0
 INCUS="${AIFT_INCUS:-incus}" SSH="${AIFT_SSH:-ssh}" SCP="${AIFT_SCP:-scp}"
 while (($#)); do
-  case "$1" in --dry-run|-h|--help) ;; *) (($# >= 2)) || die "$1 needs a value." ;; esac
+  case "$1" in --dry-run|-h|--help) ;; --*) (($# >= 2)) || die "$1 needs a value." ;; *) die "unknown argument: $1" ;; esac
   case "$1" in
     --target) TARGET="${2:-}"; shift 2 ;;
     --script) SCRIPT="${2:-}"; shift 2 ;;
@@ -78,14 +78,14 @@ if [[ "$KIND" == incus ]]; then
   fi
   run "$INCUS" file push --mode 0700 --uid "$uid" --gid "$gid" -- "$SCRIPT" "$DEST$HOME_DIR/$STAGE"
   # runuser does not open a logind session, so point at the lingering user manager.
-  run "$INCUS" exec "$DEST" "${TTY[@]}" -- runuser -l "$USER_NAME" -c \
+  run "$INCUS" exec "$DEST" ${TTY[@]+"${TTY[@]}"} -- runuser -l "$USER_NAME" -c \
     "XDG_RUNTIME_DIR=/run/user/$uid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus $ENV_PREFIX bash \$HOME/$STAGE" || rc=$?
   run "$INCUS" exec "$DEST" -- rm -f -- "$HOME_DIR/$STAGE" || true
   ((DRY)) || mkdir -p -- "$REPORT_DIR"
   run "$INCUS" file pull -- "$DEST$HOME_DIR/$REPORT_REL" "$REPORT_DIR/" && got=1
 else
   run "$SCP" -q -- "$SCRIPT" "$DEST:$STAGE"
-  run "$SSH" "${TTY[@]}" -- "$DEST" "chmod 700 \$HOME/$STAGE && $ENV_PREFIX bash \$HOME/$STAGE; s=\$?; rm -f \$HOME/$STAGE; exit \$s" || rc=$?
+  run "$SSH" ${TTY[@]+"${TTY[@]}"} -- "$DEST" "chmod 700 \$HOME/$STAGE && $ENV_PREFIX bash \$HOME/$STAGE; s=\$?; rm -f \$HOME/$STAGE; exit \$s" || rc=$?
   ((DRY)) || mkdir -p -- "$REPORT_DIR"
   run "$SCP" -q -- "$DEST:$REPORT_REL" "$REPORT_DIR/" && got=1
 fi
