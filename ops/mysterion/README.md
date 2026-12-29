@@ -74,7 +74,7 @@ ops/mysterion/launch.sh --target incus:mysterion \
   but the report could not be brought back.
 * `host_check.py` is read-only.
 
-Tests: `npm run test:mysterion` (29 tests, no network, no Incus needed).
+Tests: `npm run test:mysterion` (30 tests, no network, no Incus needed).
 Not yet done: a run against a live Incus daemon and a real commissioning.
 
 ## Switching Mysterion over (needs the owner's yes)
