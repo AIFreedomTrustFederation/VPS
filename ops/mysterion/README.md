@@ -72,20 +72,24 @@ ops/mysterion/launch.sh --target incus:mysterion \
   stops partway, the new profile stays behind and a rerun refuses until someone
   removes it on purpose (`incus profile delete aift-mysterion-<instance>`).
 * `launch.sh` refuses to copy a script whose SHA-256 differs from `--sha256`.
-  On the target, as the target account, it first checks the real uid is not 0
-  and the account is `--user` (an SSH alias can still land on root), then makes
+  On the target, as the target account, it first checks that neither the real
+  nor the effective uid is 0 and the account is `--user` (an SSH alias can
+  still land on root), then makes
   a new private stage `~/.aift-mysterion-stage/<run id>/` (refused if it already
   exists or the parent is a symlink or not owned by the account). After the copy
   it checks the SHA-256 again on the target right before bash runs it; on a
-  mismatch it removes only that stage and runs nothing. The stage is removed
-  after the run, and the report stays in `--report-dir` (nothing is uploaded).
-  Exit codes: the script's own, 2 refused input, 3 no report came back, 4 the
-  target refused.
+  mismatch it removes only that stage and runs nothing. On Incus, the script
+  and the report are copied as the account itself over stdin, never by Incus
+  as root into the account's home. The stage is removed after the run, and the
+  report stays in `--report-dir` (nothing is uploaded). The target's login
+  shell must be POSIX (not csh or fish). Exit codes: the script's own (its 94
+  shows as 95), 2 refused input, 3 no report came back, 4 the target refused,
+  5 the target could not be reached or the copy failed.
 * `host_check.py` is read-only. Port 9120 counts as free only on a clear
   refusal. If something already listens there, it fails unless you confirm the
   listener is Hermes with `--port-in-use-is-hermes`.
 
-Tests: `npm run test:mysterion` (37 tests, no network, no Incus needed; the launcher tests use a fake target that really stages, checks and runs the copy).
+Tests: `npm run test:mysterion` (40 tests, no network, no Incus needed; the launcher tests use a fake target that really stages, checks and runs the copy).
 Not yet done: a run against a live Incus daemon and a real commissioning.
 
 ## Switching Mysterion over (needs the owner's yes)

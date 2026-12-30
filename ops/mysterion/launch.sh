@@ -15,15 +15,18 @@
 # root (checked by its real uid) and must be --user. The report comes back to
 # --report-dir and stays local; nothing is uploaded. --dry-run prints only.
 #
-# Exit status: the commissioning script's own; 2 refused input; 3 commissioning
-# finished but its report could not be brought back; 4 the target refused
-# (root or wrong account, staging path already present, or digest mismatch on
-# the target). Nothing runs after a refusal.
+# The target's login shell must be POSIX (sh, bash, dash, zsh), not csh or fish.
+#
+# Exit status: the commissioning script's own (its 94 is reported as 95); 2
+# refused input; 3 commissioning finished but its report could not be brought
+# back; 4 the target refused (root or wrong account, staging path already
+# present, or digest mismatch on the target); 5 the target could not be reached
+# or the copy failed. Nothing runs after a refusal or a failed copy.
 set -Eeuo pipefail
 umask 077
 
 usage() {
-  sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
   exit 2
 }
 die() { echo "BLOCKED: $*" >&2; exit 2; }
@@ -73,7 +76,7 @@ REFUSED=94  # remote marker exit status for a refusal before bash runs
 
 # Both remote scripts run as the target account under a POSIX shell, use only
 # validated values, and are sent base64-encoded so no quoting reaches the shell.
-ACCOUNT_CHECK='[ "$(id -u)" -ne 0 ] || { echo "BLOCKED: target account is root" >&2; exit '$REFUSED'; }
+ACCOUNT_CHECK='{ [ "$(id -u)" -ne 0 ] && [ "$(id -ru)" -ne 0 ]; } || { echo "BLOCKED: target account is root" >&2; exit '$REFUSED'; }
 [ "$(id -un)" = "'"$USER_NAME"'" ] || { echo "BLOCKED: target account is not '"$USER_NAME"'" >&2; exit '$REFUSED'; }'
 
 PREP_SCRIPT="set -u; umask 077
@@ -93,7 +96,12 @@ got=$(sha256sum -- "$f" | cut -d" " -f1)
 if [ "$got" != "'"$DIGEST"'" ]; then echo "BLOCKED: staged copy digest $got does not match the reviewed digest" >&2; rm -rf -- "$d"; exit '$REFUSED'; fi
 AIFT_ON_VM=1 AIFT_RUN_ID='"$RUN_ID"' bash "$f"; s=$?
 rm -rf -- "$d"
+[ "$s" -ne '$REFUSED' ] || s=95
 exit $s'
+
+# Removes only this run's stage, and only if it is still a directory this account owns.
+CLEAN_SCRIPT='d="$HOME/'"$STAGE_REL"'"
+if [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ]; then rm -rf -- "$d"; fi'
 
 b64() { printf '%s' "$1" | base64 | tr -d '\n'; }
 remote_cmd() { printf 'sh -c "$(printf %%s %s | base64 -d)"' "$(b64 "$1")"; }
@@ -103,6 +111,8 @@ run() {
   ((DRY)) || "$@"
 }
 refused() { echo "BLOCKED: target refused; nothing was run." >&2; exit 4; }
+unreachable() { echo "BLOCKED: could not reach the target or copy the script; nothing was run." >&2; exit 5; }
+prep_failed() { (($1 == REFUSED)) && refused; unreachable; }
 
 if ((DRY)); then
   printf '# prepare on target (as %s):\n%s\n# run on target:\n%s\n' "$USER_NAME" "$PREP_SCRIPT" "$RUN_SCRIPT" | sed 's/^/#   /'
@@ -120,15 +130,35 @@ if [[ "$KIND" == incus ]]; then
     run "$INCUS" exec "$DEST" "$@" -- runuser -l "$USER_NAME" -c \
       "XDG_RUNTIME_DIR=/run/user/$uid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus $(remote_cmd "$CMD")"
   }
-  CMD="$PREP_SCRIPT"; as_user || refused
-  run "$INCUS" file push --mode 0700 --uid "$uid" --gid "$gid" -- "$SCRIPT" "$DEST$HOME_DIR/$STAGE_FILE"
+  # Copies run as the account itself over stdin, so Incus (root) never writes or
+  # reads a path inside the account's home, and a planted symlink gains nothing.
+  WRITE='umask 077; f="$1"; if [ -e "$f" ] || [ -L "$f" ]; then exit 1; fi; cat > "$f"'
+  CMD="$PREP_SCRIPT"; as_user || prep_failed $?
+  if ((DRY)); then
+    run "$INCUS" exec "$DEST" -T -- runuser -u "$USER_NAME" -- sh -c "$WRITE" sh "$HOME_DIR/$STAGE_FILE"
+    echo "#   (stdin: $SCRIPT)"
+  elif ! run "$INCUS" exec "$DEST" -T -- runuser -u "$USER_NAME" -- sh -c "$WRITE" sh "$HOME_DIR/$STAGE_FILE" <"$SCRIPT"; then
+    CMD="$CLEAN_SCRIPT"; as_user >/dev/null 2>&1 || true
+    unreachable
+  fi
   CMD="$RUN_SCRIPT"; as_user ${TTY[@]+"${TTY[@]}"} || rc=$?
   ((rc == REFUSED)) && refused
   ((DRY)) || mkdir -p -- "$REPORT_DIR"
-  run "$INCUS" file pull -- "$DEST$HOME_DIR/$REPORT_REL" "$REPORT_DIR/" && got=1
+  out="$REPORT_DIR/${REPORT_REL##*/}"
+  if ((DRY)); then
+    run "$INCUS" exec "$DEST" -T -- runuser -u "$USER_NAME" -- cat -- "$HOME_DIR/$REPORT_REL"
+    echo "#   (stdout: $out)"
+  elif run "$INCUS" exec "$DEST" -T -- runuser -u "$USER_NAME" -- cat -- "$HOME_DIR/$REPORT_REL" >"$out.part" </dev/null; then
+    mv -- "$out.part" "$out"; got=1
+  else
+    rm -f -- "$out.part"
+  fi
 else
-  run "$SSH" -- "$DEST" "$(remote_cmd "$PREP_SCRIPT")" || refused
-  run "$SCP" -q -- "$SCRIPT" "$DEST:$STAGE_FILE"
+  run "$SSH" -- "$DEST" "$(remote_cmd "$PREP_SCRIPT")" || prep_failed $?
+  if ! run "$SCP" -q -- "$SCRIPT" "$DEST:$STAGE_FILE"; then
+    run "$SSH" -- "$DEST" "$(remote_cmd "$CLEAN_SCRIPT")" >/dev/null 2>&1 || true
+    unreachable
+  fi
   run "$SSH" ${TTY[@]+"${TTY[@]}"} -- "$DEST" "$(remote_cmd "$RUN_SCRIPT")" || rc=$?
   ((rc == REFUSED)) && refused
   ((DRY)) || mkdir -p -- "$REPORT_DIR"
