@@ -107,7 +107,7 @@ b64() { printf '%s' "$1" | base64 | tr -d '\n'; }
 remote_cmd() { printf 'sh -c "$(printf %%s %s | base64 -d)"' "$(b64 "$1")"; }
 
 run() {
-  printf '+'; printf ' %q' "$@"; printf '\n'
+  { printf '+'; printf ' %q' "$@"; printf '\n'; } >&2  # trace on stderr so copies on stdout stay clean
   ((DRY)) || "$@"
 }
 refused() { echo "BLOCKED: target refused; nothing was run." >&2; exit 4; }
@@ -132,7 +132,7 @@ if [[ "$KIND" == incus ]]; then
   }
   # Copies run as the account itself over stdin, so Incus (root) never writes or
   # reads a path inside the account's home, and a planted symlink gains nothing.
-  WRITE='umask 077; f="$1"; if [ -e "$f" ] || [ -L "$f" ]; then exit 1; fi; cat > "$f"'
+  WRITE='umask 077; set -C; cat > "$1"'  # noclobber: refuses an existing file or symlink
   CMD="$PREP_SCRIPT"; as_user || prep_failed $?
   if ((DRY)); then
     run "$INCUS" exec "$DEST" -T -- runuser -u "$USER_NAME" -- sh -c "$WRITE" sh "$HOME_DIR/$STAGE_FILE"

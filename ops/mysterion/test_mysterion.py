@@ -355,7 +355,8 @@ class LaunchTest(unittest.TestCase):
                 p = self.go(target)
                 self.assertEqual(p.returncode, 0, p.stderr)
                 self.assertEqual(self.runs(), 1)
-                self.assertTrue((self.reports / f"AIFT-MYSTERION-GENESIS-{RUN_ID}.txt").is_file())
+                report = self.reports / f"AIFT-MYSTERION-GENESIS-{RUN_ID}.txt"
+                self.assertEqual(report.read_text(), "ok\n")
                 self.assertFalse(self.stage().exists())
                 self.assertEqual(oct((self.home / ".aift-mysterion-stage").stat().st_mode & 0o777), "0o700")
                 self.assertNotIn("gcloud", self.log.read_text())
@@ -479,7 +480,7 @@ class LaunchTest(unittest.TestCase):
         p = self.launch("--target", "incus:mysterion", "--script", str(self.script),
                         "--sha256", self.digest, "--dry-run")
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertIn("runuser -u mysterion", p.stdout)
+        self.assertIn("runuser -u mysterion", p.stderr)
         self.assertIn("does not match the reviewed digest", p.stdout)
         self.assertEqual(self.calls(), [])
 
