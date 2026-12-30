@@ -13,6 +13,7 @@ be pasted into a ledger comment.
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import platform
@@ -68,12 +69,18 @@ def _disk_free(path: str) -> int | None:
 
 
 def _port_state(port: int) -> str:
+    """'in-use' if something accepts, 'free' only on a clear refusal, else 'unknown'."""
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         s.settimeout(1)
-        return "in-use" if s.connect_ex(("127.0.0.1", port)) == 0 else "free"
+        rc = s.connect_ex(("127.0.0.1", port))
+    except OSError:
+        return "unknown"
     finally:
         s.close()
+    if rc == 0:
+        return "in-use"
+    return "free" if rc == errno.ECONNREFUSED else "unknown"
 
 
 @dataclass
@@ -90,7 +97,7 @@ class Deps:
 
 
 def check(deps: Deps | None = None, *, min_memory_gib: float = 2.0,
-          min_disk_gib: float = 10.0) -> dict:
+          min_disk_gib: float = 10.0, port_in_use_is_hermes: bool = False) -> dict:
     d = deps or Deps()
     checks: list[dict] = []
 
@@ -150,10 +157,14 @@ def check(deps: Deps | None = None, *, min_memory_gib: float = 2.0,
     state = d.port_state(WEBAPP_PORT)
     if state == "free":
         add("webapp-port", "pass", f"127.0.0.1:{WEBAPP_PORT} free")
-    elif optional["hermes"]:
-        add("webapp-port", "warn", f"127.0.0.1:{WEBAPP_PORT} in use; confirm it is Hermes")
+    elif state == "in-use" and port_in_use_is_hermes:
+        # Only the operator can say who owns the listener; a hermes binary on PATH proves nothing.
+        add("webapp-port", "warn", f"127.0.0.1:{WEBAPP_PORT} in use; operator states it is Hermes")
+    elif state == "in-use":
+        add("webapp-port", "fail",
+            f"127.0.0.1:{WEBAPP_PORT} in use; if that is Hermes, rerun with --port-in-use-is-hermes")
     else:
-        add("webapp-port", "fail", f"127.0.0.1:{WEBAPP_PORT} in use by something other than Hermes")
+        add("webapp-port", "fail", f"could not tell whether 127.0.0.1:{WEBAPP_PORT} is free")
 
     ready = all(c["status"] != "fail" for c in checks)
     return {
@@ -170,8 +181,11 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--min-memory-gib", type=float, default=2.0)
     ap.add_argument("--min-disk-gib", type=float, default=10.0)
+    ap.add_argument("--port-in-use-is-hermes", action="store_true",
+                    help="you have confirmed the listener on 127.0.0.1:9120 is Hermes")
     args = ap.parse_args(argv)
-    result = check(min_memory_gib=args.min_memory_gib, min_disk_gib=args.min_disk_gib)
+    result = check(min_memory_gib=args.min_memory_gib, min_disk_gib=args.min_disk_gib,
+                   port_in_use_is_hermes=args.port_in_use_is_hermes)
     print(json.dumps(result, indent=2))
     return 0 if result["ready"] else 1
 

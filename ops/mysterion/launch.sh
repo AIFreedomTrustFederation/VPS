@@ -5,19 +5,25 @@
 # Compute Engine VM with gcloud. Here the target is an Incus instance on a
 # machine the Federation controls, or any Linux host reachable over SSH.
 #
-#   launch.sh --target incus:mysterion --script ./aift-mysterion-genesis.sh --sha256 <hex>
-#   launch.sh --target ssh:mysterion@host --script ./aift-mysterion-genesis.sh --sha256 <hex>
+#   launch.sh --target incus:mysterion --script ./genesis.sh --sha256 <reviewed digest>
+#   launch.sh --target ssh:mysterion@host --script ./genesis.sh --sha256 <reviewed digest>
 #
-# The script must match the given SHA-256 before anything is copied, so a
-# changed or swapped file never runs. The report comes back to --report-dir and
-# stays local; nothing is uploaded. --dry-run prints the commands only.
-# Exit status: the commissioning script's own, 2 for refused input, or 3 when
-# commissioning finished but its report could not be brought back.
+# --sha256 must be the digest recorded when the script was reviewed, never one
+# computed from the copy about to run. The script is checked against it here,
+# staged in a new private directory owned by the target account, and checked
+# again on the target right before bash runs it. The target account must not be
+# root (checked by its real uid) and must be --user. The report comes back to
+# --report-dir and stays local; nothing is uploaded. --dry-run prints only.
+#
+# Exit status: the commissioning script's own; 2 refused input; 3 commissioning
+# finished but its report could not be brought back; 4 the target refused
+# (root or wrong account, staging path already present, or digest mismatch on
+# the target). Nothing runs after a refusal.
 set -Eeuo pipefail
 umask 077
 
 usage() {
-  sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
   exit 2
 }
 die() { echo "BLOCKED: $*" >&2; exit 2; }
@@ -57,16 +63,50 @@ case "$TARGET" in
   *) die 'target must be incus:<instance> or ssh:<user@host>.' ;;
 esac
 
-RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
-STAGE="aift-mysterion-$RUN_ID.sh"
+RUN_ID="${AIFT_LAUNCH_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
+[[ "$RUN_ID" =~ ^[0-9]{8}T[0-9]{6}Z-[0-9]{1,10}$ ]] || die 'run id is invalid.'
+STAGE_REL=".aift-mysterion-stage/$RUN_ID"
+STAGE_FILE="$STAGE_REL/genesis.sh"
 REPORT_REL="AIFT-reports/AIFT-MYSTERION-GENESIS-$RUN_ID.txt"
-ENV_PREFIX="AIFT_ON_VM=1 AIFT_RUN_ID=$RUN_ID"
 TTY=(); [[ -t 0 && -t 1 ]] && TTY=(-t)
+REFUSED=94  # remote marker exit status for a refusal before bash runs
+
+# Both remote scripts run as the target account under a POSIX shell, use only
+# validated values, and are sent base64-encoded so no quoting reaches the shell.
+ACCOUNT_CHECK='[ "$(id -u)" -ne 0 ] || { echo "BLOCKED: target account is root" >&2; exit '$REFUSED'; }
+[ "$(id -un)" = "'"$USER_NAME"'" ] || { echo "BLOCKED: target account is not '"$USER_NAME"'" >&2; exit '$REFUSED'; }'
+
+PREP_SCRIPT="set -u; umask 077
+$ACCOUNT_CHECK"'
+p="$HOME/.aift-mysterion-stage"
+[ ! -L "$p" ] || { echo "BLOCKED: staging parent is a symlink" >&2; exit '$REFUSED'; }
+mkdir -p "$p" && chmod 700 "$p" || exit '$REFUSED'
+{ [ -d "$p" ] && [ ! -L "$p" ] && [ -O "$p" ]; } || { echo "BLOCKED: staging parent not owned by this account" >&2; exit '$REFUSED'; }
+mkdir -m 700 "$p/'"$RUN_ID"'" || { echo "BLOCKED: staging path already exists" >&2; exit '$REFUSED'; }'
+
+RUN_SCRIPT="set -u; umask 077
+$ACCOUNT_CHECK"'
+d="$HOME/'"$STAGE_REL"'"; f="$d/genesis.sh"
+if [ -L "$d" ] || [ ! -d "$d" ] || [ ! -O "$d" ]; then echo "BLOCKED: staging path changed" >&2; exit '$REFUSED'; fi
+if [ -L "$f" ] || [ ! -f "$f" ]; then echo "BLOCKED: staged script missing or not a regular file" >&2; rm -rf -- "$d"; exit '$REFUSED'; fi
+got=$(sha256sum -- "$f" | cut -d" " -f1)
+if [ "$got" != "'"$DIGEST"'" ]; then echo "BLOCKED: staged copy digest $got does not match the reviewed digest" >&2; rm -rf -- "$d"; exit '$REFUSED'; fi
+AIFT_ON_VM=1 AIFT_RUN_ID='"$RUN_ID"' bash "$f"; s=$?
+rm -rf -- "$d"
+exit $s'
+
+b64() { printf '%s' "$1" | base64 | tr -d '\n'; }
+remote_cmd() { printf 'sh -c "$(printf %%s %s | base64 -d)"' "$(b64 "$1")"; }
 
 run() {
   printf '+'; printf ' %q' "$@"; printf '\n'
   ((DRY)) || "$@"
 }
+refused() { echo "BLOCKED: target refused; nothing was run." >&2; exit 4; }
+
+if ((DRY)); then
+  printf '# prepare on target (as %s):\n%s\n# run on target:\n%s\n' "$USER_NAME" "$PREP_SCRIPT" "$RUN_SCRIPT" | sed 's/^/#   /'
+fi
 
 rc=0 got=0
 if [[ "$KIND" == incus ]]; then
@@ -76,16 +116,21 @@ if [[ "$KIND" == incus ]]; then
     [[ "$uid" =~ ^[1-9][0-9]{2,8}$ && "$gid" =~ ^[0-9]{1,9}$ ]] || die 'unexpected uid or gid for the Mysterion user.'
     [[ "$HOME_DIR" =~ ^/[A-Za-z0-9._/-]+$ && "$HOME_DIR" != *..* ]] || die 'unexpected home directory for the Mysterion user.'
   fi
-  run "$INCUS" file push --mode 0700 --uid "$uid" --gid "$gid" -- "$SCRIPT" "$DEST$HOME_DIR/$STAGE"
-  # runuser does not open a logind session, so point at the lingering user manager.
-  run "$INCUS" exec "$DEST" ${TTY[@]+"${TTY[@]}"} -- runuser -l "$USER_NAME" -c \
-    "XDG_RUNTIME_DIR=/run/user/$uid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus $ENV_PREFIX bash \$HOME/$STAGE" || rc=$?
-  run "$INCUS" exec "$DEST" -- rm -f -- "$HOME_DIR/$STAGE" || true
+  as_user() {  # runuser does not open a logind session, so point at the lingering user manager.
+    run "$INCUS" exec "$DEST" "$@" -- runuser -l "$USER_NAME" -c \
+      "XDG_RUNTIME_DIR=/run/user/$uid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus $(remote_cmd "$CMD")"
+  }
+  CMD="$PREP_SCRIPT"; as_user || refused
+  run "$INCUS" file push --mode 0700 --uid "$uid" --gid "$gid" -- "$SCRIPT" "$DEST$HOME_DIR/$STAGE_FILE"
+  CMD="$RUN_SCRIPT"; as_user ${TTY[@]+"${TTY[@]}"} || rc=$?
+  ((rc == REFUSED)) && refused
   ((DRY)) || mkdir -p -- "$REPORT_DIR"
   run "$INCUS" file pull -- "$DEST$HOME_DIR/$REPORT_REL" "$REPORT_DIR/" && got=1
 else
-  run "$SCP" -q -- "$SCRIPT" "$DEST:$STAGE"
-  run "$SSH" ${TTY[@]+"${TTY[@]}"} -- "$DEST" "chmod 700 \$HOME/$STAGE && $ENV_PREFIX bash \$HOME/$STAGE; s=\$?; rm -f \$HOME/$STAGE; exit \$s" || rc=$?
+  run "$SSH" -- "$DEST" "$(remote_cmd "$PREP_SCRIPT")" || refused
+  run "$SCP" -q -- "$SCRIPT" "$DEST:$STAGE_FILE"
+  run "$SSH" ${TTY[@]+"${TTY[@]}"} -- "$DEST" "$(remote_cmd "$RUN_SCRIPT")" || rc=$?
+  ((rc == REFUSED)) && refused
   ((DRY)) || mkdir -p -- "$REPORT_DIR"
   run "$SCP" -q -- "$DEST:$REPORT_REL" "$REPORT_DIR/" && got=1
 fi

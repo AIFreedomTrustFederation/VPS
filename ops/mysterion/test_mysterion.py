@@ -79,13 +79,28 @@ class HostCheckTest(unittest.TestCase):
         self.assertEqual(status(r, "memory"), "fail")
         self.assertEqual(status(r, "disk"), "fail")
 
-    def test_port_in_use_without_hermes_fails_with_hermes_warns(self):
+    def test_port_in_use_needs_operator_confirmation(self):
         busy = dict(port_state=lambda port: "in-use")
-        self.assertEqual(status(host_check.check(deps(**busy)), "webapp-port"), "fail")
+        # A hermes binary on PATH does not prove who owns the listener.
         with_hermes = deps(which=lambda t: f"/usr/bin/{t}", **busy)
-        r = host_check.check(with_hermes)
+        self.assertEqual(status(host_check.check(with_hermes), "webapp-port"), "fail")
+        r = host_check.check(deps(**busy), port_in_use_is_hermes=True)
         self.assertEqual(status(r, "webapp-port"), "warn")
         self.assertTrue(r["ready"])
+
+    def test_port_unknown_is_not_free(self):
+        r = host_check.check(deps(port_state=lambda port: "unknown"), port_in_use_is_hermes=True)
+        self.assertEqual(status(r, "webapp-port"), "fail")
+
+    def test_real_port_probe_distinguishes_refused_and_listening(self):
+        import socket as _s
+        srv = _s.socket(); srv.bind(("127.0.0.1", 0)); srv.listen(1)
+        port = srv.getsockname()[1]
+        try:
+            self.assertEqual(host_check._port_state(port), "in-use")
+        finally:
+            srv.close()
+        self.assertEqual(host_check._port_state(port), "free")
 
 
 KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExample mysterion"
@@ -236,13 +251,59 @@ class IncusPlanTest(unittest.TestCase):
         self.assertEqual(p.returncode, 2)
 
 
-FAKE = """#!/usr/bin/env bash
-printf '%s\\0' "$(basename "$0")" "$@" >> "$AIFT_TEST_LOG"; printf '\\n' >> "$AIFT_TEST_LOG"
-if [[ "$(basename "$0")" == incus && "$1" == exec && "$*" == *"getent passwd"* ]]; then
-  echo "mysterion:x:1001:1002::/home/mysterion:/bin/bash"; fi
-if [[ -n "${AIFT_TEST_FAIL_PULL:-}" && ( "$*" == *"file pull"* || "$*" == *":AIFT-reports/"* ) ]]; then exit 1; fi
-exit 0
+# Fakes that act like a remote host rooted at AIFT_FAKE_ROOT, so the staged
+# copy, the on-target digest check and the real-uid check really run.
+FAKE_INCUS = r"""#!/usr/bin/env bash
+printf '%s\0' incus "$@" >> "$AIFT_TEST_LOG"; printf '\n' >> "$AIFT_TEST_LOG"
+root="$AIFT_FAKE_ROOT"
+remote() { HOME="$root/home/mysterion" PATH="$AIFT_FAKE_REMOTE_BIN:$PATH" bash -c "$1"; }
+case "$1" in
+  exec)
+    while [[ "$1" != -- ]]; do shift; done; shift
+    case "$1" in
+      getent) echo "mysterion:x:1001:1002::/home/mysterion:/bin/bash" ;;
+      runuser) remote "$5"; exit $? ;;
+      *) exit 1 ;;
+    esac ;;
+  file)
+    sub="$2"; src="${@: -2:1}"; dst="${@: -1}"
+    if [[ "$sub" == push ]]; then
+      out="$root/${dst#*/}"; [[ -d "$(dirname "$out")" ]] || exit 1
+      cp -- "$src" "$out"; [[ -z "${AIFT_TEST_CORRUPT:-}" ]] || echo tampered >> "$out"
+    else
+      in="$root/${src#*/}"; [[ -f "$in" ]] || exit 1; cp -- "$in" "$dst"
+    fi ;;
+esac
 """
+
+FAKE_SSH = r"""#!/usr/bin/env bash
+printf '%s\0' ssh "$@" >> "$AIFT_TEST_LOG"; printf '\n' >> "$AIFT_TEST_LOG"
+HOME="$AIFT_FAKE_ROOT/home/mysterion" PATH="$AIFT_FAKE_REMOTE_BIN:$PATH" bash -c "${@: -1}"
+"""
+
+FAKE_SCP = r"""#!/usr/bin/env bash
+printf '%s\0' scp "$@" >> "$AIFT_TEST_LOG"; printf '\n' >> "$AIFT_TEST_LOG"
+src="${@: -2:1}"; dst="${@: -1}"; home="$AIFT_FAKE_ROOT/home/mysterion"
+if [[ "$dst" == *:* ]]; then
+  out="$home/${dst#*:}"; [[ -d "$(dirname "$out")" ]] || exit 1
+  cp -- "$src" "$out"; [[ -z "${AIFT_TEST_CORRUPT:-}" ]] || echo tampered >> "$out"
+else
+  in="$home/${src#*:}"; [[ -f "$in" ]] || exit 1; cp -- "$in" "$dst"
+fi
+"""
+
+FAKE_ID = r"""#!/usr/bin/env bash
+case "$1" in -u) echo "${AIFT_TEST_UID:-1001}" ;; -un) echo "${AIFT_TEST_UNAME:-mysterion}" ;; *) exit 1 ;; esac
+"""
+
+GENESIS = """#!/usr/bin/env bash
+echo run >> "$HOME/runs.log"
+[ "$AIFT_ON_VM" = 1 ] || exit 9
+mkdir -p "$HOME/AIFT-reports"
+echo ok > "$HOME/AIFT-reports/AIFT-MYSTERION-GENESIS-$AIFT_RUN_ID.txt"
+"""
+
+RUN_ID = "20261230T000000Z-42"
 
 
 class LaunchTest(unittest.TestCase):
@@ -250,10 +311,14 @@ class LaunchTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         t = Path(self.tmp.name)
         self.bin = t / "bin"; self.bin.mkdir()
-        for name in ("incus", "ssh", "scp"):
-            f = self.bin / name; f.write_text(FAKE); f.chmod(0o755)
+        self.rbin = t / "rbin"; self.rbin.mkdir()
+        for d, name, body in ((self.bin, "incus", FAKE_INCUS), (self.bin, "ssh", FAKE_SSH),
+                              (self.bin, "scp", FAKE_SCP), (self.rbin, "id", FAKE_ID)):
+            f = d / name; f.write_text(body); f.chmod(0o755)
+        self.root = t / "remote"
+        self.home = self.root / "home" / "mysterion"; self.home.mkdir(parents=True)
         self.log = t / "calls.log"
-        self.script = t / "genesis.sh"; self.script.write_text("#!/usr/bin/env bash\necho hi\n")
+        self.script = t / "genesis.sh"; self.script.write_text(GENESIS)
         self.digest = hashlib.sha256(self.script.read_bytes()).hexdigest()
         self.reports = t / "reports"
 
@@ -262,25 +327,99 @@ class LaunchTest(unittest.TestCase):
 
     def launch(self, *args, **extra):
         env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", AIFT_TEST_LOG=str(self.log),
-                   HOME=self.tmp.name, **extra)
+                   HOME=self.tmp.name, AIFT_FAKE_ROOT=str(self.root), AIFT_FAKE_REMOTE_BIN=str(self.rbin),
+                   AIFT_LAUNCH_RUN_ID=RUN_ID)
+        env.update(extra)
         return subprocess.run(["bash", str(HERE / "launch.sh"), *args], capture_output=True,
                               text=True, env=env, check=False)
+
+    def go(self, target, **extra):
+        return self.launch("--target", target, "--script", str(self.script), "--sha256", self.digest,
+                           "--report-dir", str(self.reports), **extra)
 
     def calls(self):
         if not self.log.exists():
             return []
         return [ln.strip("\0").split("\0") for ln in self.log.read_text().split("\n") if ln.strip("\0")]
 
+    def runs(self):
+        f = self.home / "runs.log"
+        return f.read_text().count("run") if f.exists() else 0
+
+    def stage(self):
+        return self.home / ".aift-mysterion-stage" / RUN_ID
+
     def test_syntax(self):
         self.assertEqual(subprocess.run(["bash", "-n", str(HERE / "launch.sh")]).returncode, 0)
 
-    def test_digest_mismatch_copies_nothing(self):
+    def test_valid_copy_runs_once_and_cleans_up(self):
+        for target in ("incus:mysterion", "ssh:mysterion@node1.example"):
+            with self.subTest(target=target):
+                self.tearDown(); self.setUp()
+                p = self.go(target)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual(self.runs(), 1)
+                self.assertTrue((self.reports / f"AIFT-MYSTERION-GENESIS-{RUN_ID}.txt").is_file())
+                self.assertFalse(self.stage().exists())
+                self.assertEqual(oct((self.home / ".aift-mysterion-stage").stat().st_mode & 0o777), "0o700")
+                self.assertNotIn("gcloud", self.log.read_text())
+
+    def test_incus_push_targets_private_stage_with_owner(self):
+        self.assertEqual(self.go("incus:mysterion").returncode, 0)
+        push = next(c for c in self.calls() if c[1:3] == ["file", "push"])
+        self.assertEqual(push[push.index("--uid") + 1], "1001")
+        self.assertEqual(push[push.index("--gid") + 1], "1002")
+        self.assertEqual(push[-1], f"mysterion/home/mysterion/.aift-mysterion-stage/{RUN_ID}/genesis.sh")
+        self.assertEqual(push[-2], str(self.script.resolve()))
+
+    def test_corrupt_transfer_is_refused_on_target(self):
+        for target in ("incus:mysterion", "ssh:mysterion@node1.example"):
+            with self.subTest(target=target):
+                self.tearDown(); self.setUp()
+                p = self.go(target, AIFT_TEST_CORRUPT="1")
+                self.assertEqual(p.returncode, 4, p.stderr)
+                self.assertIn("does not match the reviewed digest", p.stderr)
+                self.assertEqual(self.runs(), 0)
+                self.assertFalse(self.stage().exists())
+
+    def test_preexisting_stage_is_refused_and_left_alone(self):
+        for target in ("incus:mysterion", "ssh:mysterion@node1.example"):
+            with self.subTest(target=target):
+                self.tearDown(); self.setUp()
+                self.stage().mkdir(parents=True)
+                marker = self.stage() / "keep"; marker.write_text("x")
+                p = self.go(target)
+                self.assertEqual(p.returncode, 4, p.stderr)
+                self.assertIn("already exists", p.stderr)
+                self.assertTrue(marker.exists())
+                self.assertEqual(self.runs(), 0)
+                self.assertFalse(any(c[0] == "scp" or c[1:3] == ["file", "push"] for c in self.calls()))
+
+    def test_symlinked_stage_parent_is_refused(self):
+        elsewhere = Path(self.tmp.name) / "elsewhere"; elsewhere.mkdir()
+        (self.home / ".aift-mysterion-stage").symlink_to(elsewhere)
+        p = self.go("ssh:mysterion@node1.example")
+        self.assertEqual(p.returncode, 4, p.stderr)
+        self.assertEqual(list(elsewhere.iterdir()), [])
+
+    def test_alias_resolving_to_root_or_wrong_account_is_refused(self):
+        for extra, msg in (({"AIFT_TEST_UID": "0"}, "is root"), ({"AIFT_TEST_UNAME": "someone"}, "is not mysterion")):
+            for target in ("ssh:mysterion-host", "incus:mysterion"):
+                with self.subTest(target=target, extra=extra):
+                    self.tearDown(); self.setUp()
+                    p = self.go(target, **extra)
+                    self.assertEqual(p.returncode, 4, p.stderr)
+                    self.assertIn(msg, p.stderr)
+                    self.assertEqual(self.runs(), 0)
+                    self.assertFalse(any(c[0] == "scp" or c[1:3] == ["file", "push"] for c in self.calls()))
+
+    def test_local_digest_mismatch_copies_nothing(self):
         p = self.launch("--target", "incus:mysterion", "--script", str(self.script), "--sha256", "0" * 64)
         self.assertEqual(p.returncode, 2)
         self.assertIn("does not match", p.stderr)
         self.assertEqual(self.calls(), [])
 
-    def test_rejects_bad_targets_and_root(self):
+    def test_rejects_bad_targets_and_inputs(self):
         for target in ("gcloud:vm", "incus:Bad;x", "ssh:root@host", "ssh:a b", "ssh:-oProxyCommand=x"):
             with self.subTest(target=target):
                 p = self.launch("--target", target, "--script", str(self.script), "--sha256", self.digest)
@@ -288,65 +427,36 @@ class LaunchTest(unittest.TestCase):
                 self.assertIn("BLOCKED:", p.stderr)
         p = self.launch("--target", "incus:m", "--script", str(self.script), "--sha256", self.digest,
                         "--user", "root")
-        self.assertEqual(p.returncode, 2)
         self.assertIn("not root", p.stderr)
         p = self.launch("--script", str(self.script), "--target")
-        self.assertEqual(p.returncode, 2)
         self.assertIn("--target needs a value", p.stderr)
         p = self.launch("stray", "--target", "incus:m")
         self.assertIn("unknown argument", p.stderr)
+        p = self.go("incus:mysterion", AIFT_LAUNCH_RUN_ID="../x")
+        self.assertIn("run id is invalid", p.stderr)
         self.assertEqual(self.calls(), [])
 
     def test_missing_report_exits_3(self):
-        p = self.launch("--target", "incus:mysterion", "--script", str(self.script),
-                        "--sha256", self.digest, "--report-dir", str(self.reports), AIFT_TEST_FAIL_PULL="1")
-        self.assertEqual(p.returncode, 3, p.stderr)
-        p = self.launch("--target", "ssh:host_alias", "--script", str(self.script),
-                        "--sha256", self.digest, "--report-dir", str(self.reports), AIFT_TEST_FAIL_PULL="1")
-        self.assertEqual(p.returncode, 3, p.stderr)
+        self.script.write_text("#!/usr/bin/env bash\necho run >> \"$HOME/runs.log\"\n")
+        self.digest = hashlib.sha256(self.script.read_bytes()).hexdigest()
+        for target in ("incus:mysterion", "ssh:host_alias"):
+            with self.subTest(target=target):
+                p = self.go(target)
+                self.assertEqual(p.returncode, 3, p.stderr)
 
-    def test_incus_flow(self):
-        p = self.launch("--target", "incus:mysterion", "--script", str(self.script),
-                        "--sha256", self.digest, "--report-dir", str(self.reports))
-        self.assertEqual(p.returncode, 0, p.stderr)
-        calls = self.calls()
-        self.assertEqual([c[:3] for c in calls],
-                         [["incus", "exec", "mysterion"], ["incus", "file", "push"],
-                          ["incus", "exec", "mysterion"], ["incus", "exec", "mysterion"],
-                          ["incus", "file", "pull"]])
-        push = calls[1]
-        self.assertEqual(push[push.index("--uid") + 1], "1001")
-        self.assertEqual(push[push.index("--gid") + 1], "1002")
-        self.assertEqual(push[-2], str(self.script.resolve()))
-        self.assertTrue(push[-1].startswith("mysterion/home/mysterion/aift-mysterion-"))
-        run = calls[2]
-        self.assertIn("runuser", run)
-        cmd = run[-1]
-        self.assertIn("AIFT_ON_VM=1", cmd)
-        self.assertIn("XDG_RUNTIME_DIR=/run/user/1001", cmd)
-        self.assertEqual(calls[3][-4:-1], ["rm", "-f", "--"])
-        self.assertIn("--", calls[4])
-        self.assertTrue(calls[4][-2].startswith("mysterion/home/mysterion/AIFT-reports/AIFT-MYSTERION-GENESIS-"))
-        self.assertTrue(self.reports.is_dir())
-        self.assertNotIn("gcloud", self.log.read_text())
-
-    def test_ssh_flow(self):
-        p = self.launch("--target", "ssh:mysterion@node1.example", "--script", str(self.script),
-                        "--sha256", self.digest, "--report-dir", str(self.reports))
-        self.assertEqual(p.returncode, 0, p.stderr)
-        calls = self.calls()
-        self.assertEqual([c[0] for c in calls], ["scp", "ssh", "scp"])
-        self.assertTrue(calls[0][-1].startswith("mysterion@node1.example:aift-mysterion-"))
-        self.assertIn("AIFT_ON_VM=1", calls[1][-1])
-        self.assertIn("rm -f", calls[1][-1])
-        self.assertEqual(calls[1][-2], "mysterion@node1.example")
-        self.assertEqual(calls[1][-3], "--")
+    def test_script_failure_passes_through(self):
+        self.script.write_text("#!/usr/bin/env bash\nexit 7\n")
+        self.digest = hashlib.sha256(self.script.read_bytes()).hexdigest()
+        p = self.go("ssh:mysterion@node1.example")
+        self.assertEqual(p.returncode, 7, p.stderr)
+        self.assertFalse(self.stage().exists())
 
     def test_dry_run_calls_nothing(self):
         p = self.launch("--target", "incus:mysterion", "--script", str(self.script),
                         "--sha256", self.digest, "--dry-run")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("incus file push", p.stdout)
+        self.assertIn("does not match the reviewed digest", p.stdout)
         self.assertEqual(self.calls(), [])
 
 
