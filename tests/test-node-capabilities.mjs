@@ -129,6 +129,23 @@ test('redact covers addresses glued to a port or a label', () => {
   for (const keep of ['at 12:30:45 today', 'build 1.2.3:4', 'abc:def:12', '999.1.1.1:22']) assert.equal(redact(keep), keep);
 });
 
+test('redact covers IPv6 after a label and a mapped address with a port', () => {
+  const cases = {
+    'addr:fd00::': 'addr:[address]',
+    'ip:fd00::1': 'ip:[address]',
+    'peer:fe80::1': 'peer:[address]',
+    'ip:::1': 'ip:[address]',
+    'ip:::ffff:192.0.2.1': 'ip:[address]',
+    'addr:fd00::.': 'addr:[address].',
+    'ip:2001:db8::1': 'ip:[address]',
+    'mapped ::ffff:192.168.0.1:22 open': 'mapped [address]:22 open',
+    'http://192.0.2.1:80': 'http://[address]:80',
+    'prefix 192.0.2.1:443 and ::ffff:192.0.2.1': 'prefix [address]:443 and [address]',
+  };
+  for (const [input, want] of Object.entries(cases)) assert.equal(redact(input), want, input);
+  for (const keep of ['at 12:30:45 today', 'build 1.2.3:4', 'abc:def', 'ip:999.1.1.1:22']) assert.equal(redact(keep), keep);
+});
+
 // IPv4 leak check that splits on every character outside digits and dots, so
 // it also sees an IPv4 address that a colon joins to a port or a label.
 function leakedIPv4(text) {
