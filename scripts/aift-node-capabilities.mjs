@@ -206,10 +206,27 @@ export function render(r, { showAddresses = false } = {}) {
   return L.join('\n');
 }
 
+// Replaces every IPv4 or IPv6 literal (with or without brackets, a zone id
+// or an embedded IPv4 tail) by "[address]". Candidates are cut out as whole
+// tokens and confirmed with net.isIP, so forms that a word-boundary regex
+// misses ("::1", "fd00::", "::ffff:192.0.2.1", "fe80::1%wlan0") are covered
+// and look-alikes such as times ("12:30") are left alone.
+const ADDRESS_TOKEN = /\[?[0-9a-f:.]*[:.][0-9a-f:.]*(?:%[\w.-]+)?\]?/gi;
+const bare = (t) => t.replace(/^\[/, '').replace(/\]$/, '').split('%')[0];
 export function redact(text) {
-  return String(text)
-    .replace(/\b\d{1,3}(?:\.\d{1,3}){3}\b/g, '[address]')
-    .replace(/\b[0-9a-f]{1,4}(?::[0-9a-f]{0,4}){2,7}\b/gi, '[address]');
+  return String(text).replace(ADDRESS_TOKEN, (token) => {
+    // Sentence punctuation can stick to the end of an address: try the token,
+    // then with up to two trailing "." or ":" moved outside the placeholder.
+    let core = token;
+    let rest = '';
+    for (let i = 0; i < 3; i++) {
+      if (net.isIP(bare(core))) return `[address]${rest}`;
+      if (!/[.:]$/.test(core)) break;
+      rest = core.slice(-1) + rest;
+      core = core.slice(0, -1);
+    }
+    return token;
+  });
 }
 
 // JSON-safe copy for sharing: without showAddresses, drops the raw address
@@ -219,6 +236,8 @@ export function forJson(r, { showAddresses = false } = {}) {
   if (!showAddresses) {
     delete copy.addresses;
     copy.network.cgnat.evidence = (copy.network.cgnat.evidence || []).map(redact);
+    // Home directory paths name the account; the label and sizes are enough.
+    for (const s of copy.storage || []) delete s.path;
   }
   return copy;
 }

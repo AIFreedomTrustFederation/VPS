@@ -30,7 +30,7 @@ For multi-tenant or multi-node setups, these become scoped records inside the AI
 
 ## Capability probe (before a node is offered work)
 
-`node scripts/aift-node-capabilities.mjs` is a read-only inventory of what a node can contribute: memory, storage, CPU, isolation (`/dev/kvm`, user namespaces, cgroup v2, isolation tools on PATH), whether it can listen, and its NAT status (reusing the mail preflight's carrier-grade NAT check). It installs nothing, needs no root and leaves no socket open. Addresses are hidden unless `--show-addresses` is given, in both the text and the `--json` output (raw address lists are dropped and evidence lines are redacted), so the output can be pasted into ledger #82. `--offline` skips the public-address lookups.
+`node scripts/aift-node-capabilities.mjs` is a read-only inventory of what a node can contribute: memory, storage, CPU, isolation (`/dev/kvm`, user namespaces, cgroup v2, isolation tools on PATH), whether it can listen, and its NAT status (reusing the mail preflight's carrier-grade NAT check). It installs nothing, needs no root and leaves no socket open. Addresses are hidden unless `--show-addresses` is given, in both the text and the `--json` output (raw address lists and home-directory storage paths are dropped, and every IPv4 or IPv6 literal in evidence lines is replaced, including bracketed, zone-id, compressed and IPv4-mapped forms), so the output can be pasted into ledger #82. `--offline` skips the public-address lookups.
 
 Its "could contribute" list is an observation, not acceptance. Inbound reachability is reported as untested, because it needs a second Federation node to connect in. This is step 1 of the acceptance sequence in AIFT-OS `docs/FRACTAL-SOVEREIGN-CLOUD.md`.
 
