@@ -215,18 +215,46 @@ const ADDRESS_TOKEN = /\[?[0-9a-f:.]*[:.][0-9a-f:.]*(?:%[\w.-]+)?\]?/gi;
 const bare = (t) => t.replace(/^\[/, '').replace(/\]$/, '').split('%')[0];
 export function redact(text) {
   return String(text).replace(ADDRESS_TOKEN, (token) => {
-    // Sentence punctuation can stick to the end of an address: try the token,
-    // then with up to two trailing "." or ":" moved outside the placeholder.
-    let core = token;
-    let rest = '';
-    for (let i = 0; i < 3; i++) {
-      if (net.isIP(bare(core))) return `[address]${rest}`;
-      if (!/[.:]$/.test(core)) break;
-      rest = core.slice(-1) + rest;
-      core = core.slice(0, -1);
+    // Sentence punctuation can stick to the end of an address, so
+    // redactWhole also tries the token with up to two trailing "." or ":"
+    // moved outside the placeholder.
+    const whole = redactWhole(token);
+    if (whole !== null) return whole;
+    // "[fe80::1]:22": a bracketed address followed by a port.
+    const bracketed = /^\[([^\]]+)\](.*)$/.exec(token);
+    if (bracketed && net.isIP(bracketed[1].split('%')[0])) return `[address]${bracketed[2]}`;
+    // An address followed by a port ("::ffff:192.0.2.1:22", "10.0.0.1:22").
+    const withPort = /^(.+):(\d{1,5})([.:]{0,2})$/.exec(token);
+    if (withPort) {
+      const head = redactWhole(withPort[1]);
+      if (head !== null) return `${head}:${withPort[2]}${withPort[3]}`;
     }
-    return token;
+    // An IPv4 address glued to a port or a label by a colon ("10.0.0.1:22",
+    // "ip:192.168.0.1", "dst:10.0.0.1:443"): redact each colon-separated
+    // part that is an IPv4 address on its own. IPv6 never reaches here
+    // whole, because a valid IPv6 token is caught above.
+    return token
+      .split(':')
+      .map((part) => redactWhole(part) ?? part)
+      .join(':');
   });
+}
+
+// "[address]" plus any trailing sentence punctuation if the token (or the
+// token with up to two trailing "." or ":" removed) is an address, else null.
+function redactWhole(token) {
+  let core = token;
+  let rest = '';
+  for (let i = 0; i < 3; i++) {
+    if (core && net.isIP(bare(core))) return `[address]${rest}`;
+    // A label's colon ("ip:fd00::1", "addr:::1") leaves one extra leading
+    // colon on the token; keep it outside the placeholder.
+    if (core.startsWith(':') && net.isIP(bare(core.slice(1))) === 6) return `:[address]${rest}`;
+    if (!/[.:]$/.test(core)) break;
+    rest = core.slice(-1) + rest;
+    core = core.slice(0, -1);
+  }
+  return null;
 }
 
 // JSON-safe copy for sharing: without showAddresses, drops the raw address
