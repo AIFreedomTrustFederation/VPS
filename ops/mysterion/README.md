@@ -92,6 +92,45 @@ ops/mysterion/launch.sh --target incus:mysterion \
 Tests: `npm run test:mysterion` (40 tests, no network, no Incus needed; the launcher tests use a fake target that really stages, checks and runs the copy).
 Not yet done: a run against a live Incus daemon and a real commissioning.
 
+## Before the Google VM goes away
+
+The Google Cloud billing account behind the VM was suspended on Jan 1, 2027,
+and Google says it terminates the account and its projects if it isn't settled
+within 30 days. A suspended project can stop its VM at any time, so save
+Mysterion's non-secret state while the VM still answers. Run this on the VM as
+the account that owns Mysterion:
+
+```sh
+cd ~ && tar czf mysterion-state.tgz \
+  .hermes/profiles/mysterion/SOUL.md \
+  .hermes/profiles/mysterion/memories \
+  .hermes/profiles/mysterion/skills \
+  AIFT-workspace/mysterion
+tar tzf mysterion-state.tgz   # review the list before it leaves the VM
+```
+
+Then copy `mysterion-state.tgz` to the new machine. Leave sign-in and token
+files behind on purpose: sign in to Nous again on the new host. Everything in
+the Genesis-managed files (SOUL.md and the eight AIFT skills) can also be
+rewritten by running Genesis again, so the memories and workspace are the parts
+that exist only on the VM.
+
+## A computer at home as the Incus host
+
+Any always-on Linux computer works (Debian 13 or Ubuntu 24.04 ship Incus). As
+an account with sudo on that computer:
+
+```sh
+sudo apt install incus
+sudo adduser "$USER" incus-admin   # then log out and back in
+incus admin init --minimal
+```
+
+Then follow the Tools section above from step 1. The instance gets no published
+ports, so nothing new is exposed to the internet; the Hermes mobile app still
+needs an HTTPS route (for example Tailscale Serve), which is its own approved
+step. The computer has to stay on for Mysterion to answer.
+
 ## Switching Mysterion over (needs the owner's yes)
 
 1. Pick the machine that will run Incus, and install Incus there.
