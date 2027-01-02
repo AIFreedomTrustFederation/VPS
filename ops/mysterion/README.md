@@ -312,9 +312,11 @@ STANDBY_PORT=8022
 STANDBY_USER=u0_a123
 CONF
 chmod 600 ~/.aift-mysterion/sync.conf
+# primary: connect once by hand; answer "yes" only if the fingerprint shown matches
+# the one noted on the standby (sync.sh then trusts only that key)
+ssh -p 8022 -i ~/.aift-mysterion/standby_ed25519 \
+  -o UserKnownHostsFile=~/.aift-mysterion/standby_known_hosts u0_a123@192.168.1.50 true
 bash ops/mysterion/termux/sync.sh
-# primary: confirm the key it now trusts matches the fingerprint noted on the standby
-ssh-keygen -lf ~/.aift-mysterion/standby_known_hosts
 ```
 
 If SSH between the phones is not possible, run `sync.sh --local` on the primary
@@ -324,17 +326,18 @@ Failover, by hand:
 
 1. On the primary, run `stop.sh` and then
    `printf 'standby\n' > ~/.aift-mysterion/role`. The stop survives a reboot,
-   so it won't come back on its own. If the primary is dead, make sure it cannot
-   come back online while the standby runs (when it returns, do this step on it
-   before anything else).
+   so it won't come back on its own. If the primary is dead and never ran
+   `stop.sh`, it will start itself about 20 seconds after it powers on. Before
+   you power it on again, take it off Wi-Fi and mobile data (airplane mode) so
+   it can't reach the tunnel, then do this step on it first.
 2. On the standby, restore the latest copy:
    `python ops/mysterion/termux/restore_backup.py --backup ~/.aift-mysterion/incoming/mysterion-state.tgz --home ~ --force`.
    This replaces only SOUL.md, memories, skills and the workspace; the standby's
    own provider settings and sign-in stay.
 3. On the standby, run `start.sh`. To make it start after reboots too, write
    `primary` into `~/.aift-mysterion/role` and run `start.sh --install-boot`.
-4. The old primary stays stopped after a reboot because of step 1, so the two
-   copies never run at the same time and drift apart.
+4. Once step 1 is done on the old primary, it stays stopped after any reboot,
+   so the two copies never run at the same time and drift apart.
 
 cloudflared allows several connectors on one tunnel, but only one Mysterion
 should be active.

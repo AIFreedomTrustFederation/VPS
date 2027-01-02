@@ -111,9 +111,29 @@ def main(argv=None) -> int:
             print(f"[mysterion] skipped (not part of the backup set): {name}")
         if a.dry_run:
             return 0
-        # Move aside only the paths this restore replaces.
-        aside = aside_root / time.strftime("%Y%m%d-%H%M%S")
-        for top in sorted({top_level(n) for _, n in take}):
+        tops = sorted({top_level(n) for _, n in take})
+        # Check every parent before moving anything, so a refusal never stops halfway.
+        for top in tops:
+            for parent in (home / top).parents:
+                if parent == home or home not in parent.parents:
+                    break
+                if parent.is_symlink():
+                    print(f"BLOCKED: {parent} is a link; nothing restored", file=sys.stderr)
+                    return 2
+        # Move aside only the paths this restore replaces, into a folder of its own.
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        aside_root.mkdir(parents=True, exist_ok=True)
+        for n in range(1000):
+            aside = aside_root / (stamp if n == 0 else f"{stamp}-{n}")
+            try:
+                aside.mkdir()
+                break
+            except FileExistsError:
+                continue
+        else:
+            print("BLOCKED: could not make a folder for the previous copies", file=sys.stderr)
+            return 2
+        for top in tops:
             cur = home / top
             if cur.exists() or cur.is_symlink():
                 dest = aside / top

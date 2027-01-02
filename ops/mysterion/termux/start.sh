@@ -101,7 +101,7 @@ fi
 # One starter at a time, so a boot hook and a manual start can't both launch a supervisor.
 LOCK="$MYST_RUN/start.lock"
 if ! mkdir "$LOCK" 2>/dev/null; then
-  # A lock left by a crash is stale after a minute.
+  # A lock left by a crash counts as stale after about two minutes.
   if [ -n "$(find "$LOCK" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
     rmdir "$LOCK" 2>/dev/null || true
     mkdir "$LOCK" 2>/dev/null || die "another start is in progress"

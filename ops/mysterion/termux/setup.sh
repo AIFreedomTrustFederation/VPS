@@ -76,7 +76,8 @@ tag_commit="$(git -C "$MYST_SRC" rev-parse "$HERMES_TAG^{commit}" 2>/dev/null ||
 # The stamp records both the commit and the Python version, and the venv is
 # rebuilt when its Python no longer matches the system one or cannot import Hermes.
 py_ver="$(python -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
-venv_ver="$("$MYST_SRC/venv/bin/python" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || true)"
+# The venv's python is a link to the system one, so read the version it was built with.
+venv_ver="$(sed -n 's/^version[[:space:]]*=[[:space:]]*\([0-9]*\.[0-9]*\).*/\1/p' "$MYST_SRC/venv/pyvenv.cfg" 2>/dev/null | head -n1 || true)"
 if [ -n "$venv_ver" ] && [ "$venv_ver" != "$py_ver" ]; then
   say "Termux Python moved from $venv_ver to $py_ver; rebuilding the Python environment"
   python -m venv --clear --system-site-packages "$MYST_SRC/venv"

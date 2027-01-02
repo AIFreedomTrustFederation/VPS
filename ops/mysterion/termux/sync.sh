@@ -35,8 +35,8 @@ done
 ((${#items[@]})) || die "nothing to back up: the mysterion profile was not found."
 tmp="$MYST_BACKUP_DIR/.mysterion-state.tgz.tmp"
 # Keep anything secret-looking out of the backup itself, not only out of the restore.
-tar czf "$tmp" --exclude='.env' --exclude='.env.*' --exclude='auth.json' \
-  --exclude='credentials.json' --exclude='*.token' --exclude='*.pem' --exclude='*.key' \
+tar czf "$tmp" --exclude='.env*' --exclude='auth.json' --exclude='credentials.json' \
+  --exclude='token' --exclude='*.token' --exclude='*.pem' --exclude='*.key' \
   "${items[@]}"
 mv "$tmp" "$MYST_BACKUP_DIR/mysterion-state.tgz"
 say "backup written: $MYST_BACKUP_DIR/mysterion-state.tgz"

@@ -641,13 +641,15 @@ class TermuxScriptsTest(unittest.TestCase):
             (prof / "skills/x/api.key").write_text("k")
             (home / "AIFT-workspace/mysterion").mkdir(parents=True)
             (home / "AIFT-workspace/mysterion/cf.token").write_text("t")
+            (home / "AIFT-workspace/mysterion/token").write_text("t")
+            (home / "AIFT-workspace/mysterion/.envrc").write_text("t")
             p = run_tx("sync.sh", "--local", env=env)
             self.assertEqual(p.returncode, 0, p.stderr)
             with tarfile.open(run.parent / "backups/mysterion-state.tgz") as t:
                 names = t.getnames()
             self.assertIn(".hermes/profiles/mysterion/memories/MEMORY.md", names)
             self.assertIn(".hermes/profiles/mysterion/skills/x/SKILL.md", names)
-            for bad in (".env", "api.key", "cf.token"):
+            for bad in (".env", "api.key", "cf.token", "/token", ".envrc"):
                 self.assertFalse(any(n.endswith(bad) for n in names), bad)
 
     def test_hermes_is_pinned(self):
@@ -766,6 +768,37 @@ class TermuxRestoreTest(unittest.TestCase):
             self.assertEqual([m.read_text() for m in moved], ["newer"])
             # Nothing that Hermes could count as a second agent.
             self.assertEqual(sorted(p.name for p in prof.parent.iterdir()), ["mysterion"])
+
+    def test_two_forced_restores_in_a_row_keep_every_previous_copy(self):
+        with tempfile.TemporaryDirectory() as d:
+            b, home = Path(d) / "b.tgz", Path(d) / "home"
+            prof = home / ".hermes/profiles/mysterion"
+            (prof / "memories").mkdir(parents=True)
+            (prof / "memories/MEMORY.md").write_text("original")
+            (prof / "SOUL.md").write_text("original-soul")
+            make_backup(b)
+            for _ in range(2):
+                self.assertEqual(self.restore(b, home, "--force").returncode, 0)
+            aside = home / ".aift-mysterion/before-restore"
+            self.assertEqual(len(list(aside.iterdir())), 2)
+            souls = sorted(p.read_text() for p in aside.rglob("SOUL.md"))
+            self.assertIn("original-soul", souls)
+            self.assertFalse(any(aside.rglob("memories/memories")))
+
+    def test_link_in_a_parent_refuses_before_changing_anything(self):
+        with tempfile.TemporaryDirectory() as d:
+            b, home = Path(d) / "b.tgz", Path(d) / "home"
+            prof = home / ".hermes/profiles/mysterion"
+            prof.mkdir(parents=True)
+            (prof / "SOUL.md").write_text("keep")
+            elsewhere = Path(d) / "elsewhere"; elsewhere.mkdir()
+            (home / "AIFT-workspace").symlink_to(elsewhere)
+            make_backup(b)
+            p = self.restore(b, home)
+            self.assertEqual(p.returncode, 2, p.stdout)
+            self.assertIn("is a link", p.stderr)
+            self.assertEqual((prof / "SOUL.md").read_text(), "keep")
+            self.assertEqual(list(elsewhere.iterdir()), [])
 
     def test_links_and_traversal_refused(self):
         with tempfile.TemporaryDirectory() as d:
