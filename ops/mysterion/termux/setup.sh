@@ -8,7 +8,7 @@
 # profile if it is missing and turns on the Webapp on 127.0.0.1:9120 for the
 # tunnel hostname. Optionally restores Mysterion's non-secret state from the
 # backup tarball described in ../README.md. It never writes provider keys or
-# tokens: run "hermes setup" yourself afterwards, and put the tunnel token in
+# tokens: run "hermes -p mysterion model" yourself afterwards, and put the tunnel token in
 # ~/.aift-mysterion/cloudflared.token (mode 0600) yourself.
 set -Eeuo pipefail
 umask 077
@@ -72,12 +72,22 @@ have="$(git -C "$MYST_SRC" rev-parse HEAD)"
 tag_commit="$(git -C "$MYST_SRC" rev-parse "$HERMES_TAG^{commit}" 2>/dev/null || true)"
 [ "$tag_commit" = "$HERMES_COMMIT" ] || die "tag $HERMES_TAG does not point at $HERMES_COMMIT."
 
-if [ ! -x "$MYST_SRC/venv/bin/python" ]; then
+# A Termux upgrade can move Python to a new minor version, which breaks the venv.
+# The stamp records both the commit and the Python version, and the venv is
+# rebuilt when its Python no longer matches the system one or cannot import Hermes.
+py_ver="$(python -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
+venv_ver="$("$MYST_SRC/venv/bin/python" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || true)"
+if [ -n "$venv_ver" ] && [ "$venv_ver" != "$py_ver" ]; then
+  say "Termux Python moved from $venv_ver to $py_ver; rebuilding the Python environment"
+  python -m venv --clear --system-site-packages "$MYST_SRC/venv"
+elif [ ! -x "$MYST_SRC/venv/bin/python" ]; then
   say "creating the Python environment"
   python -m venv --system-site-packages "$MYST_SRC/venv"
 fi
 stamp="$MYST_SRC/venv/.aift-installed-commit"
-if [ "$(cat "$stamp" 2>/dev/null || true)" != "$HERMES_COMMIT" ]; then
+want_stamp="$HERMES_COMMIT python$py_ver"
+if [ "$(cat "$stamp" 2>/dev/null || true)" != "$want_stamp" ] \
+   || ! "$MYST_SRC/venv/bin/python" -c 'import hermes_cli' >/dev/null 2>&1; then
   say "installing Hermes $HERMES_TAG (this compiles Rust packages and can take a while)"
   (
     cd "$MYST_SRC"
@@ -92,7 +102,7 @@ if [ "$(cat "$stamp" 2>/dev/null || true)" != "$HERMES_COMMIT" ]; then
     python -m pip install -q -U pip setuptools wheel
     python -m pip install -q -e '.[termux]'
   )
-  printf '%s\n' "$HERMES_COMMIT" > "$stamp"
+  printf '%s\n' "$want_stamp" > "$stamp"
 else
   say "Hermes $HERMES_TAG already installed"
 fi
@@ -145,7 +155,7 @@ if [ ! -d "$MYST_PROFILE_DIR" ]; then
 fi
 
 if [ -n "$RESTORE" ]; then
-  args=(--backup "$RESTORE" --home "$HOME")
+  args=(--backup "$RESTORE" --home "$HOME" --aside "$MYST_HOME/before-restore")
   ((FORCE_RESTORE)) && args+=(--force)
   python "$HERE/restore_backup.py" "${args[@]}"
 fi
@@ -156,4 +166,4 @@ if [ ! -f "$MYST_TOKEN_FILE" ]; then
   say "tunnel token not present yet: copy it from the Cloudflare dashboard (Networking > Tunnels > mysterion)"
   say "into $MYST_TOKEN_FILE and run: chmod 600 $MYST_TOKEN_FILE"
 fi
-say "setup finished. Next: hermes setup   (choose the model provider and sign in), then: bash $HERE/start.sh"
+say "setup finished. Next: hermes -p mysterion model   (choose Mysterion's model provider and sign in), then: bash $HERE/start.sh"

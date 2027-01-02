@@ -504,6 +504,10 @@ def fake_termux(tmp: Path, arch: str = "aarch64") -> dict:
     uname = bindir / "uname"
     uname.write_text(f'#!/bin/sh\nif [ "$1" = "-m" ]; then echo {arch}; else echo Linux; fi\n')
     uname.chmod(0o755)
+    # The scripts refuse root; tests may run as root, so the fake Termux user is uid 1000.
+    fake_id = bindir / "id"
+    fake_id.write_text('#!/bin/sh\nif [ "$1" = "-u" ]; then echo 1000; else exec /usr/bin/id "$@"; fi\n')
+    fake_id.chmod(0o755)
     home = tmp / "home"
     home.mkdir(exist_ok=True)
     env = dict(os.environ)
@@ -590,6 +594,62 @@ class TermuxScriptsTest(unittest.TestCase):
             self.assertEqual(p.returncode, 2)
             self.assertIn("primary", p.stderr)
 
+    def _primary(self, d):
+        env = fake_termux(Path(d))
+        run = Path(env["HOME"]) / ".aift-mysterion" / "run"
+        run.mkdir(parents=True)
+        (run.parent / "role").write_text("primary\n")
+        return env, run
+
+    def test_boot_keeps_a_hand_stopped_primary_stopped(self):
+        with tempfile.TemporaryDirectory() as d:
+            env, run = self._primary(d)
+            (run / "stop").touch()
+            p = run_tx("boot.sh", env=env)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("stopped by hand", p.stdout)
+            self.assertFalse((run / "supervisor.pid").exists())
+
+    def test_boot_never_starts_a_standby(self):
+        with tempfile.TemporaryDirectory() as d:
+            env, run = self._primary(d)
+            (run.parent / "role").write_text("standby\n")
+            p = run_tx("boot.sh", env=env)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("standby", p.stdout)
+            self.assertFalse((run / "supervisor.pid").exists())
+
+    def test_second_start_is_refused_while_one_is_in_progress(self):
+        with tempfile.TemporaryDirectory() as d:
+            env, run = self._primary(d)
+            (run / "start.lock").mkdir()
+            p = run_tx("start.sh", env=env)
+            self.assertEqual(p.returncode, 2)
+            self.assertIn("another start is in progress", p.stderr)
+            self.assertFalse((run / "supervisor.pid").exists())
+
+    def test_backup_leaves_secret_looking_files_out(self):
+        with tempfile.TemporaryDirectory() as d:
+            env, run = self._primary(d)
+            home = Path(env["HOME"])
+            prof = home / ".hermes/profiles/mysterion"
+            (prof / "memories").mkdir(parents=True)
+            (prof / "memories/MEMORY.md").write_text("m")
+            (prof / "skills/x").mkdir(parents=True)
+            (prof / "skills/x/SKILL.md").write_text("s")
+            (prof / "skills/x/.env").write_text("K=v")
+            (prof / "skills/x/api.key").write_text("k")
+            (home / "AIFT-workspace/mysterion").mkdir(parents=True)
+            (home / "AIFT-workspace/mysterion/cf.token").write_text("t")
+            p = run_tx("sync.sh", "--local", env=env)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            with tarfile.open(run.parent / "backups/mysterion-state.tgz") as t:
+                names = t.getnames()
+            self.assertIn(".hermes/profiles/mysterion/memories/MEMORY.md", names)
+            self.assertIn(".hermes/profiles/mysterion/skills/x/SKILL.md", names)
+            for bad in (".env", "api.key", "cf.token"):
+                self.assertFalse(any(n.endswith(bad) for n in names), bad)
+
     def test_hermes_is_pinned(self):
         pins = (TX / "pins.env").read_text()
         self.assertIn(f'HERMES_COMMIT="{PINNED_COMMIT}"', pins)
@@ -669,18 +729,43 @@ class TermuxRestoreTest(unittest.TestCase):
             self.assertFalse((home / ".hermes/auth.json").exists())
             self.assertEqual((prof / "SOUL.md").stat().st_mode & 0o777, 0o600)
 
-    def test_existing_profile_kept_unless_forced(self):
+    def test_fresh_profile_is_restored_in_place_and_keeps_settings(self):
+        # "hermes profile create" seeds config.yaml, SOUL.md and skills; the restore must still apply.
         with tempfile.TemporaryDirectory() as d:
             b, home = Path(d) / "b.tgz", Path(d) / "home"
             prof = home / ".hermes/profiles/mysterion"
-            prof.mkdir(parents=True)
-            (prof / "SOUL.md").write_text("newer")
+            (prof / "skills/seed").mkdir(parents=True)
+            (prof / "SOUL.md").write_text("seeded")
+            (prof / "config.yaml").write_text("model: mine\n")
+            (prof / ".env").write_text("KEY=phone-own\n")
+            make_backup(b)
+            p = self.restore(b, home)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual((prof / "SOUL.md").read_text(), "soul")
+            self.assertTrue((prof / "memories/MEMORY.md").is_file())
+            self.assertEqual((prof / "config.yaml").read_text(), "model: mine\n")
+            self.assertEqual((prof / ".env").read_text(), "KEY=phone-own\n")
+            aside = home / ".aift-mysterion/before-restore"
+            self.assertTrue(any(aside.rglob("SOUL.md")))
+            self.assertEqual(sorted(p.name for p in prof.parent.iterdir()), ["mysterion"])
+
+    def test_profile_with_memories_needs_force_and_keeps_keys(self):
+        with tempfile.TemporaryDirectory() as d:
+            b, home = Path(d) / "b.tgz", Path(d) / "home"
+            prof = home / ".hermes/profiles/mysterion"
+            (prof / "memories").mkdir(parents=True)
+            (prof / "memories/MEMORY.md").write_text("newer")
+            (prof / "auth.json").write_text("{}")
             make_backup(b)
             self.assertEqual(self.restore(b, home).returncode, 0)
-            self.assertEqual((prof / "SOUL.md").read_text(), "newer")
+            self.assertEqual((prof / "memories/MEMORY.md").read_text(), "newer")
             self.assertEqual(self.restore(b, home, "--force").returncode, 0)
-            self.assertEqual((prof / "SOUL.md").read_text(), "soul")
-            self.assertTrue(any(p.name.startswith("mysterion.before-restore-") for p in prof.parent.iterdir()))
+            self.assertNotEqual((prof / "memories/MEMORY.md").read_text(), "newer")
+            self.assertTrue((prof / "auth.json").is_file())
+            moved = list((home / ".aift-mysterion/before-restore").rglob("MEMORY.md"))
+            self.assertEqual([m.read_text() for m in moved], ["newer"])
+            # Nothing that Hermes could count as a second agent.
+            self.assertEqual(sorted(p.name for p in prof.parent.iterdir()), ["mysterion"])
 
     def test_links_and_traversal_refused(self):
         with tempfile.TemporaryDirectory() as d:
@@ -726,6 +811,21 @@ class TermuxWebappConfigTest(unittest.TestCase):
             self.assertNotIn("9999", text)
             self.assertNotIn("enabled: false", text)
             self.assertEqual(text.count("webapp:"), 1)
+
+    def test_keeps_the_blocks_own_indentation(self):
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest("PyYAML not installed")
+        with tempfile.TemporaryDirectory() as d:
+            c = Path(d) / "config.yaml"
+            c.write_text("model: x\nwebapp:\n    enabled: false\n    isolate_listener: false\nother: 1\n")
+            self.assertEqual(self.cfg(c).returncode, 0)
+            data = yaml.safe_load(c.read_text())
+            self.assertEqual(data["webapp"], {"enabled": True, "host": "127.0.0.1", "port": 9120,
+                                              "public_url": "https://mysterion-agent.aifreedomtrust.com",
+                                              "isolate_listener": False})
+            self.assertEqual(data["other"], 1)
 
 
 if __name__ == "__main__":

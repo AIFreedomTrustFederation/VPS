@@ -98,6 +98,19 @@ if ((SUPERVISE)); then
   exit 0
 fi
 
+# One starter at a time, so a boot hook and a manual start can't both launch a supervisor.
+LOCK="$MYST_RUN/start.lock"
+if ! mkdir "$LOCK" 2>/dev/null; then
+  # A lock left by a crash is stale after a minute.
+  if [ -n "$(find "$LOCK" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
+    rmdir "$LOCK" 2>/dev/null || true
+    mkdir "$LOCK" 2>/dev/null || die "another start is in progress"
+  else
+    die "another start is in progress"
+  fi
+fi
+trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT
+
 if pid_alive "$SUP_PID" "start.sh"; then
   say "already running (supervisor pid $(cat "$SUP_PID"))"
 else
@@ -105,7 +118,7 @@ else
   if command -v termux-wake-lock >/dev/null 2>&1; then
     termux-wake-lock || warn "termux-wake-lock failed"
   else
-    warn "termux-wake-lock not found (pkg install termux-api); Android may suspend Termux"
+    warn "termux-wake-lock not found (it comes with termux-tools: pkg install termux-tools); Android may suspend Termux"
   fi
   if [ "$ROLE" = standby ]; then
     say "this phone is the standby: make sure Mysterion is stopped on the primary before continuing"

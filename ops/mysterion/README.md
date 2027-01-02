@@ -194,10 +194,14 @@ bash ops/mysterion/termux/setup.sh --role primary --restore ~/mysterion-state.tg
 
 `setup.sh` refuses to run outside Termux, on a non-standard Termux prefix, on a
 non-aarch64 device, below API 24, or as root. Re-running it keeps what is
-already installed. A restore never overwrites an existing profile unless you add
-`--force-restore`, and then the old profile is moved aside, not deleted. Only
-`SOUL.md`, `memories/`, `skills/` and `AIFT-workspace/mysterion` are restored;
-sign-in files, `.env` and tokens in an archive are skipped.
+already installed, and rebuilds Hermes' Python environment if a Termux upgrade
+moved Python to a new version. Only `SOUL.md`, `memories/`, `skills/` and
+`AIFT-workspace/mysterion` are restored, in place: the profile's `config.yaml`,
+`.env` and sign-in stay as they are, and sign-in files, `.env` and tokens in an
+archive are skipped. A new profile (no memories yet) takes the backup
+directly; one that already has memories needs `--force-restore`. Either way,
+the copies it replaces are moved to `~/.aift-mysterion/before-restore/`, not
+deleted.
 
 The Webapp bundle (`apps/desktop/dist-webapp`) is not built on the phone,
 because its bundler uses native code that has crashed on Android. `setup.sh`
@@ -205,10 +209,13 @@ downloads only the layer that holds it from the official image
 `nousresearch/hermes-agent:v1.1.3` (built from the same commit) and checks its
 SHA-256 digest before unpacking it.
 
-Then, on each phone, choose the model provider and sign in yourself:
+Then, on each phone, choose Mysterion's model provider and sign in yourself
+(the same commands the Genesis script uses; `hermes -p mysterion` is the
+Mysterion profile, not the default one):
 
 ```sh
-hermes setup
+hermes auth add nous          # if you use Nous Portal
+hermes -p mysterion model
 ```
 
 The scripts never write provider keys or tokens.
@@ -237,8 +244,15 @@ at a time.
 * Android Settings > Apps > Termux > Battery: **Unrestricted**.
 * Keep the phone **plugged in** and on **Wi-Fi**.
 * Open the Termux:Boot app once after installing it, so Android lets it run at boot.
+* **Android 12 and newer** stop background processes they count as "phantom".
+  On Android 14+, turn on Developer options and enable **Disable child process
+  restrictions**. On Android 12 or 13, from a computer with adb:
+  `adb shell device_config set_sync_disabled_for_tests persistent`, then
+  `adb shell device_config put activity_manager max_phantom_processes 2147483647`
+  and `adb shell settings put global settings_enable_monitor_phantom_procs false`.
 * `start.sh --install-boot` installs `~/.termux/boot/aift-mysterion.sh`. After a
-  reboot it starts Mysterion only if the phone's role is `primary`.
+  reboot it starts Mysterion only if the phone's role is `primary` and it was not
+  stopped by hand with `stop.sh` (that stop survives a reboot).
 
 ### Run
 
@@ -280,9 +294,12 @@ authentication. The standby only stores it.
 One-time setup:
 
 ```sh
-# standby: start the SSH server (port 8022) and note the user name
+# standby: start the SSH server (port 8022) now and at every boot, note the user name,
+# and note the server's key fingerprint
 sshd
+mkdir -p ~/.termux/boot && printf '#!/data/data/com.termux/files/usr/bin/sh\nsshd\n' > ~/.termux/boot/10-sshd && chmod 700 ~/.termux/boot/10-sshd
 whoami
+ssh-keygen -lf "$PREFIX/etc/ssh/ssh_host_ed25519_key.pub"
 # primary: make a key used only for this sync, then put its public half on the standby
 ssh-keygen -t ed25519 -N '' -f ~/.aift-mysterion/standby_ed25519
 cat ~/.aift-mysterion/standby_ed25519.pub
@@ -296,6 +313,8 @@ STANDBY_USER=u0_a123
 CONF
 chmod 600 ~/.aift-mysterion/sync.conf
 bash ops/mysterion/termux/sync.sh
+# primary: confirm the key it now trusts matches the fingerprint noted on the standby
+ssh-keygen -lf ~/.aift-mysterion/standby_known_hosts
 ```
 
 If SSH between the phones is not possible, run `sync.sh --local` on the primary
@@ -303,15 +322,19 @@ and copy `~/.aift-mysterion/backups/mysterion-state.tgz` to the standby yourself
 
 Failover, by hand:
 
-1. On the primary, run `stop.sh`. If the primary is dead, make sure it cannot
-   come back online while the standby runs.
+1. On the primary, run `stop.sh` and then
+   `printf 'standby\n' > ~/.aift-mysterion/role`. The stop survives a reboot,
+   so it won't come back on its own. If the primary is dead, make sure it cannot
+   come back online while the standby runs (when it returns, do this step on it
+   before anything else).
 2. On the standby, restore the latest copy:
-   `python ops/mysterion/termux/restore_backup.py --backup ~/.aift-mysterion/incoming/mysterion-state.tgz --home ~ --force`,
-   then sign in to the provider again with `hermes setup` if needed.
+   `python ops/mysterion/termux/restore_backup.py --backup ~/.aift-mysterion/incoming/mysterion-state.tgz --home ~ --force`.
+   This replaces only SOUL.md, memories, skills and the workspace; the standby's
+   own provider settings and sign-in stay.
 3. On the standby, run `start.sh`. To make it start after reboots too, write
    `primary` into `~/.aift-mysterion/role` and run `start.sh --install-boot`.
-4. When the old primary returns, stop it and set its role to `standby` before it
-   can start, so the two copies never run at the same time and drift apart.
+4. The old primary stays stopped after a reboot because of step 1, so the two
+   copies never run at the same time and drift apart.
 
 cloudflared allows several connectors on one tunnel, but only one Mysterion
 should be active.
@@ -321,8 +344,7 @@ should be active.
 * Hermes' Termux support is flagged unstable upstream, and this setup has not
   yet run on the owner's phones.
 * Android can suspend or kill background apps even with a wake lock and
-  unrestricted battery use. Some phones also limit background processes
-  (the "phantom process killer").
+  unrestricted battery use; the phantom-process step above reduces this.
 * No local voice: speech recognition needs `ctranslate2`, which has no Android
   build. No browser automation is set up on Android by this tooling.
 * On Android, any app with network permission can reach `127.0.0.1`. The

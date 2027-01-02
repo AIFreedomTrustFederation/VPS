@@ -4,10 +4,15 @@
 The backup (see ../README.md, "Before the Google VM goes away") holds:
   .hermes/profiles/mysterion/SOUL.md, memories/, skills/ and AIFT-workspace/mysterion/
 
-Only those paths are restored. Anything else in the archive (sign-in files,
-.env, auth.json, tokens, other profiles) is skipped and named. Absolute paths,
-".." components, links and device files are refused outright. An existing
-profile is kept unless --force is given; then it is moved aside first.
+Only those paths are restored, in place: config.yaml, .env, auth.json and
+everything else already in the profile stay where they are, so the phone keeps
+its provider settings and sign-in. Anything else in the archive is skipped and
+named. Absolute paths, ".." components, links and device files are refused.
+
+A freshly created profile (no memories yet) is restored without --force; a
+profile that already holds memories needs --force. Either way, any existing
+copy of a restored path is first moved aside under --aside (outside
+~/.hermes/profiles, so Hermes never sees it as a second agent), not deleted.
 """
 from __future__ import annotations
 
@@ -69,36 +74,60 @@ def plan(tar: tarfile.TarFile):
     return take, skip
 
 
+def has_memories(profile: Path) -> bool:
+    mem = profile / "memories"
+    return mem.is_dir() and any(p.is_file() and p.stat().st_size > 0 for p in mem.rglob("*"))
+
+
+def top_level(name: str) -> str:
+    if name in ALLOWED_FILES:
+        return name
+    return next(d for d in ALLOWED_DIRS if name == d or name.startswith(d + "/"))
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--backup", required=True)
     ap.add_argument("--home", required=True)
-    ap.add_argument("--force", action="store_true")
+    ap.add_argument("--aside", help="where existing copies go (default: <home>/.aift-mysterion/before-restore)")
+    ap.add_argument("--force", action="store_true", help="restore over a profile that already has memories")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args(argv)
     home = Path(a.home)
     profile = home / PROFILE
+    aside_root = Path(a.aside) if a.aside else home / ".aift-mysterion" / "before-restore"
 
     with tarfile.open(a.backup, "r:*") as tar:
         take, skip = plan(tar)
         if not take:
             print("BLOCKED: the archive holds none of Mysterion's profile files", file=sys.stderr)
             return 2
-        existing = profile.exists() and any(profile.iterdir())
-        if existing and not a.force:
-            print(f"[mysterion] {profile} already has content; backup not restored (use --force-restore to replace it)")
+        if has_memories(profile) and not a.force:
+            print(f"[mysterion] {profile} already has memories; backup not restored "
+                  "(use --force-restore to replace SOUL.md, memories, skills and the workspace)")
             return 0
         print(f"[mysterion] restoring {len(take)} entries from the backup")
         for name in skip:
             print(f"[mysterion] skipped (not part of the backup set): {name}")
         if a.dry_run:
             return 0
-        if existing:
-            aside = profile.with_name(f"mysterion.before-restore-{time.strftime('%Y%m%d-%H%M%S')}")
-            shutil.move(str(profile), str(aside))
-            print(f"[mysterion] previous profile moved to {aside}")
+        # Move aside only the paths this restore replaces.
+        aside = aside_root / time.strftime("%Y%m%d-%H%M%S")
+        for top in sorted({top_level(n) for _, n in take}):
+            cur = home / top
+            if cur.exists() or cur.is_symlink():
+                dest = aside / top
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(cur), str(dest))
+                print(f"[mysterion] previous {top} moved to {dest}")
         for m, name in take:
             dest = home / name
+            # Never write through a link planted in the tree.
+            for parent in [dest, *dest.parents]:
+                if parent == home:
+                    break
+                if parent.is_symlink():
+                    raise SystemExit(f"BLOCKED: {parent} is a link; nothing more restored")
             if m.isdir():
                 dest.mkdir(parents=True, exist_ok=True)
                 continue
@@ -109,7 +138,7 @@ def main(argv=None) -> int:
             with open(dest, "wb") as out:
                 shutil.copyfileobj(src, out)
             os.chmod(dest, 0o600)
-    print("[mysterion] restore finished; sign in to the model provider with: hermes setup")
+    print("[mysterion] restore finished; your provider settings and sign-in were left as they were")
     return 0
 
 

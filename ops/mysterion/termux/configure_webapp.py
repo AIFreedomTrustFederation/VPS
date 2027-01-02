@@ -46,11 +46,18 @@ def update(text: str, host: str, port: int) -> str:
             break
         end += 1
     block = lines[start + 1:end]
+    # Use the block's own child indentation (2, 4, tab...), not an assumed one.
+    indent = "  "
+    for line in block:
+        m = re.match(r"^([ \t]+)[^\s#]", line)
+        if m:
+            indent = m.group(1)
+            break
     seen = set()
     out = []
     for line in block:
-        m = re.match(r"^(\s+)([A-Za-z_]+):", line)
-        if m and m.group(2) in want and not line.startswith(("    ", "\t\t")):
+        m = re.match(r"^([ \t]+)([A-Za-z_]+):", line)
+        if m and m.group(2) in want and m.group(1) == indent:
             key = m.group(2)
             if key in seen:
                 continue
@@ -60,7 +67,7 @@ def update(text: str, host: str, port: int) -> str:
             out.append(line)
     missing = [k for k in KEYS if k not in seen]
     # Insert missing keys right after "webapp:".
-    out = [f"  {k}: {want[k]}\n" for k in missing] + out
+    out = [f"{indent}{k}: {want[k]}\n" for k in missing] + out
     return "".join(lines[:start + 1] + out + lines[end:])
 
 
