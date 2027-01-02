@@ -73,6 +73,10 @@ services:
       MOX_WEBAPI_URL: "http://127.0.0.1:1080/webapi/v0/"
       MOX_WEBAPI_LOGIN: "${AIFT_MOX_WEBAPI_LOGIN:?Set the Mox FromID login address}"
       # Secret FILE paths only; values are never placed in the environment.
+      # Passwordless program identities (public keys only). Empty = route absent.
+      MAIL_WORKLOAD_REGISTRY_FILE: "${AIFT_MAIL_WORKLOAD_REGISTRY_FILE:-}"
+      # Must be unique per relay node: replay state is local to a node.
+      MAIL_WORKLOAD_AUDIENCE: "${AIFT_MAIL_WORKLOAD_AUDIENCE:-mail.aifreedomtrust.com}"
       MAIL_RELAY_HMAC_SECRET_FILE: /run/aift-mail/relay-hmac-secret
       MAIL_RELAY_HMAC_SECRET_NEXT_FILE: "${AIFT_MAIL_HMAC_NEXT_FILE:-}"
       MAIL_RELAY_HASH_KEY_FILE: /run/aift-mail/relay-hash-key
@@ -80,6 +84,7 @@ services:
       MOX_WEBAPI_PASSWORD_FILE: /run/aift-mail/mox-webapi-password
     volumes:
       - "${AIFT_MAIL_ROOT:?Set the mail root, e.g. /opt/aift/mail}/relay-state:/var/lib/aift-mail-relay"
+      - "${AIFT_MAIL_ROOT:?Set the mail root, e.g. /opt/aift/mail}/workloads:/etc/aift-mail-workloads:ro"
       - "${AIFT_MAIL_SECRETS_DIR:?Set the secrets dir, e.g. /opt/aift/secrets/mail}:/run/aift-mail:ro"
     tmpfs:
       - /tmp:rw,nosuid,nodev,size=16m

@@ -163,6 +163,46 @@ Worker settings: `EMAIL_WEBHOOK_URL=https://relay.mail.aifreedomtrust.com/v1/sen
 Optional: `EMAIL_WEBHOOK_TOKEN` + a relay `MAIL_RELAY_BEARER_TOKEN_FILE` for a
 second factor.
 
+## 6a. Passwordless program identities (FIAM-NATIVE-MAIL-001; built, not deployed)
+
+`POST /v1/workload/send` lets an enrolled Federation program send mail with its own
+Ed25519 key. There is no shared secret, mailbox password, GitHub secret or external
+identity provider. The gateway's HMAC route is unchanged.
+
+| Property | Behaviour |
+|---|---|
+| Private key | Generated on the program's own node, 0600, never sent or printed. |
+| Registry | Public keys only. Read on every request, so a revocation needs no restart. Any invalid entry refuses the whole file (`503`). |
+| Authority | Each identity has one exact sender, one link base, one scope and its own daily cap. All existing policy, caps, suppression and the kill switch still apply. |
+| Request | Method, path, relay audience, identity, key, time, nonce and body digest are signed. Replays get `409`; every authentication failure gets the same `401`. |
+| Key lifetime | At most 180 days (default 90). Rotate by enrolling a second key, then revoking the first. |
+
+```sh
+W=ops/mail/scripts/aift-mail-workload.mjs
+# On the program's node. entry.json is public; mail-key.pem never leaves the node.
+node $W keygen --key-file mail-key.pem --id booksmith \
+  --repository AIFreedomTrustFederation/booksmith-ai \
+  --from "Booksmith AI <booksmith@mail.aifreedomtrust.com>" \
+  --base-url https://booksmith.aifreedomtrust.com > entry.json
+# On the mail node: review entry.json, then enrol it.
+node $W enroll --registry /opt/aift/mail/workloads/registry.json --entry-file entry.json
+node $W check  --registry /opt/aift/mail/workloads/registry.json
+node $W revoke --registry /opt/aift/mail/workloads/registry.json --id booksmith [--kid KID]
+```
+
+Turn it on with `AIFT_MAIL_WORKLOAD_REGISTRY_FILE=/etc/aift-mail-workloads/registry.json`
+(empty = the route does not exist). Limits to respect:
+
+- **Audience:** set a different `AIFT_MAIL_WORKLOAD_AUDIENCE` on every relay node. Replay
+  state is local to a node, so two nodes sharing one audience could each accept a request once.
+- **Not public:** Mox's `WebHandlers` forwards only `/v1/send`. This route is reachable on
+  loopback (or a private Federation link) until a separate change exposes it.
+- **Mox:** each sender address must also be a destination of the `no-reply` account, or Mox
+  refuses the From. Not yet exercised against a real Mox.
+- **Addresses use `mail.aifreedomtrust.com`**, not the apex: the apex MX serves the
+  Cloudflare pilot, and the subdomain lets native mail go live without disturbing it.
+- **Enrolment is an operator decision.** A repository cannot enrol itself.
+
 ## 7. Verification before any real user
 
 1. `curl -fsS http://127.0.0.1:8787/healthz` on the host; `curl -sI https://relay.mail.aifreedomtrust.com/v1/send` from outside answers (405/401-class, valid cert); `/internal/mox-webhook` and `/healthz` are **404** from outside.

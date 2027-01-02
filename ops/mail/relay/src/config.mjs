@@ -3,6 +3,7 @@
 // environment, never from Compose files, never logged).
 import { readFileSync, statSync } from 'node:fs';
 import { normalizeBaseUrl, parseFrom } from './policy.mjs';
+import { parseAudience } from './workload.mjs';
 
 function readSecretFile(path, { required = true, label }) {
   if (!path) {
@@ -45,6 +46,9 @@ export function loadConfig(env = process.env) {
       login: env.MOX_WEBAPI_LOGIN || sender.address,
       password: readSecretFile(env.MOX_WEBAPI_PASSWORD_FILE, { label: 'MOX_WEBAPI_PASSWORD' }),
     },
+    // Unset = the workload route does not exist. The registry holds public keys only.
+    workloadRegistryFile: env.MAIL_WORKLOAD_REGISTRY_FILE || null,
+    workloadAudience: parseAudience(env.MAIL_WORKLOAD_AUDIENCE || sender.address.split('@')[1]),
     warmupStart,
     steadyDailyCap,
   };

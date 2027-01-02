@@ -46,6 +46,11 @@ class MailComposeContractTests(unittest.TestCase):
         self.assertIn('MOX_WEBAPI_URL: "http://127.0.0.1:1080/webapi/v0/"', block)
         self.assertIn(":/run/aift-mail:ro", block)
 
+    def test_workload_identity_is_off_by_default_and_registry_is_read_only(self):
+        block = self.service("relay")
+        self.assertIn('MAIL_WORKLOAD_REGISTRY_FILE: "${AIFT_MAIL_WORKLOAD_REGISTRY_FILE:-}"', block)
+        self.assertIn("/workloads:/etc/aift-mail-workloads:ro", block)
+
     def test_no_secret_values_or_dangerous_mounts(self):
         self.assertNotIn("/var/run/docker.sock", self.text)
         self.assertNotIn(".ssh", self.text)
