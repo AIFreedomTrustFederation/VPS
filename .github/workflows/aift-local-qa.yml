@@ -39,6 +39,10 @@
           "run": "npm run qa:local"
         },
         {
+          "name": "Verify Mysterion host tooling (no Google Cloud)",
+          "run": "npm run test:mysterion"
+        },
+        {
           "name": "Verify node refresh failure safety",
           "run": "python3 tests/test-git-refresh.py"
         },
