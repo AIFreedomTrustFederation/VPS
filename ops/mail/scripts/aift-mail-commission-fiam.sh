@@ -79,6 +79,19 @@ ADDRESSES="fiam-acceptance-01@${FIAM_DOMAIN},fiam-acceptance-02@${FIAM_DOMAIN},f
 [[ "$IMAP_PORT" =~ ^[0-9]+$ ]] || die "IMAP port must be integer"
 (( IMAP_PORT >= 1 && IMAP_PORT <= 65535 )) || die "IMAP port out of range"
 
+# Owner-only addresses file for the native acceptance runner
+# (www scripts/fiam_native_acceptance.py --addresses-file), one address per line.
+write_addresses_file() {
+  local path="$SECRETS_DIR/fiam-acceptance-addresses"
+  local tmp
+  tmp="$(umask 077 && mktemp "$SECRETS_DIR/.fiam-acceptance-addresses.XXXXXX")"
+  printf '%s\n' "$ADDRESSES" | tr ',' '\n' >"$tmp"
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$path"
+  say "wrote addresses file: fiam-acceptance-addresses"
+}
+write_addresses_file
+
 CFGDIR=""
 if [[ -d "$HOME/.aift-sacramento-node-001/mail/loopback" ]]; then
   CFGDIR="$HOME/.aift-sacramento-node-001/mail/loopback"
