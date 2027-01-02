@@ -57,7 +57,11 @@ function makeStub(dir, name, body) {
   return path;
 }
 
-function runCommission(pythonBody, extraEnv = {}) {
+// Default gh stub: logs every call and answers the commissioning-file read with
+// "pending", as main does once www PR #123 lands.
+const GH_PENDING = (log) => `#!/bin/sh\necho "$*" >> "${log}"\ncase "$*" in *commissioning.json*) echo pending;; esac\nexit 0\n`;
+
+function runCommission(pythonBody, extraEnv = {}, ghBody = GH_PENDING) {
   const root = join(tmpdir(), `aift-commission-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   const bin = join(root, 'bin');
   const secrets = join(root, 'secrets');
@@ -73,7 +77,7 @@ function runCommission(pythonBody, extraEnv = {}) {
   makeStub(bin, 'mox', '#!/bin/sh\nexit 0\n');
   makeStub(bin, 'openssl', '#!/bin/sh\necho stubsecret\n');
   makeStub(bin, 'python3', pythonBody);
-  makeStub(bin, 'gh', `#!/bin/sh\necho "$*" >> "${ghLog}"\nexit 0\n`);
+  makeStub(bin, 'gh', ghBody(ghLog));
   const env = {
     ...process.env,
     PATH: `${bin}:${process.env.PATH}`,
@@ -106,5 +110,41 @@ test('successful IMAP acceptance still refuses loopback upload without override'
   assert.notEqual(result.status, 0);
   assert.match(result.stderr + result.stdout, /refusing to upload loopback/);
   assert.doesNotMatch(log, /secret set/);
+  assert.doesNotMatch(log, /variable set/);
+});
+
+test('inbox flag read from the committed file blocks upload when verified', () => {
+  const gh = (log) => `#!/bin/sh\necho "$*" >> "${log}"\ncase "$*" in *commissioning.json*) echo verified;; esac\nexit 0\n`;
+  const { result, log } = runCommission('#!/bin/sh\nexit 0\n', { AIFT_ALLOW_LOOPBACK_UPLOAD: '1' }, gh);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr + result.stdout, /refusing to replace secrets/);
+  assert.match(log, /commissioning\.json\?ref=main/);
+  assert.doesNotMatch(log, /variable get/);
+  assert.doesNotMatch(log, /secret set/);
+});
+
+test('missing commissioning file falls back to the environment variable', () => {
+  const gh = (log) => `#!/bin/sh\necho "$*" >> "${log}"\ncase "$*" in *commissioning.json*) echo "gh: Not Found (HTTP 404)" >&2; exit 1;; *"variable get"*) echo verified;; esac\nexit 0\n`;
+  const { result, log } = runCommission('#!/bin/sh\nexit 0\n', { AIFT_ALLOW_LOOPBACK_UPLOAD: '1' }, gh);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr + result.stdout, /refusing to replace secrets/);
+  assert.match(log, /variable get FIAM_INBOX_COMMISSIONED/);
+  assert.doesNotMatch(log, /secret set/);
+});
+
+test('unreadable or unexpected inbox flag fails closed', () => {
+  for (const answer of ['echo "gh: Server Error (HTTP 500)" >&2; exit 1', 'echo maybe']) {
+    const gh = (log) => `#!/bin/sh\necho "$*" >> "${log}"\ncase "$*" in *commissioning.json*) ${answer};; esac\nexit 0\n`;
+    const { result, log } = runCommission('#!/bin/sh\nexit 0\n', { AIFT_ALLOW_LOOPBACK_UPLOAD: '1' }, gh);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr + result.stdout, /commissioning flag cannot be reliably determined/);
+    assert.doesNotMatch(log, /secret set/);
+  }
+});
+
+test('pending flag in the committed file allows the authorized upload path', () => {
+  const { result, log } = runCommission('#!/bin/sh\nexit 0\n', { AIFT_ALLOW_LOOPBACK_UPLOAD: '1' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(log, /secret set FIAM_INBOX_IMAP_HOST/);
   assert.doesNotMatch(log, /variable set/);
 });
